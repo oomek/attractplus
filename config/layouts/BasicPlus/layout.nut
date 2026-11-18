@@ -2,7 +2,7 @@
  * BasicPlus Layout
  *
  * @summary A minimalistic homage to the original Basic layout.
- * @version 1.9.0 2026-11-18
+ * @version 1.9.1 2026-12-2
  * @author Chadnaut
  * @url https://github.com/Chadnaut
  *
@@ -49,7 +49,7 @@ local info_options = "Category,Manufacturer,Score,Year,Year+Category,Year+Manufa
 local native_perspective = false
 local debug_surface = false
 
-class UserConfig </ help="BasicPlus v1.9.0 by Chadnaut\nA minimalistic homage to the original Basic layout" /> {
+class UserConfig </ help="BasicPlus v1.9.1 by Chadnaut\nA minimalistic homage to the original Basic layout" /> {
     </ label="Preset", help="Set the layout theme preset - overrides some settings while in use\nSet to None to create your own theme", options="None,Basic,Inversion,Glassic,Cyber,Toon", order=0 /> theme_preset = "None"
     </ label="—————— List ——————", help="List Settings", is_info=true, order=1 /> list_section = "————————————————"
     </ label="List Mode", help="Set the list scrolling mode", options="Static,Moving,Bounded,Paged", order=2 /> list_mode = "Bounded"
@@ -2169,8 +2169,8 @@ class Letter {
         local size = cfg.letter_size
         local lw = size * 2.0
         local lh = size * 2.0
-        local x = size * 0.5
-        local y = size * 0.5
+        local x = floor(size * 0.5)
+        local y = floor(size * 0.5)
 
         surf = add_surface(parent, (w - lw) * 0.5, (h - lh) * 0.5, lw, lh, 0, 0, true, "Letter")
         surf.alpha = 0
