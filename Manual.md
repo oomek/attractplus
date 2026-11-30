@@ -40,7 +40,7 @@ See [Compile.md](./Compile.md) if you intend to compile Attract-Mode Plus from s
    ```
 
    AM+ moves an existing profile's `config/` to `user/config/`. If a file already exists at the new location, AM+ preserves the older copy under `user/migration-backup/`.
-   On Windows, `core/` beside the executable holds official content. On Linux, the package supplies core files. AM+ looks in `user/` before `core/`.
+   On Windows, `core/` beside the executable holds official content. On Linux, AM+ downloads core files to `~/.attract/core/`. AM+ looks in `user/` before `core/`.
 2. If you are running Attract-Mode Plus for the first time, you will be prompted to select the language to use and then the frontend will load directly to its configuration mode. If you do not start in config mode, pressing the `TAB` key will get you there. By default, config mode can be navigated using the up/ down arrows, enter to select an option, and escape to go back.
 
 3. Select the `Emulators` option, where you will be presented with the option of editing the configuration for the emulators Attract-Mode Plus auto-detected (if any). `Edit` an existing emulator or select `Add` to add a new emulator configuration. Default configuration templates are provided for various popular emulators to help you get started, however some settings will likely have to be customized for your system (file locations etc).
@@ -48,6 +48,20 @@ See [Compile.md](./Compile.md) if you intend to compile Attract-Mode Plus from s
 4. Once you have an emulator configured correctly for your system, select the `Generate Collection/Romlist` option from the emulator's configuration menu. Attract-Mode Plus will use the configured emulator settings to generate a list of available games for the emulator. Next select the `Scrape Artwork` option if you want to have Attract-Mode Plus go and automatically download artwork images for the emulator from the web.
 
 5. Exit config mode by selecting the `Back` option a few times. You should now have a usable front-end!
+
+### Testing core updates
+
+Core updates use libcurl and libarchive.
+
+AM+ shows the Updating Core Content overlay while downloading core files. When the update finishes, AM+ reloads the current layout to use the updated files.
+
+AM+ reads core updates from the `4.x.x` branch by default. To test content from the `core` branch, push changes there and launch AM+ with the branch option.
+
+```sh
+attractplus --core-update-branch core
+```
+
+Use the option on each test launch. On Windows, use a separate portable copy because updates install into `core/` beside the executable. On Linux and macOS, use a separate profile with `--config`. Keep any module versions that layouts need to download in the selected branch.
 
 ---
 

@@ -141,7 +141,7 @@ bool FeCache::load_available( const FeRomList &romlist, std::map<std::string, st
 bool FeCache::validate_available( FeRomList &romlist, std::map<std::string, std::vector<std::string>> &emu_roms ) { return false; }
 bool FeCache::save_romlist( const FeRomList &romlist ) { return false; }
 bool FeCache::load_romlist( FeRomList &romlist ) { return false; }
-FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &, const FeFilter *, bool ) { return {}; }
+FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &, const FeCore *, const FeFilter *, bool ) { return {}; }
 int FeCache::read_display_size( const FeRomList &, const DisplaySizeKey & ) { return -1; }
 void FeCache::save_display_size( const FeRomList &, const DisplaySizeKey &, int ) {}
 bool FeCache::save_globalfilter( const FeDisplayInfo &display, const FeRomList &romlist ) { return false; }
@@ -358,6 +358,11 @@ void FeCache::get_romlistmeta_data(
 {
 	const auto path = romlist.get_romlist_path();
 	data["romlist_source"] = file_stamp( path );
+	if ( m_feSettings )
+	{
+		const auto revision = m_feSettings->core().revision_for( path );
+		if ( !revision.empty() ) data["core_revision"] = revision;
+	}
 }
 
 // Ensure RomlistMeta cache is valid, call this before load_globalfilter or load_filter
@@ -389,7 +394,7 @@ bool FeCache::validate_romlistmeta(
 	return valid;
 }
 
-FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &romlist,
+FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &romlist, const FeCore *core,
 	const FeFilter *filter, bool group_clones )
 {
 	// These inputs can change independently of the romlist and tag files.
@@ -401,6 +406,7 @@ FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &romlist,
 	const auto path = romlist.get_romlist_path();
 	key.source = file_stamp( path );
 	if ( key.source.empty() ) return {};
+	if ( core ) key.source += core->revision_for( path );
 	key.rules = size_prefix + as_str( group_clones ) + ':' + get_filter_id( filter, true );
 	if ( filter && filter->test_for_targets( { FeRomInfo::Favourite } ) )
 		key.inputs = file_stamp( romlist.get_fav_path() );

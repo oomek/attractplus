@@ -36,6 +36,7 @@ bool fe_zip_open_to_buff(
 bool fe_zip_get_dir(
 	const char *archive,
 	std::vector<std::string> &result );
+void fe_zip_clear_cache();
 
 //
 // Gather files with the specified basename from archive contents

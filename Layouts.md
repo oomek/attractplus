@@ -1319,7 +1319,7 @@ fe.load_module( name )
 fe.load_module( name, version )
 ```
 
-Loads a required module. A missing or incompatible module raises a load error.
+Loads a required module. A missing or incompatible module raises a load error. When AM+ can download a matching official release, initialization restarts after installation.
 
 **Parameters**
 

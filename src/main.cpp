@@ -61,6 +61,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 void process_args( int argc, char *argv[],
 			std::string &config_path,
+			std::string &core_update_branch,
 			bool &process_console,
 			std::string &startup_display,
 			std::string &startup_filter,
@@ -89,7 +90,7 @@ static BOOL WINAPI console_ctrl_handler( DWORD type )
 
 int main(int argc, char *argv[])
 {
-	std::string config_path, log_file;
+	std::string config_path, log_file, core_update_branch;
 	bool launch_game = false;
 	bool initial_load = true;
 	bool process_console = false;
@@ -115,9 +116,9 @@ int main(int argc, char *argv[])
 	SDL_SetHintWithPriority( SDL_HINT_VIDEO_DRIVER, "x11,wayland,kmsdrm", SDL_HINT_NORMAL );
 #endif
 
-	process_args( argc, argv, config_path, process_console, startup_display, startup_filter, startup_rom, log_file, log_level, window_topmost, window_args );
+	process_args( argc, argv, config_path, core_update_branch, process_console, startup_display, startup_filter, startup_rom, log_file, log_level, window_topmost, window_args );
 
-	FeSettings feSettings( config_path );
+	FeSettings feSettings( config_path, core_update_branch );
 	feSettings.set_window_topmost( window_topmost );
 
 	FeWindowPosition win_pos;
@@ -250,7 +251,10 @@ int main(int argc, char *argv[])
 
 #ifdef USE_LIBCURL
 	if ( feSettings.get_info_bool( FeSettings::CheckForUpdates ) )
+	{
 		versionChecker.initiate();
+		feSettings.core().start_update_check();
+	}
 #endif
 
 	// Only show intro if there are displays configured
@@ -1296,6 +1300,15 @@ int main(int argc, char *argv[])
 			}
 		}
 
+		if ( feOverlay.show_core_update() )
+		{
+			redraw = true;
+			continue;
+		}
+
+		if ( !exit_selected && window.isOpen() && feVM.reload_after_core_update() )
+			redraw = true;
+
 		if ( feSettings.get_present_state() == FeSettings::Layout_Showing && ( feSettings.displays_count() < 1 ) )
 		{
 			feOverlay.splash_logo( _( "Press TAB to Configure" ) );
@@ -1361,6 +1374,7 @@ int main(int argc, char *argv[])
 	soundsys.stop();
 
 #ifdef USE_LIBCURL
+	feSettings.core().finish_update_check();
 	versionChecker.reset();
 	curl_global_cleanup();
 #endif

@@ -355,7 +355,7 @@ private:
 	bool get_game_overview_filepath( const std::string &emu, const std::string &romname, std::string &path );
 
 public:
-	FeSettings( const std::string &config_dir );
+	FeSettings( const std::string &config_dir, const std::string &core_update_branch={} );
 
 	void load();
 	void save_state();
@@ -559,6 +559,7 @@ public:
 	std::string get_config_read_path( const char *name ) const;
 	const std::string &get_user_dir() const { return m_core.user_dir(); }
 	FeCore &core() { return m_core; }
+	void activate_core_update();
 	bool resolve_content( std::string &result, const char *subdir, const std::string &name ) const;
 	bool config_file_exists() const;
 
