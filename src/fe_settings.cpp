@@ -136,6 +136,17 @@ bool FeSettings::resolve_content(
 	return m_core.find( ( subdir ? std::string( subdir ) : std::string() ) + name, result );
 }
 
+void FeSettings::activate_core_update()
+{
+	if ( !m_core.activate_updates() ) return;
+	m_path_cache.clear();
+	m_layout_dirs.clear();
+	fe_zip_clear_cache();
+	FeImageLoader::get_ref().prune_cache( true );
+	FeResourceCache::get().clear( FeResourceCache::Any );
+	if ( m_current_display >= 0 ) init_display();
+}
+
 int find_idx_in_vec( int idx, const std::vector<int> &vec )
 {
 	int i=0;
@@ -347,9 +358,9 @@ namespace
 	}
 }
 
-FeSettings::FeSettings( const std::string &config_path ):
+FeSettings::FeSettings( const std::string &config_path, const std::string &core_update_branch ):
 	m_config_path( profile_path( config_path ) ),
-	m_core( m_config_path, bundled_path() ),
+	m_core( m_config_path, bundled_path(), core_update_branch ),
 	m_default_layout( "BasicPlus" ),
 	m_default_romlist( "Mame" ),
 	m_default_display( "Default Display" ),

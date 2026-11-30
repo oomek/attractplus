@@ -333,6 +333,11 @@ void FeCache::get_romlistmeta_data(
 {
 	const auto path = romlist.get_romlist_path();
 	data["romlist_mtime"] = as_str( get_file_mtime( path ) );
+	if ( m_feSettings )
+	{
+		const auto revision = m_feSettings->core().revision_for( path );
+		if ( !revision.empty() ) data["core_revision"] = revision;
+	}
 }
 
 // Ensure RomlistMeta cache is valid, call this before load_globalfilter or load_filter

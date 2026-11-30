@@ -83,7 +83,7 @@ const FeNetTask &FeNetTask::operator=( const FeNetTask &o )
 	return *this;
 }
 
-bool FeNetTask::do_task( long *code )
+bool FeNetTask::do_task( long *code, long timeout )
 {
 	const char *UA_VALUE = "Attract-Mode-Plus/3.x";
 
@@ -105,6 +105,7 @@ bool FeNetTask::do_task( long *code )
 
 	// set to complete connection within 10 seconds
 	curl_easy_setopt( curl_handle, CURLOPT_CONNECTTIMEOUT, 10L );
+	if ( timeout > 0 ) curl_easy_setopt( curl_handle, CURLOPT_TIMEOUT, timeout );
 
 	// follow redirection
 	curl_easy_setopt( curl_handle, CURLOPT_FOLLOWLOCATION, 1L );
@@ -160,8 +161,9 @@ bool FeNetTask::do_task( long *code )
 			return false;
 		}
 
-		outfile.write( &(rbuff[0]), rbuff.size() );
+		outfile.write( rbuff.data(), rbuff.size() );
 		outfile.close();
+		if ( !outfile ) return false;
 
 		m_id=m_type;
 		m_result = m_filename;
