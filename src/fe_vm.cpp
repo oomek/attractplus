@@ -62,6 +62,7 @@
 #include <iostream>
 #include <stdio.h>
 #include <ctime>
+#include <cstring>
 #include <stdarg.h>
 #include <algorithm>
 #include <cmath>
@@ -2023,8 +2024,7 @@ bool FeVM::run_layout_scripts( const std::string &nv )
 	Array obj( vm );
 	fe.Bind( _SC("obj"), obj );
 	RootTable().Bind( _SC("fe"),  fe );
-	fe.SetValue( _SC("module_dir"), "" );
-	fe.SetValue( _SC("module_file"), "" );
+	bind_frontend_version( fe );
 
 	// We keep a "non-volatile" table for use by layouts/plugins, the
 	// string content of which gets copied over from layout to layout
@@ -3007,8 +3007,7 @@ public:
 		}
 
 		Sqrat::RootTable().Bind( _SC("fe"), fe );
-		fe.SetValue( _SC("module_dir"), "" );
-		fe.SetValue( _SC("module_file"), "" );
+		FeVM::bind_frontend_version( fe );
 
 		// Load nv data for the config to use
 		fe.SetValue( _SC("nv"), Sqrat::Table() );
@@ -3807,6 +3806,60 @@ bool FeVM::do_nut( const char *script_file )
 	return found;
 }
 
+void FeVM::bind_frontend_version( Sqrat::Table &fe )
+{
+	HSQUIRRELVM vm = Sqrat::DefaultVM::Get();
+	Sqrat::Table delegate( vm );
+	delegate.SquirrelFunc( _SC("_get"), &FeVM::get_frontend_version );
+	delegate.SquirrelFunc( _SC("_set"), &FeVM::set_frontend_version );
+	sq_pushobject( vm, fe.GetObject() );
+	sq_pushobject( vm, delegate.GetObject() );
+	sq_setdelegate( vm, -2 );
+	sq_pop( vm, 1 );
+	fe.SetValue( _SC("module_dir"), "" );
+	fe.SetValue( _SC("module_file"), "" );
+}
+
+SQInteger FeVM::get_frontend_version( HSQUIRRELVM vm )
+{
+	const SQChar *key;
+	if ( SQ_FAILED( sq_getstring( vm, 2, &key ) ) || std::strcmp( key, "version" ) )
+	{
+		sq_pushnull( vm );
+		return sq_throwobject( vm );
+	}
+	auto &fev = *static_cast<FeVM *>( sq_getforeignptr( vm ) );
+	auto &versions = fev.m_modules.frontend_versions;
+	const auto version = versions.find( fev.m_script_id );
+	sq_pushinteger( vm, version == versions.end() ? 0 : version->second );
+	return 1;
+}
+
+SQInteger FeVM::set_frontend_version( HSQUIRRELVM vm )
+{
+	const SQChar *key;
+	if ( SQ_FAILED( sq_getstring( vm, 2, &key ) ) || std::strcmp( key, "version" ) )
+	{
+		sq_pushnull( vm );
+		return sq_throwobject( vm );
+	}
+	auto &fev = *static_cast<FeVM *>( sq_getforeignptr( vm ) );
+	SQInteger version;
+	if ( fev.m_modules.depth ) return sq_throwerror( vm, _SC("Set fe.version in the calling script") );
+	if ( sq_gettype( vm, 3 ) != OT_INTEGER || SQ_FAILED( sq_getinteger( vm, 3, &version ) )
+		|| version <= 0 || version > std::numeric_limits<int>::max() )
+		return sq_throwerror( vm, _SC("fe.version requires a positive frontend version number") );
+	if ( version > FE_VERSION_NUM )
+	{
+		const std::string message = "Script requires AM+ version " + std::to_string( version )
+			+ " or newer. Running version: " + FE_VERSION + '.';
+		if ( fev.m_modules.initializing && fev.m_modules.error.empty() ) fev.m_modules.error = message;
+		return sq_throwerror( vm, message.c_str() );
+	}
+	fev.m_modules.frontend_versions[fev.m_script_id] = static_cast<int>( version );
+	return 0;
+}
+
 SQInteger FeVM::load_module( HSQUIRRELVM vm )
 {
 	auto &fev = *static_cast<FeVM *>( sq_getforeignptr( vm ) );
@@ -3818,10 +3871,29 @@ SQInteger FeVM::load_module( HSQUIRRELVM vm )
 	};
 	const SQChar *name;
 	const auto argc = sq_gettop( vm );
-	if ( argc != 2 || SQ_FAILED( sq_getstring( vm, 2, &name ) ) )
-		return invalid_argument( "fe.load_module expects a module name" );
+	if ( argc < 2 || argc > 3 || SQ_FAILED( sq_getstring( vm, 2, &name ) ) )
+		return invalid_argument( "fe.load_module expects a name and optional version" );
+
+	FeModuleVersion request;
+	if ( argc == 3 )
+	{
+		if ( sq_gettype( vm, 3 ) == OT_INTEGER )
+		{
+			SQInteger major;
+			sq_getinteger( vm, 3, &major );
+			request = FeModuleVersion::parse( std::to_string( major ) );
+		}
+		else if ( sq_gettype( vm, 3 ) == OT_STRING )
+		{
+			const SQChar *value;
+			sq_getstring( vm, 3, &value );
+			request = FeModuleVersion::parse( value );
+		}
+		if ( !request.length ) return invalid_argument( "Invalid module version" );
+	}
 
 	fev.lock_layout_version();
+	const bool newest = state.frontend_versions.count( fev.m_script_id ) != 0;
 	std::string module( name );
 	std::replace( module.begin(), module.end(), '\\', '/' );
 	const auto slash = module.find( '/' );
@@ -3830,19 +3902,21 @@ SQInteger FeVM::load_module( HSQUIRRELVM vm )
 	const std::string suffix = slash == std::string::npos ? "" : module.substr( slash+1 );
 	std::string path, dir, file;
 	std::string package;
-	if ( fev.m_feSettings->get_module_path( module, dir, file ) )
+	if ( !request.length && fev.m_feSettings->get_module_path( module, dir, file ) )
 	{
 		path = dir + file;
 		if ( suffix.empty() ) package = path;
 	}
+	else if ( !suffix.empty() && request.length )
+		return sq_throwerror( vm, _SC("Module paths do not accept a version") );
 	else
 	{
 		const auto selected = state.loaded.find( id );
 		const auto *loaded = selected == state.loaded.end() ? nullptr : &selected->second;
-		if ( loaded && ( !suffix.empty() || loaded->default_requested ) )
+		if ( loaded && ( !suffix.empty() || ( !request.length && loaded->default_requests[newest] ) ) )
 			path = loaded->path;
 		else
-			fev.m_feSettings->core().get_module( id, {}, false, path, true,
+			fev.m_feSettings->core().get_module( id, request, newest, path, true,
 				loaded ? &loaded->path : nullptr );
 		if ( !path.empty() )
 		{
@@ -3863,6 +3937,7 @@ SQInteger FeVM::load_module( HSQUIRRELVM vm )
 		}
 	}
 
+	const std::string requirement = request.length ? " " + request.str() : "";
 	auto failure = [&]( const std::string &error )
 	{
 		if ( state.initializing && state.error.empty() )
@@ -3873,13 +3948,13 @@ SQInteger FeVM::load_module( HSQUIRRELVM vm )
 	};
 
 	if ( path.empty() || !file_exists( path ) )
-		return failure( "Required module is unavailable: " + module );
+		return failure( "Required module is unavailable: " + module + requirement );
 	if ( !package.empty() )
 	{
 		const auto selected = state.loaded.try_emplace( id, ModuleState::LoadedModule{ package } );
 		if ( selected.first->second.path != package )
 			return failure( "Conflicting module versions requested for " + id );
-		if ( suffix.empty() ) selected.first->second.default_requested = true;
+		if ( suffix.empty() && !request.length ) selected.first->second.default_requests[newest] = true;
 	}
 	if ( !state.running.insert( path ).second )
 		return failure( "Circular module loading: " + module );
@@ -3901,7 +3976,7 @@ SQInteger FeVM::load_module( HSQUIRRELVM vm )
 		fe.Bind( _SC("module_dir"), previous_dir );
 		fe.Bind( _SC("module_file"), previous_file );
 	}
-	if ( !error.empty() ) return failure( "Error loading module " + module + "\n" + error );
+	if ( !error.empty() ) return failure( "Error loading module " + module + requirement + "\n" + error );
 	sq_pushbool( vm, SQTrue );
 	return 1;
 }

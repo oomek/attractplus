@@ -1315,6 +1315,7 @@ Execute another Squirrel script.
 
 ```squirrel
 fe.load_module( name )
+fe.load_module( name, version )
 ```
 
 Loads a required module. A missing or incompatible module raises a load error.
@@ -1322,12 +1323,17 @@ Loads a required module. A missing or incompatible module raises a load error.
 **Parameters**
 
 -  `name` - The module name. A path relative to `modules/` can also load a local module script.
+-  `version` - Optional. `2` or `"2"` selects the newest installed 2.x release. `"2.5"` requires 2.5.0 or newer within 2.x. `"2.5.0"` selects that exact release.
 
-A compatible module in `user/modules/` takes precedence. For bundled modules, AM+ loads the latest installed release in the oldest bundled major.
+With no version argument, a compatible custom module takes precedence. For official modules, setting [`fe.version`](#feversion) selects the newest bundled major. Otherwise AM+ selects the oldest bundled major. Within that major, AM+ loads the latest installed release.
 
 **Return Value**
 
 -  `true` when the module loads.
+
+### `fe.version`
+
+Set the minimum AM+ version using the same integer format as `FeVersionNum`. For example, `fe.version = 400` requires AM+ 4.0.0 or newer. Declare it before loading modules. `fe.layout.version` selects the layout model independently.
 
 ---
 
