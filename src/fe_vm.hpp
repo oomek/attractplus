@@ -98,9 +98,10 @@ private:
 		struct LoadedModule
 		{
 			std::string path;
-			bool default_requested = false;
+			bool default_requests[2]{};
 		};
 
+		std::map<int, int> frontend_versions;
 		std::map<std::string, LoadedModule> loaded;
 		std::set<std::string> running;
 		std::string error;
@@ -204,6 +205,9 @@ public:
 	void vm_init();
 	bool on_new_layout();
 	bool run_layout_scripts( const std::string &nv );
+	static void bind_frontend_version( Sqrat::Table &fe );
+	static SQInteger get_frontend_version( HSQUIRRELVM vm );
+	static SQInteger set_frontend_version( HSQUIRRELVM vm );
 	bool on_tick();
 	void on_transition( FeTransitionType, int var );
 	void init_with_default_layout();
