@@ -1241,7 +1241,7 @@ void FeWindow::initial_create()
 		{
 			m_win_pos.m_pos = Vec2i( x, y );
 			m_win_pos.m_size = Vec2u( static_cast<unsigned int>( w ), static_cast<unsigned int>( h ) );
-			m_win_pos.load_from_file( m_fes.get_config_dir() + FE_CFG_SUBDIR + FE_WINDOW_FILE );
+			m_win_pos.load_from_file( m_fes.get_config_read_path( FE_WINDOW_FILE ) );
 		}
 
 		// Minimum window size (1x1) prevents (0x0) crash (may be set in window.am or commandline)
@@ -1765,7 +1765,7 @@ void FeWindow::save()
 			SDL_GetWindowPosition( window, &x, &y );
 			SDL_GetWindowSize( window, &w, &h );
 			FeWindowPosition win_pos( Vec2i( x, y ), Vec2u( static_cast<unsigned int>( w ), static_cast<unsigned int>( h ) ) );
-			win_pos.save( m_fes.get_config_dir() + FE_CFG_SUBDIR + FE_WINDOW_FILE );
+			win_pos.save( m_fes.get_user_dir() + FE_CFG_SUBDIR + FE_WINDOW_FILE );
 		}
 	}
 }

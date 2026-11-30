@@ -130,6 +130,18 @@ static SQInteger _file_releasehook(SQUserPointer p, SQInteger size)
 	return 1;
 }
 
+static SQFILEWRITECHECK _file_write_check = nullptr;
+
+void sqstd_setfilewritecheck(SQFILEWRITECHECK check)
+{
+	_file_write_check = check;
+}
+
+SQBool sqstd_canwritefile(HSQUIRRELVM v, const SQChar *path)
+{
+	return !_file_write_check || _file_write_check(v, path);
+}
+
 static SQInteger _file_constructor(HSQUIRRELVM v)
 {
 	const SQChar *filename,*mode;
@@ -139,6 +151,9 @@ static SQInteger _file_constructor(HSQUIRRELVM v)
 	if(sq_gettype(v,2) == OT_STRING && sq_gettype(v,3) == OT_STRING) {
 		sq_getstring(v, 2, &filename);
 		sq_getstring(v, 3, &mode);
+		for (const SQChar *c = mode; *c; ++c)
+			if ((*c == 'w' || *c == 'a' || *c == '+') && !sqstd_canwritefile(v, filename))
+				return sq_throwerror(v, _SC("Cannot modify core content"));
 		newf = sqstd_fopen(filename, mode);
 		if(!newf) return sq_throwerror(v, _SC("cannot open file"));
 	} else if(sq_gettype(v,2) == OT_USERPOINTER) {
@@ -366,6 +381,7 @@ SQRESULT sqstd_dofile(HSQUIRRELVM v,const SQChar *filename,SQBool retval,SQBool 
 
 SQRESULT sqstd_writeclosuretofile(HSQUIRRELVM v,const SQChar *filename)
 {
+	if (!sqstd_canwritefile(v, filename)) return sq_throwerror(v,_SC("Cannot modify core content"));
 	SQFILE file = sqstd_fopen(filename,_SC("wb+"));
 	if(!file) return sq_throwerror(v,_SC("cannot open the file"));
 	if(SQ_SUCCEEDED(sq_writeclosure(v,file_write,file))) {

@@ -2901,7 +2901,7 @@ void FePresent::load_screensaver()
 	// Run the script which actually sets up the screensaver
 	//
 	m_layout_time.reset();
-	on_new_layout();
+	if ( !on_new_layout() ) return;
 
 	//
 	// if there is no screen saver script then do a blank screen
@@ -2938,7 +2938,7 @@ void FePresent::load_layout( bool initial_load )
 	m_layout_time_old = FeTime();
 	m_layout_has_content = false;
 
-	on_new_layout();
+	if ( !on_new_layout() ) return;
 
 	// make things usable if the layout is empty
 	if ( !m_layout_has_content )
