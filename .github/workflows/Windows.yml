@@ -26,6 +26,7 @@ jobs:
       with:
         path: am
         submodules: 'true'
+        fetch-depth: 0
 
     - name: Prepare
       id: vars
@@ -95,10 +96,17 @@ jobs:
             [ -f "$dll" ] && cp "$dll" "${GITHUB_WORKSPACE}"/artifacts/
          done
         done
-        cp am/attract* "${GITHUB_WORKSPACE}"/artifacts/
-        cp -R am/config/* "${GITHUB_WORKSPACE}"/artifacts/
+        if compgen -G "$GITHUB_WORKSPACE/artifacts/*.dll" >/dev/null; then
+         echo "The portable Windows build requires static dependencies"
+         exit 1
+        fi
+        cp am/*.exe "$GITHUB_WORKSPACE/artifacts/"
+        mkdir -p "$GITHUB_WORKSPACE/artifacts/core" "$GITHUB_WORKSPACE/artifacts/user/config"
+        cp -R am/core/. "$GITHUB_WORKSPACE/artifacts/core/"
+        python3 am/util/core-content.py bundle "$GITHUB_WORKSPACE/artifacts/core" --repo am
     - name: Upload artifacts
       uses: actions/upload-artifact@v7
       with:
         name: Windows
         path: ./artifacts/
+        include-hidden-files: true

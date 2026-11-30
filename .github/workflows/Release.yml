@@ -36,7 +36,8 @@ jobs:
         echo "current_tag=${tag}" >> $GITHUB_OUTPUT
         mkdir -p "${GITHUB_WORKSPACE}"/artifacts_for_release
         find "${GITHUB_WORKSPACE}"/artifacts/ -type f -name '*.deb' -exec cp -v "{}" "${GITHUB_WORKSPACE}"/artifacts_for_release \;
-        7z a "${GITHUB_WORKSPACE}"/artifacts_for_release/"attractplus_${GITHUB_REF#refs/*/}_Windows.7z" ./artifacts/Windows/*
+        mkdir -p artifacts/Windows/core artifacts/Windows/user/config
+        (cd artifacts/Windows && 7z a "$GITHUB_WORKSPACE/artifacts_for_release/attractplus_${GITHUB_REF#refs/*/}_Windows.7z" ./*)
         7z a "${GITHUB_WORKSPACE}"/artifacts_for_release/"attractplus_${GITHUB_REF#refs/*/}_MacOS.7z" ./artifacts/MacOS/*
 
     - name: Create Release

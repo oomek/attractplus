@@ -122,7 +122,7 @@ void process_args( int argc, char *argv[],
 			}
 			else
 			{
-				FeLog() << "Error, no config directory specified with --config option." << std::endl;
+				FeLog() << "Error, no profile directory specified with --config option." << std::endl;
 				exit(1);
 			}
 		}
@@ -402,7 +402,7 @@ void process_args( int argc, char *argv[],
 #ifndef SDL_PLATFORM_WINDOWS
 			write_option( "-n, --console", "Enable script console" );
 #endif
-			write_option( "-c, --config <dir>", "Set the directory containing attract.cfg" );
+			write_option( "-c, --config <dir>", "Set the profile directory" );
 			write_option( "-d, --display <display> [filter] [rom]", "Show the given Display, Filter, and Rom on startup" );
 			write_option( "-w, --window <x> <y> <w> <h>", "Set the position and size for window modes" );
 			write_option( "-t, --topmost", "Keep the window always on top" );
@@ -417,7 +417,8 @@ void process_args( int argc, char *argv[],
 	if ( !task_list.empty() )
 	{
 		FeSettings feSettings( config_path );
-		feSettings.load_from_file( feSettings.get_config_dir() + FE_CFG_FILE );
+		feSettings.load_from_file( feSettings.config_file_exists()
+			? feSettings.get_config_read_path( FE_CFG_FILE ) : feSettings.get_config_dir() + FE_CFG_FILE );
 
 		int retval = feSettings.build_romlist( task_list, output_name, filter, full );
 		exit( retval ? 0 : 1 );

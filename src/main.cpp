@@ -139,7 +139,7 @@ int main(int argc, char *argv[])
 #if defined(SDL_PLATFORM_WINDOWS) && !defined(WINDOWS_CONSOLE)
 	if ( log_file.empty() ) // on windows non-console version, write log to "last_run.log" by default
 	{
-		log_file = feSettings.get_config_dir();
+		log_file = feSettings.get_user_dir();
 		log_file += "last_run.log";
 	}
 #endif
@@ -820,7 +820,7 @@ int main(int argc, char *argv[])
 				case FeInputMap::ScreenShot:
 					{
 						std::string filename;
-						get_available_filename( feSettings.get_config_dir(),
+						get_available_filename( feSettings.get_user_dir(),
 										"screen", ".png", filename );
 						std::ignore = window.save_screenshot( filename );
 					}

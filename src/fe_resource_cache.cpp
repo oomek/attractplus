@@ -1,10 +1,11 @@
 #include "fe_resource_cache.hpp"
 #include "fe_base.hpp"
+#include "fe_cache.hpp"
 #include "image_loader.hpp"
 #include "fe_present.hpp"
 #include "fe_util.hpp"
 #include "fe_glslang.hpp"
-#include <fstream>
+#include "nowide/fstream.hpp"
 
 #include <condition_variable>
 #include <atomic>
@@ -448,20 +449,6 @@ namespace
 		return base + "/" + suffix;
 	}
 
-	std::string get_base_path()
-	{
-		return get_program_path();
-	}
-
-	std::string get_shader_cache_base_path()
-	{
-#if !defined( SDL_PLATFORM_WINDOWS )
-		return absolute_path( clean_path( std::string( FE_DEFAULT_CFG_PATH ) + FE_CACHE_SUBDIR ) );
-#else
-		return join_path( get_base_path(), FE_CACHE_SUBDIR );
-#endif
-	}
-
 	struct ShaderCompileCacheEntry
 	{
 		std::string key;
@@ -477,15 +464,9 @@ namespace
 		}
 	};
 
-	bool file_exists( const std::string &path )
-	{
-		std::ifstream stream( path.c_str(), std::ios::binary );
-		return stream.good();
-	}
-
 	bool read_binary_file( const std::string &path, std::vector<Uint8> &code )
 	{
-		std::ifstream stream( path.c_str(), std::ios::binary );
+		nowide::ifstream stream( path.c_str(), std::ios::binary );
 		if ( !stream )
 			return false;
 
@@ -506,7 +487,7 @@ namespace
 		if ( code.empty() )
 			return false;
 
-		std::ofstream stream( path.c_str(), std::ios::binary | std::ios::trunc );
+		nowide::ofstream stream( path.c_str(), std::ios::binary | std::ios::trunc );
 		if ( !stream )
 			return false;
 
@@ -520,23 +501,23 @@ namespace
 		bool vertex_stage,
 		ShaderBlob &blob, const std::string &root )
 	{
-		std::string cache_root = root;
-		confirm_directory( cache_root, "" );
-		confirm_directory( cache_root, "shaders/" );
-		cache_root = join_path( cache_root, "shaders/" );
-		confirm_directory( cache_root, "sdl3/" );
-		cache_root = join_path( cache_root, "sdl3/" );
-
 		std::string shader_name = path_filename( source_id );
 		if ( shader_name.empty() )
 			shader_name = source_id;
 
-		const std::string cache_name =
-			sanitize_filename( shader_name ) + "-" + std::to_string( std::hash<std::string>{}( translated_source ) );
-		const std::string stage_name = vertex_stage ? "vert" : "frag";
-		const std::string spirv_path = join_path( cache_root, cache_name + "." + stage_name + ".spv" );
+		std::string spirv_path;
+		if ( !root.empty() )
+		{
+			confirm_directory( root, "shaders/" );
+			const std::string shader_root = join_path( root, "shaders/" );
+			confirm_directory( shader_root, "sdl3/" );
+			const std::string cache_name = sanitize_filename( shader_name ) + "-"
+				+ std::to_string( std::hash<std::string>{}( translated_source ) );
+			const std::string stage_name = vertex_stage ? "vert" : "frag";
+			spirv_path = join_path( shader_root, "sdl3/" + cache_name + "." + stage_name + ".spv" );
+		}
 		bool compiled = false;
-		if ( !file_exists( spirv_path ) || !read_binary_file( spirv_path, blob.code ) || blob.code.empty() )
+		if ( spirv_path.empty() || !read_binary_file( spirv_path, blob.code ) || blob.code.empty() )
 		{
 			std::string diagnostics;
 			blob.code.clear();
@@ -553,7 +534,8 @@ namespace
 			if ( !diagnostics.empty() )
 				FeDebug() << "SDL: " << diagnostics << std::endl;
 
-			write_binary_file( spirv_path, blob.code );
+			if ( !spirv_path.empty() )
+				write_binary_file( spirv_path, blob.code );
 		}
 
 		if ( compiled )
@@ -584,7 +566,7 @@ bool compile_shader_blob( const std::string &source_id, const std::string &sourc
 	if ( request ) *request = entry;
 	if ( !entry->started.exchange( true ) )
 	{
-		const auto root = get_shader_cache_base_path();
+		const auto root = FeCache::get_cache_path();
 		auto compile = [entry, source_id, source, vertex, root, key]
 		{
 			try { entry->compile_failed = !compile_shader_blob_uncached( source_id, source, vertex, entry->blob, root ); }

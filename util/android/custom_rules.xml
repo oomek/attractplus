@@ -3,16 +3,16 @@
     <target name="-pre-compile">
 
         <!-- copy config files to assets -->
-        <property name="config.dir" location="../../config" />
+        <property name="config.dir" location="../../core" />
         <echo message="Copying '${config.dir}' to assets" />
 
         <copy todir="assets">
-         <fileset dir="../../config" />
+         <fileset dir="../../core" />
         </copy>
 
         <!-- create manifest of copied config files -->
         <path id="example.path">
-         <fileset dir="../../config" />
+         <fileset dir="../../core" />
         </path>
 
         <!-- Format path -->

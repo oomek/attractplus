@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sqstdsystem.h>
+#include <sqstdio.h>
 
 #ifdef SQUNICODE
 #include <wchar.h>
@@ -60,6 +61,7 @@ static SQInteger _system_remove(HSQUIRRELVM v)
 {
 	const SQChar *s;
 	sq_getstring(v,2,&s);
+	if (!sqstd_canwritefile(v, s)) return sq_throwerror(v, _SC("Cannot modify core content"));
 	if(scremove(s)==-1)
 		return sq_throwerror(v,_SC("remove() failed"));
 	return 0;
@@ -70,6 +72,8 @@ static SQInteger _system_rename(HSQUIRRELVM v)
 	const SQChar *oldn,*newn;
 	sq_getstring(v,2,&oldn);
 	sq_getstring(v,3,&newn);
+	if (!sqstd_canwritefile(v, oldn) || !sqstd_canwritefile(v, newn))
+		return sq_throwerror(v, _SC("Cannot modify core content"));
 	if(screname(oldn,newn)==-1)
 		return sq_throwerror(v,_SC("rename() failed"));
 	return 0;

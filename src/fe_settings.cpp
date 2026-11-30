@@ -45,6 +45,7 @@
 #include "language.h"
 
 #include <SDL3/SDL_platform_defines.h>
+#include <SDL3/SDL_filesystem.h>
 
 #include "media.hpp" // for FeMedia::is_supported_media(), get/set_current_decoder()
 
@@ -127,34 +128,12 @@ namespace {
 	std::mt19937 rnd{ std::random_device{}() };
 }
 
-//
-// Populates result with valid config path, returns false if no path exists
-// - config_path + subdir + name
-// - FE_DATA_PATH + subdir + name
-//
-bool internal_resolve_config_file(
-	const std::string &config_path,
+bool FeSettings::resolve_content(
 	std::string &result,
 	const char *subdir,
-	const std::string &name )
+	const std::string &name ) const
 {
-	std::string path;
-	if ( subdir ) path += subdir;
-	path += name;
-
-	if ( path_exists( config_path + path ) )
-	{
-		result = config_path + path;
-		return true;
-	}
-
-	if ( FE_DATA_PATH != NULL && path_exists( FE_DATA_PATH + path ) )
-	{
-		result = FE_DATA_PATH + path;
-		return true;
-	}
-
-	return false;
+	return m_core.find( ( subdir ? std::string( subdir ) : std::string() ) + name, result );
 }
 
 int find_idx_in_vec( int idx, const std::vector<int> &vec )
@@ -345,11 +324,36 @@ std::vector<std::string> FeSettings::uiColorDispTokens =
 	"White"
 };
 
+namespace
+{
+	std::string profile_path( const std::string &path )
+	{
+		std::string base = FE_DEFAULT_CFG_PATH;
+#ifdef SDL_PLATFORM_WINDOWS
+		if ( const char *exe = SDL_GetBasePath() ) base = exe;
+#endif
+		std::string result = absolute_path( clean_path( path.empty() ? base : path, true ) );
+		if ( result.empty() ) result = absolute_path( "." );
+		if ( result.back() != '/' && result.back() != '\\' ) result += '/';
+		return result;
+	}
+
+	std::string bundled_path()
+	{
+#ifdef SDL_PLATFORM_WINDOWS
+		if ( const char *exe = SDL_GetBasePath() ) return std::string( exe ) + "core";
+#endif
+		return FE_DATA_PATH ? FE_DATA_PATH : "";
+	}
+}
+
 FeSettings::FeSettings( const std::string &config_path ):
+	m_config_path( profile_path( config_path ) ),
+	m_core( m_config_path, bundled_path() ),
 	m_default_layout( "BasicPlus" ),
 	m_default_romlist( "Mame" ),
 	m_default_display( "Default Display" ),
-	m_rl( m_config_path ),
+	m_rl( m_core.user_dir(), &m_core ),
 	m_inputmap(),
 	m_saver_params( FeLayoutInfo::ScreenSaver ),
 	m_intro_params( FeLayoutInfo::Intro ),
@@ -420,19 +424,7 @@ FeSettings::FeSettings( const std::string &config_path ):
 	m_ui_color( FeSettings::uiColorTokens[ FE_DEFAULT_UI_COLOR_TOKEN ] ),
 	m_split_config_format( false )
 {
-	if ( config_path.empty() )
-		m_config_path = absolute_path( clean_path(FE_DEFAULT_CFG_PATH) );
-	else
-		m_config_path = absolute_path( clean_path( config_path, true ) );
-
-	// absolute_path can drop the trailing slash
-	if (
-#ifdef SDL_PLATFORM_WINDOWS
-			(m_config_path[m_config_path.size()-1] != '\\') &&
-#endif
-			(m_config_path[m_config_path.size()-1] != '/') )
-		m_config_path += '/';
-
+	m_core.migrate();
 	FeCache::set_settings( this );
 	load_default_display();
 }
@@ -457,8 +449,8 @@ void FeSettings::load()
 
 	std::string load_language( FE_DEFAULT_LANGUAGE );
 
-	// Try to load from config/attract.cfg (new format)
-	std::string filename = m_config_path + FE_CFG_SUBDIR + FE_CFG_FILE;
+	// Try the split configuration before the original single file.
+	std::string filename = get_config_read_path( FE_CFG_FILE );
 
 	if (( FE_DATA_PATH != NULL ) && ( !directory_exists( FE_DATA_PATH ) ))
 	{
@@ -504,23 +496,18 @@ void FeSettings::load()
 
 			load_language = m_language;
 
-			// Migrate configuration files to config subdirectory
-			FeLog() << "Migrating configuration files to 'config' subdirectory" << std::endl;
-			confirm_directory( m_config_path, FE_CFG_SUBDIR );
+			FeLog() << "Migrating configuration files to " << get_user_dir() << FE_CFG_SUBDIR << std::endl;
+			confirm_directory( get_user_dir(), FE_CFG_SUBDIR );
 
 			// Copy state files to new location
-			std::string config_dir = m_config_path + FE_CFG_SUBDIR;
-			copy_file( m_config_path + FE_STATE_FILE, config_dir + FE_STATE_FILE );
-			copy_file( m_config_path + FE_WINDOW_FILE, config_dir + FE_WINDOW_FILE );
-			copy_file( m_config_path + FE_SCRIPT_NV_FILE, config_dir + FE_SCRIPT_NV_FILE );
-			copy_file( m_config_path + FE_LAYOUT_NV_FILE, config_dir + FE_LAYOUT_NV_FILE );
+			for ( const auto *name : { FE_STATE_FILE, FE_WINDOW_FILE, FE_SCRIPT_NV_FILE, FE_LAYOUT_NV_FILE } )
+				if ( !file_exists( get_config_read_path( name ) ) )
+					copy_file( m_config_path + name, get_user_dir() + FE_CFG_SUBDIR + name );
+			load_displays_configs();
+			load_plugins_configs();
+			load_layouts_configs();
+			save( true );
 		}
-	}
-
-	// If we just migrated, save the configuration files
-	if ( !m_split_config_format && file_exists( m_config_path + FE_CFG_FILE ) )
-	{
-		save();
 	}
 
 	// Load language strings now.
@@ -862,9 +849,7 @@ void FeSettings::init_display()
 	m_layout_dirs.clear();
 
 	std::string list_path;
-	if ( !internal_resolve_config_file(
-		m_config_path,
-		list_path,
+	if ( !resolve_content( list_path,
 		FE_ROMLIST_SUBDIR,
 		romlist_name + FE_ROMLIST_FILE_EXTENSION
 	))
@@ -907,7 +892,7 @@ void FeSettings::construct_display_maps()
 
 void FeSettings::load_displays_configs()
 {
-	std::string displays_file = m_config_path + FE_CFG_SUBDIR + FE_DISPLAYS_FILE;
+	const auto displays_file = get_config_read_path( FE_DISPLAYS_FILE );
 
 	if ( file_exists( displays_file ) )
 	{
@@ -922,7 +907,7 @@ void FeSettings::load_displays_configs()
 
 void FeSettings::save_displays_configs() const
 {
-	std::string displays_file = m_config_path + FE_CFG_SUBDIR + FE_DISPLAYS_FILE;
+	std::string displays_file = get_user_dir() + FE_CFG_SUBDIR + FE_DISPLAYS_FILE;
 	nowide::ofstream file( displays_file.c_str() );
 	if ( file.is_open() )
 	{
@@ -940,7 +925,7 @@ void FeSettings::save_displays_configs() const
 
 void FeSettings::load_plugins_configs()
 {
-	std::string plugins_file = m_config_path + FE_CFG_SUBDIR + FE_PLUGINS_FILE;
+	const auto plugins_file = get_config_read_path( FE_PLUGINS_FILE );
 
 	if ( file_exists( plugins_file ) )
 	{
@@ -955,7 +940,7 @@ void FeSettings::load_plugins_configs()
 
 void FeSettings::save_plugins_configs() const
 {
-	std::string plugins_file = m_config_path + FE_CFG_SUBDIR + FE_PLUGINS_FILE;
+	std::string plugins_file = get_user_dir() + FE_CFG_SUBDIR + FE_PLUGINS_FILE;
 	nowide::ofstream file( plugins_file.c_str() );
 	if ( file.is_open() )
 	{
@@ -984,7 +969,7 @@ void FeSettings::save_plugins_configs() const
 
 void FeSettings::load_layouts_configs()
 {
-	std::string layouts_file = m_config_path + FE_CFG_SUBDIR + FE_LAYOUTS_FILE;
+	const auto layouts_file = get_config_read_path( FE_LAYOUTS_FILE );
 
 	if ( file_exists( layouts_file ) )
 	{
@@ -999,7 +984,7 @@ void FeSettings::load_layouts_configs()
 
 void FeSettings::save_layouts_configs() const
 {
-	std::string layouts_file = m_config_path + FE_CFG_SUBDIR + FE_LAYOUTS_FILE;
+	std::string layouts_file = get_user_dir() + FE_CFG_SUBDIR + FE_LAYOUTS_FILE;
 	nowide::ofstream file( layouts_file.c_str() );
 	if ( file.is_open() )
 	{
@@ -1018,7 +1003,7 @@ void FeSettings::migration_cleanup_dialog( FeOverlay *overlay )
 		return;
 
 	std::string old_config = m_config_path + FE_CFG_FILE;
-	std::string new_config = m_config_path + FE_CFG_SUBDIR + FE_CFG_FILE;
+	std::string new_config = get_user_dir() + FE_CFG_SUBDIR + FE_CFG_FILE;
 
 	if ( file_exists( old_config ) && file_exists( new_config ) )
 	{
@@ -1059,11 +1044,11 @@ void FeSettings::migration_cleanup_dialog( FeOverlay *overlay )
 			if ( file_exists( old_default_display ) )
 				delete_file( old_default_display );
 
-			std::string old_emulator_templates = m_config_path + FE_EMULATOR_TEMPLATES_SUBDIR;
+			std::string old_emulator_templates = get_user_dir() + FE_EMULATOR_TEMPLATES_SUBDIR;
 			if ( directory_exists( old_emulator_templates ) )
 				delete_dir( old_emulator_templates );
 
-			std::string old_scripts = m_config_path + FE_EMULATOR_SCRIPT_SUBDIR;
+			std::string old_scripts = get_user_dir() + FE_EMULATOR_SCRIPT_SUBDIR;
 			if ( directory_exists( old_scripts ) )
 				delete_dir( old_scripts );
 		}
@@ -1090,11 +1075,8 @@ void FeSettings::save_state()
 	if ( m_rl.save_state() )
 		m_display_sizes.clear();
 
-	std::string filename( m_config_path );
-	confirm_directory( m_config_path, FE_CFG_SUBDIR );
-
-	filename += FE_CFG_SUBDIR;
-	filename += FE_STATE_FILE;
+	confirm_directory( get_user_dir(), FE_CFG_SUBDIR );
+	const auto filename = get_user_dir() + FE_CFG_SUBDIR + FE_STATE_FILE;
 
 	nowide::ofstream outfile( filename.c_str() );
 	if ( outfile.is_open() )
@@ -1124,10 +1106,7 @@ void FeSettings::load_state()
 		return;
 	}
 
-	std::string filename( m_config_path );
-	filename += FE_CFG_SUBDIR;
-	filename += FE_STATE_FILE;
-
+	const auto filename = get_config_read_path( FE_STATE_FILE );
 	nowide::ifstream myfile( filename.c_str() );
 	std::string line;
 
@@ -1683,8 +1662,7 @@ bool FeSettings::get_path(
 	switch ( tt )
 	{
 	case Intro:
-		if ( internal_resolve_config_file( m_config_path,
-				temp, FE_INTRO_SUBDIR, FE_INTRO_FILE ) )
+		if ( resolve_content( temp, FE_INTRO_SUBDIR, FE_INTRO_FILE ) )
 		{
 			size_t len = temp.find_last_of( "/\\" );
 			ASSERT( len != std::string::npos );
@@ -1696,8 +1674,7 @@ bool FeSettings::get_path(
 		return false;
 
 	case Loader:
-		if ( internal_resolve_config_file( m_config_path,
-				temp, FE_LOADER_SUBDIR, FE_LOADER_FILE ) )
+		if ( resolve_content( temp, FE_LOADER_SUBDIR, FE_LOADER_FILE ) )
 		{
 			size_t len = temp.find_last_of( "/\\" );
 			ASSERT( len != std::string::npos );
@@ -1709,8 +1686,7 @@ bool FeSettings::get_path(
 		return false;
 
 	case ScreenSaver:
-		if ( internal_resolve_config_file( m_config_path,
-				temp, FE_SCREENSAVER_SUBDIR, FE_SCREENSAVER_FILE ) )
+		if ( resolve_content( temp, FE_SCREENSAVER_SUBDIR, FE_SCREENSAVER_FILE ) )
 		{
 			size_t len = temp.find_last_of( "/\\" );
 			ASSERT( len != std::string::npos );
@@ -1848,27 +1824,23 @@ bool FeSettings::get_layout_dir(
 		return !layout_dir.empty();
 	}
 
-	std::string temp;
-	if ( internal_resolve_config_file( m_config_path, layout_dir,
-			FE_LAYOUT_SUBDIR, layout_name + "/" ) )
+	for ( const auto &root : m_core.content_roots() )
 	{
-		m_layout_dirs[layout_name] = layout_dir;
-		return true;
-	}
-
-	int i=0;
-	while ( FE_ARCHIVE_EXT[i] != NULL )
-	{
-		if ( internal_resolve_config_file( m_config_path,
-				layout_dir,
-				FE_LAYOUT_SUBDIR,
-				layout_name + FE_ARCHIVE_EXT[i] ) )
+		const auto base = root + FE_LAYOUT_SUBDIR + layout_name;
+		if ( directory_exists( base ) )
 		{
-			m_layout_dirs[layout_name] = layout_dir;
+			layout_dir = m_layout_dirs[layout_name] = base + '/';
 			return true;
 		}
-
-		i++;
+		for ( int i=0; FE_ARCHIVE_EXT[i]; ++i )
+		{
+			const auto archive = base + FE_ARCHIVE_EXT[i];
+			if ( file_exists( archive ) )
+			{
+				layout_dir = m_layout_dirs[layout_name] = archive;
+				return true;
+			}
+		}
 	}
 
 	m_layout_dirs[layout_name] = "";
@@ -1926,8 +1898,14 @@ const std::string &FeSettings::get_config_dir() const
 
 bool FeSettings::config_file_exists() const
 {
-	std::string config_file = m_config_path + FE_CFG_SUBDIR + FE_CFG_FILE;
-	return file_exists( config_file );
+	return file_exists( get_config_read_path( FE_CFG_FILE ) );
+}
+
+std::string FeSettings::get_config_read_path( const char *name ) const
+{
+	const auto current = get_user_dir() + FE_CFG_SUBDIR + name;
+	const auto previous = m_config_path + FE_CFG_SUBDIR + name;
+	return !file_exists( current ) && file_exists( previous ) ? previous : current;
 }
 
 bool FeSettings::set_display( int index, bool stack_previous )
@@ -2176,7 +2154,7 @@ bool FeSettings::load_game_extras(
 		const std::string &romname,
 		std::map<GameExtra,std::string> &extras )
 {
-	std::string path( m_config_path );
+	std::string path( get_user_dir() );
 	path += FE_ROMLIST_SUBDIR;
 	path += romlist_name;
 	path += "/";
@@ -2271,7 +2249,7 @@ void FeSettings::save_game_extras( const std::string &romlist_name,
 		const std::string &romname,
 		const std::map<GameExtra,std::string> &extras )
 {
-	std::string path( m_config_path );
+	std::string path( get_user_dir() );
 	path += FE_ROMLIST_SUBDIR;
 
 	confirm_directory( path, romlist_name );
@@ -2308,7 +2286,7 @@ void FeSettings::save_game_extras( const std::string &romlist_name,
 
 bool FeSettings::get_game_overview_filepath( const std::string &emu, const std::string &romname, std::string &path )
 {
-	path = m_config_path;
+	path = get_user_dir();
 
 	confirm_directory( path, FE_SCRAPER_SUBDIR );
 	path += FE_SCRAPER_SUBDIR;
@@ -2741,7 +2719,7 @@ bool FeSettings::get_sound_file( FeInputMap::Command c, std::string &s, bool ful
 	{
 		if ( full_path )
 		{
-			if ( !internal_resolve_config_file( m_config_path, s, FE_SOUND_SUBDIR, filename ) )
+			if ( !resolve_content( s, FE_SOUND_SUBDIR, filename ) )
 			{
 				FeLog() << "Sound file not found: " << filename << std::endl;
 				return false;
@@ -2980,7 +2958,7 @@ bool FeSettings::update_stats_absolute( int play_count, int play_time, int filte
 	if ( !rom )
 		return false;
 
-	std::string path = m_config_path + FE_STATS_SUBDIR;
+	std::string path = get_user_dir() + FE_STATS_SUBDIR;
 
 	FeDebug() << "Updating stats:"
 		<< " increment play count by " << play_count
@@ -3396,19 +3374,8 @@ void FeSettings::delete_emulator( const std::string &n )
 
 void FeSettings::get_list_of_emulators( std::vector<std::string> &emu_list, bool get_templates )
 {
-	std::string path = get_config_dir();
-
-	if ( get_templates )
-		path += FE_TEMPLATE_EMULATOR_SUBDIR;
-	else
-		path += FE_EMULATOR_SUBDIR;
-
-	get_basename_from_extension(
-		emu_list,
-		path,
-		FE_EMULATOR_FILE_EXTENSION );
-
-	std::sort( emu_list.begin(), emu_list.end() );
+	internal_gather_config_files( emu_list, FE_EMULATOR_FILE_EXTENSION,
+		get_templates ? FE_TEMPLATE_EMULATOR_SUBDIR : FE_EMULATOR_SUBDIR );
 }
 
 bool FeSettings::get_font_file(
@@ -3950,10 +3917,10 @@ int FeSettings::get_display_size( FeDisplayInfo &display )
 
 	const auto &name = display.get_romlist_name();
 	std::string path;
-	if ( name.empty() || !internal_resolve_config_file( m_config_path, path, FE_ROMLIST_SUBDIR, name + FE_ROMLIST_FILE_EXTENSION ) )
+	if ( name.empty() || !resolve_content( path, FE_ROMLIST_SUBDIR, name + FE_ROMLIST_FILE_EXTENSION ) )
 		return entry->second;
 
-	FeRomList romlist( m_config_path );
+	FeRomList romlist( get_user_dir(), &m_core );
 	int size = romlist.read_cached_display_size( path, name, display.get_global_filter(), m_group_clones );
 	if ( size < 0 && romlist.load_romlist( path, name, display, m_group_clones, m_track_usage ) )
 		size = romlist.get_display_size();
@@ -3965,7 +3932,7 @@ void FeSettings::create_filter( FeDisplayInfo &d, const std::string &name ) cons
 	FeFilter new_filter( name );
 
 	std::string defaults_file;
-	if ( internal_resolve_config_file( m_config_path, defaults_file, FE_TEMPLATE_SUBDIR, FE_FILTER_DEFAULT ) )
+	if ( resolve_content( defaults_file, FE_TEMPLATE_SUBDIR, FE_FILTER_DEFAULT ) )
 		new_filter.load_from_file( defaults_file );
 
 	d.append_filter( new_filter );
@@ -3979,7 +3946,7 @@ bool FeSettings::load_default_display()
 bool FeSettings::apply_default_display( FeDisplayInfo &display )
 {
 	std::string filename;
-	if ( !internal_resolve_config_file( m_config_path, filename, FE_TEMPLATE_SUBDIR, FE_LIST_DEFAULT ) )
+	if ( !resolve_content( filename, FE_TEMPLATE_SUBDIR, FE_LIST_DEFAULT ) )
 		return false;
 
 	display.load_from_file( filename );
@@ -3989,7 +3956,7 @@ bool FeSettings::apply_default_display( FeDisplayInfo &display )
 bool FeSettings::save_default_display()
 {
 	std::string defaults_file;
-	internal_resolve_config_file( m_config_path, defaults_file, FE_TEMPLATE_SUBDIR, FE_LIST_DEFAULT );
+	resolve_content( defaults_file, FE_TEMPLATE_SUBDIR, FE_LIST_DEFAULT );
 	nowide::ofstream outfile( defaults_file.c_str() );
 	if ( !outfile.is_open() )
 		return false;
@@ -4045,17 +4012,8 @@ FeDisplayInfo *FeSettings::create_display( const std::string &n )
 
 void FeSettings::get_layouts_list( std::vector<std::string> &layouts ) const
 {
-	std::string path = m_config_path + FE_LAYOUT_SUBDIR;
-
-	get_subdirectories( layouts, path );
-
-	if ( FE_DATA_PATH != NULL )
-	{
-		std::string t = FE_DATA_PATH;
-		t += FE_LAYOUT_SUBDIR;
-
-		get_subdirectories( layouts, t );
-	}
+	for ( const auto &root : m_core.content_roots() )
+		get_subdirectories( layouts, root + FE_LAYOUT_SUBDIR );
 
 	if ( !layouts.empty() )
 	{
@@ -4116,21 +4074,21 @@ bool FeSettings::check_romlist_configured( const std::string &n ) const
 	return false;
 }
 
-void FeSettings::save() const
+void FeSettings::save( bool missing_only ) const
 {
-	confirm_directory( m_config_path, FE_CFG_SUBDIR );
-	confirm_directory( m_config_path, FE_ROMLIST_SUBDIR );
-	confirm_directory( m_config_path, FE_EMULATOR_SUBDIR );
-	confirm_directory( m_config_path, FE_LAYOUT_SUBDIR );
-	confirm_directory( m_config_path, FE_SCREENSAVER_SUBDIR );
-	confirm_directory( m_config_path, FE_INTRO_SUBDIR );
-	confirm_directory( m_config_path, FE_MODULES_SUBDIR );
-	confirm_directory( m_config_path, FE_SOUND_SUBDIR );
-	confirm_directory( m_config_path, FE_PLUGIN_SUBDIR );
-	confirm_directory( m_config_path, FE_MENU_ART_SUBDIR );
+	confirm_directory( get_user_dir(), FE_CFG_SUBDIR );
+	confirm_directory( get_user_dir(), FE_ROMLIST_SUBDIR );
+	confirm_directory( get_user_dir(), FE_EMULATOR_SUBDIR );
+	confirm_directory( get_user_dir(), FE_LAYOUT_SUBDIR );
+	confirm_directory( get_user_dir(), FE_SCREENSAVER_SUBDIR );
+	confirm_directory( get_user_dir(), FE_INTRO_SUBDIR );
+	confirm_directory( get_user_dir(), FE_MODULES_SUBDIR );
+	confirm_directory( get_user_dir(), FE_SOUND_SUBDIR );
+	confirm_directory( get_user_dir(), FE_PLUGIN_SUBDIR );
+	confirm_directory( get_user_dir(), FE_MENU_ART_SUBDIR );
 	// no FE_LANGUAGE_SUBDIR
 
-	std::string menu_art = m_config_path;
+	std::string menu_art = get_user_dir();
 	menu_art += FE_MENU_ART_SUBDIR;
 	confirm_directory( menu_art, "flyer/" );
 	confirm_directory( menu_art, "wheel/" );
@@ -4138,13 +4096,12 @@ void FeSettings::save() const
 	confirm_directory( menu_art, "snap/" );
 	confirm_directory( menu_art, "fanart/" );
 
-	save_displays_configs();
-	save_plugins_configs();
-	save_layouts_configs();
+	if ( !missing_only || !file_exists( get_config_read_path( FE_DISPLAYS_FILE ) ) ) save_displays_configs();
+	if ( !missing_only || !file_exists( get_config_read_path( FE_PLUGINS_FILE ) ) ) save_plugins_configs();
+	if ( !missing_only || !file_exists( get_config_read_path( FE_LAYOUTS_FILE ) ) ) save_layouts_configs();
 
-	std::string filename( m_config_path );
-	filename += FE_CFG_SUBDIR;
-	filename += FE_CFG_FILE;
+	const auto filename = get_user_dir() + FE_CFG_SUBDIR + FE_CFG_FILE;
+	if ( missing_only && file_exists( filename ) ) return;
 
 	FeLog() << "Writing config to: " << filename << std::endl;
 
@@ -4191,14 +4148,8 @@ void FeSettings::get_available_plugins( std::vector < std::string > &ll ) const
 	//
 	// Gather plugins that are subdirectories in the plugins directory
 	//
-	get_subdirectories( ll, m_config_path + FE_PLUGIN_SUBDIR );
-
-	if ( FE_DATA_PATH != NULL )
-	{
-		std::string t = FE_DATA_PATH;
-		t += FE_PLUGIN_SUBDIR;
-		get_subdirectories( ll, t );
-	}
+	for ( const auto &root : m_core.content_roots() )
+		get_subdirectories( ll, root + FE_PLUGIN_SUBDIR );
 
 	//
 	// Also gather plugins that are lone .nut files in the plugins directory
@@ -4305,50 +4256,30 @@ void FeSettings::get_plugin_full_path(
 				std::string &path,
 				std::string &filename ) const
 {
-	std::string temp;
-
-	//
-	// There are three valid locations for plugins:
-	//
-	// <config_dir>/plugins/<name>/plugin.nut
-	// <config_dir>/plugins/<name>.nut
-	// <config_dir>/plugins/<name>.zip (plugin.nut)
-	//
-	if ( internal_resolve_config_file( m_config_path, temp, FE_PLUGIN_SUBDIR, label + "/" ) )
+	for ( const auto &root : m_core.content_roots() )
 	{
-		path.swap( temp );
-		filename = FE_PLUGIN_FILE;
-		return;
-	}
-
-	if ( internal_resolve_config_file( m_config_path,
-			temp,
-			FE_PLUGIN_SUBDIR,
-			label + FE_PLUGIN_FILE_EXTENSION ) )
-	{
-		size_t len = temp.find_last_of( "/\\" );
-		ASSERT( len != std::string::npos );
-
-		path = temp.substr( 0, len + 1 );
-		filename = label + FE_PLUGIN_FILE_EXTENSION;
-		return;
-	}
-
-	int i=0;
-	while ( FE_ARCHIVE_EXT[i] != NULL )
-	{
-		if ( internal_resolve_config_file( m_config_path,
-				temp,
-				FE_PLUGIN_SUBDIR,
-				label + FE_ARCHIVE_EXT[i] ) )
+		const std::string dir = root + FE_PLUGIN_SUBDIR;
+		const std::string base = dir + label;
+		if ( file_exists( base + "/" + FE_PLUGIN_FILE ) )
 		{
-			path.swap( temp );
+			path = base + '/';
 			filename = FE_PLUGIN_FILE;
 			return;
 		}
-		i++;
+		if ( file_exists( base + FE_PLUGIN_FILE_EXTENSION ) )
+		{
+			path = dir;
+			filename = label + FE_PLUGIN_FILE_EXTENSION;
+			return;
+		}
+		for ( int i=0; FE_ARCHIVE_EXT[i]; ++i )
+		{
+			if ( !file_exists( base + FE_ARCHIVE_EXT[i] ) ) continue;
+			path = base + FE_ARCHIVE_EXT[i];
+			filename = FE_PLUGIN_FILE;
+			return;
+		}
 	}
-
 
 	FeLog() << "Plugin file not found: " << label << std::endl;
 }
@@ -4391,7 +4322,7 @@ void FeSettings::internal_load_language( const std::string &language )
 	// Optionally find the custom language file
 	std::string filename = "";
 	bool hasCustom = get_info_bool( CustomLanguages )
-		&& internal_resolve_config_file( m_config_path, filename, FE_LANGUAGE_SUBDIR, language + FE_LANGUAGE_FILE_EXTENSION );
+		&& resolve_content( filename, FE_LANGUAGE_SUBDIR, language + FE_LANGUAGE_FILE_EXTENSION );
 
 	if ( defaultKey )
 		m_translation_map.load_from_binary( _binary_languages.at( defaultKey ), ";" );
@@ -4453,7 +4384,7 @@ void FeSettings::get_languages_list( std::vector<FeLanguage> &ll ) const
 				continue;
 
 			std::string filename;
-			if ( !internal_resolve_config_file( m_config_path, filename, FE_LANGUAGE_SUBDIR, (*itr) + FE_LANGUAGE_FILE_EXTENSION ))
+			if ( !resolve_content( filename, FE_LANGUAGE_SUBDIR, (*itr) + FE_LANGUAGE_FILE_EXTENSION ))
 				continue;
 
 			nowide::ifstream myfile( filename );
@@ -4493,20 +4424,8 @@ void FeSettings::internal_gather_config_files(
 			const std::string &extension,
 			const char *subdir ) const
 {
-	std::string config_path = m_config_path + subdir;
-
-	// check the config directory first
-	if ( path_exists( config_path ) )
-		get_basename_from_extension( ll, config_path, extension );
-
-	// then the data directory
-	if ( FE_DATA_PATH != NULL )
-	{
-		std::string data_path = FE_DATA_PATH;
-		data_path += subdir;
-
-		get_basename_from_extension( ll, data_path, extension );
-	}
+	for ( const auto &root : m_core.content_roots() )
+		get_basename_from_extension( ll, root + subdir, extension );
 
 	// Sort the list and remove duplicates
 	std::sort( ll.begin(), ll.end() );
@@ -4518,48 +4437,22 @@ bool FeSettings::get_module_path(
 	std::string &module_dir,
 	std::string &module_file ) const
 {
-	//
-	// Try for "[module].nut" first
-	//
-	std::string fname = module;
-	if ( !tail_compare( fname, FE_LAYOUT_FILE_EXTENSION ) )
-		fname += FE_LAYOUT_FILE_EXTENSION;
+	std::string filename = module;
+	if ( !tail_compare( filename, FE_LAYOUT_FILE_EXTENSION ) )
+		filename += FE_LAYOUT_FILE_EXTENSION;
 
-	std::string res;
-	if ( internal_resolve_config_file( m_config_path, res,
-		FE_MODULES_SUBDIR, fname ) )
+	for ( const auto &root : m_core.content_roots() )
 	{
-		size_t len = res.find_last_of( "/\\" );
-		ASSERT( len != std::string::npos );
-
-		module_dir = absolute_path( res.substr( 0, len + 1 ) );
-
-		len = fname.find_last_of( "/\\" );
-		if ( len != std::string::npos )
-			module_file = fname.substr( len + 1 );
-		else
-			module_file = fname;
-
-		return true;
-	}
-
-	//
-	// Fall back to "[module]/module.nut" first
-	//
-	const char *MOD_FNAME = "module.nut";
-
-	fname = module + "/";
-	fname += MOD_FNAME;
-
-	if ( internal_resolve_config_file( m_config_path, res,
-		FE_MODULES_SUBDIR, fname ) )
-	{
-		size_t len = res.find_last_of( "/\\" );
-		ASSERT( len != std::string::npos );
-
-		module_dir = absolute_path( res.substr( 0, len + 1 ) );
-		module_file = MOD_FNAME;
-		return true;
+		const std::string base = root + FE_MODULES_SUBDIR;
+		for ( const auto &entry : { filename, module + "/module.nut" } )
+		{
+			const std::string path = base + entry;
+			if ( !file_exists( path ) ) continue;
+			const auto separator = path.find_last_of( "/\\" );
+			module_dir = path.substr( 0, separator+1 );
+			module_file = path.substr( separator+1 );
+			return true;
+		}
 	}
 
 	return false;
@@ -4700,19 +4593,10 @@ bool FeSettings::internal_get_best_artwork_file(
 		if ( temp_d >= 0 )
 			emu_name = get_display( temp_d )->get_info( FeDisplayInfo::Romlist );
 
-		std::string add_path = get_config_dir() + FE_MENU_ART_SUBDIR + art_name + "/";
-		if ( m_path_cache.directory_exists( add_path ) )
-			art_paths.push_back( add_path );
-
-		if ( FE_DATA_PATH != NULL )
+		for ( const auto &root : m_core.content_roots() )
 		{
-			add_path = FE_DATA_PATH;
-			add_path += FE_MENU_ART_SUBDIR;
-			add_path += art_name;
-			add_path += "/";
-
-			if ( m_path_cache.directory_exists( add_path ) )
-				art_paths.push_back( add_path );
+			const std::string path = root + FE_MENU_ART_SUBDIR + art_name + "/";
+			if ( m_path_cache.directory_exists( path ) ) art_paths.push_back( path );
 		}
 	}
 
@@ -4737,7 +4621,7 @@ bool FeSettings::internal_get_best_artwork_file(
 		}
 	}
 
-	std::string scraper_path = get_config_dir() + FE_SCRAPER_SUBDIR + emu_name + "/" + scrape_art + "/";
+	std::string scraper_path = get_user_dir() + FE_SCRAPER_SUBDIR + emu_name + "/" + scrape_art + "/";
 	if ( m_path_cache.directory_exists( scraper_path ) )
 		art_paths.push_back( scraper_path );
 
@@ -4745,7 +4629,7 @@ bool FeSettings::internal_get_best_artwork_file(
 	// This matches the convention where users configure multiple paths for "snap"
 	if ( art_name.compare( "snap" ) == 0 && !image_only )
 	{
-		std::string scraper_video_path = get_config_dir() + FE_SCRAPER_SUBDIR + emu_name + "/video/";
+		std::string scraper_video_path = get_user_dir() + FE_SCRAPER_SUBDIR + emu_name + "/video/";
 		if ( m_path_cache.directory_exists( scraper_video_path ) )
 			art_paths.push_back( scraper_video_path );
 	}
@@ -4974,9 +4858,7 @@ bool FeSettings::update_romlist_file(
 {
 	// Find valid romlist path
 	std::string in_path;
-	if ( !internal_resolve_config_file(
-		m_config_path,
-		in_path,
+	if ( !resolve_content( in_path,
 		FE_ROMLIST_SUBDIR,
 		romlist_name + FE_ROMLIST_FILE_EXTENSION))
 		return false;
@@ -5027,7 +4909,7 @@ bool FeSettings::update_romlist_file(
 	// - Stats are linked against the emulator, which may be used in other romlists!
 
 	// Output path is always in config directory
-	std::string out_path = m_config_path
+	std::string out_path = get_user_dir()
 		+ FE_ROMLIST_SUBDIR
 		+ romlist_name
 		+ FE_ROMLIST_FILE_EXTENSION;
@@ -5063,12 +4945,11 @@ bool FeSettings::write_romlist(
 
 bool FeSettings::get_emulator_setup_script( std::string &path, std::string &file )
 {
-	confirm_directory( m_config_path, FE_TEMPLATE_SUBDIR );
-	confirm_directory( m_config_path, FE_TEMPLATE_EMULATOR_SUBDIR );
+	confirm_directory( get_user_dir(), FE_TEMPLATE_SUBDIR );
+	confirm_directory( get_user_dir(), FE_TEMPLATE_EMULATOR_SUBDIR );
 
 	std::string temp;
-	if ( !internal_resolve_config_file( m_config_path,
-			temp, FE_TEMPLATE_SCRIPT_SUBDIR, FE_EMULATOR_INIT_FILE ) )
+	if ( !resolve_content( temp, FE_TEMPLATE_SCRIPT_SUBDIR, FE_EMULATOR_INIT_FILE ) )
 	{
 		FeLog() << "Unable to open emulator init script: "  << FE_EMULATOR_INIT_FILE << std::endl;
 		return false;

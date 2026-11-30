@@ -682,7 +682,7 @@ bool FeSettings::thegamesdb_scraper( FeImporterContext &c )
 
 	int remaining_allowance = -1;
 
-	std::string path = get_config_dir();
+	std::string path = get_user_dir();
 	confirm_directory( path, FE_SCRAPER_SUBDIR );
 	path += FE_SCRAPER_SUBDIR;
 	path += "thegamesdb.net/";
@@ -805,7 +805,7 @@ bool FeSettings::thegamesdb_scraper( FeImporterContext &c )
 
 		std::string base_url = e[ORIGINAL_E].GetString();
 
-		std::string base_path = get_config_dir() + FE_SCRAPER_SUBDIR;
+		std::string base_path = get_user_dir() + FE_SCRAPER_SUBDIR;
 		base_path += emu_name + "/";
 
 		if ( !d.HasMember( IMAGES_E ) || !d[IMAGES_E].IsObject() )
@@ -960,7 +960,7 @@ fail_emu_scrape:
 
 				std::string base_url = e[ORIGINAL_E].GetString();
 
-				std::string base_path = get_config_dir() + FE_SCRAPER_SUBDIR;
+				std::string base_path = get_user_dir() + FE_SCRAPER_SUBDIR;
 				base_path += emu_name + "/";
 
 				if ( !d.HasMember( IMAGES_E ) || !d[IMAGES_E].IsObject() )

@@ -34,10 +34,13 @@ See [Compile.md](./Compile.md) if you intend to compile Attract-Mode Plus from s
 
 ## Initial Setup
 
-1. Run Attract-Mode Plus. By default it will look for its configuration files in the `$HOME/.attract` directory on Linux and Mac OS X, and in the current working directory on Windows. If you want to use a different location for the Attract-Mode Plus configuration then you need to specify it at the command line as follows:
+1. Run Attract-Mode Plus. The default profile is `$HOME/.attract` on Linux and macOS and the executable directory on Windows. Settings and frontend state are stored in `user/config/`. Custom content, generated data, and caches also go in `user/`. Use `--config` to select another profile:
    ```sh
    attract --config /my/config/location
    ```
+
+   AM+ moves an existing profile's `config/` to `user/config/`. If a file already exists at the new location, AM+ preserves the older copy under `user/migration-backup/`.
+   On Windows, `core/` beside the executable holds official content. On Linux, the package supplies core files. AM+ looks in `user/` before `core/`.
 2. If you are running Attract-Mode Plus for the first time, you will be prompted to select the language to use and then the frontend will load directly to its configuration mode. If you do not start in config mode, pressing the `TAB` key will get you there. By default, config mode can be navigated using the up/ down arrows, enter to select an option, and escape to go back.
 
 3. Select the `Emulators` option, where you will be presented with the option of editing the configuration for the emulators Attract-Mode Plus auto-detected (if any). `Edit` an existing emulator or select `Add` to add a new emulator configuration. Default configuration templates are provided for various popular emulators to help you get started, however some settings will likely have to be customized for your system (file locations etc).
@@ -127,7 +130,7 @@ Filters are stored in `attract.cfg` and may be edited directly. Keep in mind tha
 
 ### Sound
 
-To configure sounds, place the sound file in the `sounds` subdirectory of your Attract-Mode Plus config directory. The sound file can then be selected from the `Sound` menu when in config mode and mapped to an action or event. Attract-Mode Plus should support any sound format supported by FFmpeg (`MP3`, etc).
+To configure sounds, place the sound file in `user/sounds/` in your profile. The sound file can then be selected from the `Sound` menu when in config mode and mapped to an action or event. Attract-Mode Plus should support any sound format supported by FFmpeg (`MP3`, etc).
 
 ### Artwork
 
@@ -173,11 +176,11 @@ Attract-Mode Plus can also display layouts made for other frontends, including `
 
 ### Plugins
 
-Plugins are squirrel scripts that need to be placed in the `plugins` subdirectory of your Attract-Mode Plus config directory. Available plugins can be enabled/disabled and configured from the `Plugins` menu when in config mode. See [Layouts.md](./Layouts.md) for a description of Attract-Mode Plus Plugin API.
+Place custom Squirrel plugins in `user/plugins/` in your profile. Available plugins can be enabled/disabled and configured from the `Plugins` menu when in config mode. See [Layouts.md](./Layouts.md) for a description of Attract-Mode Plus Plugin API.
 
 ### Romlists
 
-Collection/RomLists are saved in the `romlist` subdirectory of your Attract-Mode Plus config directory. Each list is a semi-colon delimited text file that can be edited by most common spreadsheet programs (be sure to load it as `Text CSV`). The file has one game entry per line, with the very first line of the file specifying what each column represents.
+Collection/RomLists are saved in `user/romlists/` in your profile. Each list is a semicolon-delimited text file that can be edited by most common spreadsheet programs (be sure to load it as `Text CSV`). The file has one game entry per line, with the very first line of the file specifying what each column represents.
 
 ---
 

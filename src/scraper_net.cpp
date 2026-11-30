@@ -115,7 +115,7 @@ bool FeSettings::simple_scraper( FeImporterContext &c,
 	FeLog() << " - Scraping " << host << " [" << art_label << "]" << std::endl;
 
 	std::string emu_name = c.emulator.get_info( FeEmulatorInfo::Name );
-	std::string base_path = get_config_dir() + FE_SCRAPER_SUBDIR;
+	std::string base_path = get_user_dir() + FE_SCRAPER_SUBDIR;
 	base_path += emu_name + "/";
 
 	FeNetQueue q;

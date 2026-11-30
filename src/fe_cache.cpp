@@ -121,10 +121,18 @@ void FeCache::_debug() {}
 
 // -------------------------------------------------------------------------------------
 
+void FeCache::set_settings( FeSettings *fes )
+{
+	m_feSettings = fes;
+	m_cache_path = fes->get_user_dir() + FE_CACHE_SUBDIR;
+#ifdef FE_CACHE_ENABLE
+	confirm_directory( fes->get_user_dir(), FE_CACHE_SUBDIR );
+#endif
+}
+
 #ifndef FE_CACHE_ENABLE
 
 // Dummy methods if cache is disabled
-void FeCache::set_settings( FeSettings *fes ) {}
 bool FeCache::validate_romlistmeta( FeRomList &romlist ) { return false; }
 bool FeCache::save_display( FeDisplayInfo &display, FeRomList &romlist ) { return false; }
 bool FeCache::validate_display( FeDisplayInfo &display, FeRomList &romlist ) { return false; }
@@ -146,20 +154,6 @@ bool FeCache::set_stats_info( const std::string &path, const std::vector<std::st
 bool FeCache::get_stats_info( const std::string &path, std::vector<std::string> &rominfo ) { return false; }
 
 #else
-
-// -------------------------------------------------------------------------------------
-
-//
-// Store the settings, used to retrieve config path and displays
-//
-void FeCache::set_settings(
-	FeSettings *fes
-)
-{
-	m_feSettings = fes;
-	m_cache_path = m_feSettings->get_config_dir() + FE_CACHE_SUBDIR;
-	confirm_directory( m_feSettings->get_config_dir(), FE_CACHE_SUBDIR );
-};
 
 // -------------------------------------------------------------------------------------
 
@@ -362,7 +356,8 @@ void FeCache::get_romlistmeta_data(
 	std::map<std::string, std::string> &data
 )
 {
-	data["romlist_source"] = file_stamp( romlist.get_romlist_path() );
+	const auto path = romlist.get_romlist_path();
+	data["romlist_source"] = file_stamp( path );
 }
 
 // Ensure RomlistMeta cache is valid, call this before load_globalfilter or load_filter
@@ -412,7 +407,7 @@ FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &romlist,
 	key.inputs += '|';
 	if ( filter && filter->test_for_targets( { FeRomInfo::Tags } ) )
 		for ( const auto &tag : romlist.get_tag_names() )
-			key.inputs += file_stamp( romlist.get_tag_path( tag ) );
+			key.inputs += file_stamp( romlist.resolve_tag_path( tag ) );
 	key.inputs += '|';
 	return key;
 }
@@ -541,7 +536,7 @@ void FeCache::get_display_metadata(
 	// favs/tags
 	data["fav_source"] = file_stamp( romlist.get_fav_path() );
 	for ( const auto &tag : romlist.get_tag_names() )
-		data["tag_" + tag + "_source"] = file_stamp( romlist.get_tag_path( tag ) );
+		data["tag_" + tag + "_source"] = file_stamp( romlist.resolve_tag_path( tag ) );
 
 	// global_filter
 	FeFilter *f = display.get_global_filter();

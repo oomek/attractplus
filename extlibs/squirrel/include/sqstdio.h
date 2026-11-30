@@ -25,6 +25,10 @@ extern "C" {
 #define SQ_SEEK_SET 2
 
 typedef void* SQFILE;
+typedef SQBool (*SQFILEWRITECHECK)(HSQUIRRELVM, const SQChar *);
+
+SQUIRREL_API void sqstd_setfilewritecheck(SQFILEWRITECHECK check);
+SQUIRREL_API SQBool sqstd_canwritefile(HSQUIRRELVM v, const SQChar *path);
 
 SQUIRREL_API SQFILE sqstd_fopen(const SQChar *,const SQChar *);
 SQUIRREL_API SQInteger sqstd_fread(SQUserPointer, SQInteger, SQInteger, SQFILE);
