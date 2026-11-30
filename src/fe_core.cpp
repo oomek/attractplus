@@ -611,8 +611,10 @@ FeCore::~FeCore()
 std::vector<std::string> FeCore::content_roots() const
 {
 	std::vector<std::string> roots{ m_user_dir, m_profile, directory( m_managed ) };
+#ifndef SDL_PLATFORM_LINUX
 	if ( !m_bundled.empty() && m_bundled != m_managed && !path_present( m_managed / content_revision_file ) )
 		roots.push_back( directory( m_bundled ) );
+#endif
 	return roots;
 }
 
@@ -850,6 +852,58 @@ bool FeCore::get_module( const std::string &name, const FeModuleVersion &request
 fs::path FeCore::update_path( const char *name ) const
 {
 	return m_managed / "updates" / ( m_update_branch == default_update_branch ? name : m_update_branch + '-' + name );
+}
+
+bool FeCore::needs_initial_install() const
+{
+#ifdef SDL_PLATFORM_LINUX
+	if ( path_present( m_managed / content_revision_file ) ) return false;
+	for ( const auto &entry : children( m_managed ) )
+		if ( content_entry( entry.filename().u8string() ) ) return false;
+	return true;
+#else
+	return false;
+#endif
+}
+
+void FeCore::stage_bundled_content()
+{
+#ifdef SDL_PLATFORM_LINUX
+	if ( !needs_initial_install() || m_bundled.empty() ) return;
+	const auto pending = update_path( "pending" );
+	const auto work = update_path( "download" );
+	if ( !managed_path( pending ) || !managed_path( work ) ) return;
+	try
+	{
+		if ( !fs::is_directory( m_bundled ) ) return;
+		fs::create_directories( m_managed );
+		UpdateLock lock( m_managed );
+		if ( !lock || !needs_initial_install() || path_present( pending / content_revision_file ) ) return;
+		fs::remove_all( work );
+
+		std::ostringstream record;
+		record << '\n';
+		for ( const auto &entry : fs::recursive_directory_iterator( m_bundled ) )
+		{
+			if ( entry.is_symlink() || !entry.is_regular_file() ) continue;
+			const auto path = entry.path().lexically_relative( m_bundled );
+			if ( !content_entry( path.begin()->u8string() ) ) continue;
+			if ( !valid_core_path( path ) ) throw std::runtime_error( "Invalid bundled core path: " + path.u8string() );
+			const auto target = work / path;
+			fs::create_directories( target.parent_path() );
+			fs::copy_file( entry.path(), target );
+			record << path.generic_u8string() << '\n';
+		}
+		if ( !write_text( work / content_revision_file, record.str() ) )
+			throw std::runtime_error( "Cannot write the bundled core revision" );
+		fs::remove_all( pending );
+		fs::rename( work, pending );
+	}
+	catch ( const std::exception &e )
+	{
+		FeLog() << "Cannot copy bundled core content: " << e.what() << std::endl;
+	}
+#endif
 }
 
 bool FeCore::activate_updates()

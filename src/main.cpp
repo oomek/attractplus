@@ -215,6 +215,19 @@ int main(int argc, char *argv[])
 
 	bool exit_selected=false;
 
+	const bool install_core = feSettings.core().needs_initial_install();
+	if ( install_core )
+	{
+		if ( feSettings.get_info_bool( FeSettings::CheckForUpdates ) )
+		{
+			feSettings.core().start_update_check();
+			if ( !feOverlay.wait_for_core_update() ) return 0;
+		}
+		feSettings.core().stage_bundled_content();
+		feSettings.activate_core_update();
+		feSettings.load_default_display();
+	}
+
 	feSettings.migration_cleanup_dialog( &feOverlay );
 
 	if ( feSettings.get_info( FeSettings::Language ).empty() )
@@ -253,7 +266,7 @@ int main(int argc, char *argv[])
 	if ( feSettings.get_info_bool( FeSettings::CheckForUpdates ) )
 	{
 		versionChecker.initiate();
-		feSettings.core().start_update_check();
+		if ( !install_core ) feSettings.core().start_update_check();
 	}
 #endif
 

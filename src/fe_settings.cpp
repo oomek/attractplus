@@ -437,7 +437,7 @@ FeSettings::FeSettings( const std::string &config_path, const std::string &core_
 {
 	m_core.migrate();
 	FeCache::set_settings( this );
-	load_default_display();
+	if ( !m_core.needs_initial_install() ) load_default_display();
 }
 
 void FeSettings::clear()
