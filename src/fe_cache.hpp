@@ -173,7 +173,7 @@ public:
 		}
 	};
 
-	static DisplaySizeKey display_size_key( FeRomList &, const FeFilter *, bool group_clones );
+	static DisplaySizeKey display_size_key( FeRomList &, const FeCore *, const FeFilter *, bool group_clones );
 	static int read_display_size( const FeRomList &, const DisplaySizeKey & );
 	static void save_display_size( const FeRomList &, const DisplaySizeKey &, int );
 

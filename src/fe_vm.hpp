@@ -105,6 +105,9 @@ private:
 		std::map<std::string, LoadedModule> loaded;
 		std::set<std::string> running;
 		std::string error;
+		std::string missing;
+		FeModuleVersion request;
+		bool newest_major = false;
 		bool initializing = false;
 		int depth = 0;
 	} m_modules;
@@ -188,6 +191,7 @@ public:
 	bool poll_command( FeInputMap::Command &c, std::optional<FeEvent> &ev, bool &from_ui );
 	void clear_handlers();
 	void clear_layout(); // override of base class clear_layout()
+	bool reload_after_core_update();
 
 	void update_filters_binding( Sqrat::Table &fe );
 	void update_to_new_list( int var=0, bool reset_display=false );

@@ -90,6 +90,7 @@ void write_option( std::string args, std::string help = "" )
 
 void process_args( int argc, char *argv[],
 			std::string &config_path,
+			std::string &core_update_branch,
 			bool &process_console,
 			std::string &startup_display,
 			std::string &startup_filter,
@@ -125,6 +126,17 @@ void process_args( int argc, char *argv[],
 				FeLog() << "Error, no profile directory specified with --config option." << std::endl;
 				exit(1);
 			}
+		}
+		else if ( strcmp( argv[next_arg], "--core-update-branch" ) == 0 )
+		{
+			const std::string branch = ++next_arg < argc ? argv[next_arg++] : "";
+			if ( branch.empty() || branch.front() == '-' || branch.front() == '.'
+				|| branch.find_first_not_of( "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-" ) != std::string::npos )
+			{
+				FeLog() << "Error, --core-update-branch requires a branch name such as core." << std::endl;
+				exit(1);
+			}
+			core_update_branch = branch;
 		}
 		else if (( strcmp( argv[next_arg], "-g" ) == 0 )
 				|| ( strcmp( argv[next_arg], "--logfile" ) == 0 ))
@@ -403,6 +415,7 @@ void process_args( int argc, char *argv[],
 			write_option( "-n, --console", "Enable script console" );
 #endif
 			write_option( "-c, --config <dir>", "Set the profile directory" );
+			write_option( "--core-update-branch <branch>", "Read core updates from a GitHub branch" );
 			write_option( "-d, --display <display> [filter] [rom]", "Show the given Display, Filter, and Rom on startup" );
 			write_option( "-w, --window <x> <y> <w> <h>", "Set the position and size for window modes" );
 			write_option( "-t, --topmost", "Keep the window always on top" );
@@ -416,7 +429,7 @@ void process_args( int argc, char *argv[],
 
 	if ( !task_list.empty() )
 	{
-		FeSettings feSettings( config_path );
+		FeSettings feSettings( config_path, core_update_branch );
 		feSettings.load_from_file( feSettings.config_file_exists()
 			? feSettings.get_config_read_path( FE_CFG_FILE ) : feSettings.get_config_dir() + FE_CFG_FILE );
 

@@ -4,10 +4,18 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <SDL3/SDL_stdinc.h>
+
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+#include <archive.h>
+#include <archive_entry.h>
+#include <curl/curl.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -21,6 +29,8 @@ namespace fs = std::filesystem;
 
 namespace
 {
+	const char *const default_update_branch = "4.x.x";
+	const char *const content_revision_file = ".version";
 	const char *const content_folders[] = {
 		"intro", "layouts", "loader", "menu-art", "plugins", "romlists", "screensaver", "templates"
 	};
@@ -29,6 +39,12 @@ namespace
 	{
 		return !name.empty() && name != "." && name != ".."
 			&& name.find_first_not_of( "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-" ) == std::string::npos;
+	}
+
+	bool content_entry( const std::string &name )
+	{
+		if ( !valid_name( name ) || name.front() == '.' ) return false;
+		return lowercase( name ) != "updates";
 	}
 
 	std::string directory( const fs::path &path )
@@ -250,7 +266,286 @@ namespace
 		}
 	}
 
+	bool valid_core_path( const fs::path &path )
+	{
+		if ( path.empty() || path.has_root_path() ) return false;
+		for ( const auto &part : path )
+		{
+			const auto segment = part.u8string();
+			if ( segment.empty() || segment.back() == '.' || segment.back() == ' '
+				|| segment.find_first_of( "\\:<>\"|?*" ) != std::string::npos
+				|| std::any_of( segment.begin(), segment.end(), []( unsigned char ch ) { return ch < 32; } ) )
+				return false;
+			const auto stem = lowercase( segment.substr( 0, segment.find( '.' ) ) );
+			if ( stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+				|| ( stem.size() == 4 && ( stem.compare( 0, 3, "com" ) == 0
+					|| stem.compare( 0, 3, "lpt" ) == 0 ) && stem[3] >= '0' && stem[3] <= '9' ) )
+				return false;
+		}
+		return true;
+	}
+
+	bool read_content_revision( const fs::path &path, std::string &revision, std::vector<fs::path> &files )
+	{
+		std::ifstream input( path, std::ios::binary );
+		if ( !std::getline( input, revision ) ) return false;
+		for ( std::string name; std::getline( input, name ); )
+		{
+			const auto relative = fs::u8path( name );
+			if ( name.find( '\\' ) != std::string::npos || !valid_core_path( relative ) ) return false;
+			files.push_back( relative );
+		}
+		return input.eof() && !input.bad();
+	}
+
+	std::string core_path_key( const fs::path &path )
+	{
+#ifdef _WIN32
+		return lowercase( path.generic_u8string() );
+#else
+		return path.generic_u8string();
+#endif
+	}
+
+	std::vector<fs::path> obsolete_core_entries( const fs::path &core, const std::vector<fs::path> &files )
+	{
+		std::set<std::string> expected, directories;
+		for ( const auto &path : files )
+		{
+			expected.insert( core_path_key( path ) );
+			for ( auto parent = path.parent_path(); !parent.empty(); parent = parent.parent_path() )
+				directories.insert( core_path_key( parent ) );
+		}
+		std::vector<fs::path> obsolete;
+		for ( fs::recursive_directory_iterator it( core ), end; it != end; ++it )
+		{
+			const auto relative = it->path().lexically_relative( core );
+			if ( !content_entry( relative.begin()->u8string() ) )
+			{
+				it.disable_recursion_pending();
+				continue;
+			}
+			const auto status = it->symlink_status();
+			if ( !valid_core_path( relative ) || !direct_path( it->path() ) || fs::is_symlink( status ) )
+				throw std::runtime_error( "Invalid managed core path: " + relative.u8string() );
+			const auto key = core_path_key( relative );
+			if ( fs::is_directory( status ) ? directories.count( key ) : fs::is_regular_file( status ) && expected.count( key ) ) continue;
+			obsolete.push_back( it->path() );
+			it.disable_recursion_pending();
+		}
+		return obsolete;
+	}
+
+	void finish_core_update( const fs::path &pending, const fs::path &core )
+	{
+		fs::rename( pending / content_revision_file, core / content_revision_file );
+		fs::remove_all( pending );
+		const auto staging = pending.parent_path();
+		if ( fs::is_empty( staging ) ) fs::remove( staging );
+	}
+
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+	using CoreFiles = std::vector<std::pair<fs::path, std::string>>;
+	using CoreModules = std::map<std::string, std::map<std::string, CoreFiles>>;
+
+	bool valid_etag( const std::string &etag )
+	{
+		const std::size_t start = etag.compare( 0, 2, "W/" ) == 0 ? 2 : 0;
+		return etag.size() > start+1 && etag[start] == '"' && etag.back() == '"'
+			&& std::all_of( etag.begin()+start+1, etag.end()-1,
+				[]( unsigned char ch ) { return ch > ' ' && ch < 127 && ch != '"'; } );
+	}
+
+	// Read GitHub's tar stream incrementally so we can stop at the end of core/.
+	struct CoreArchive
+	{
+		CURL *request = curl_easy_init();
+		CURLM *transfer = curl_multi_init();
+		curl_slist *headers = nullptr;
+		const std::atomic<bool> &stop;
+		std::atomic<bool> &updating;
+		std::vector<char> bytes;
+		std::string etag;
+		bool paused = false;
+		bool attached = false;
+		bool done = false;
+
+		CoreArchive( const std::atomic<bool> &cancel, std::atomic<bool> &progress ) : stop( cancel ), updating( progress ) {}
+		~CoreArchive()
+		{
+			if ( attached ) curl_multi_remove_handle( transfer, request );
+			if ( transfer ) curl_multi_cleanup( transfer );
+			if ( request ) curl_easy_cleanup( request );
+			curl_slist_free_all( headers );
+		}
+
+		bool open( const std::string &url, const std::string &revision )
+		{
+			if ( !request || !transfer ) return false;
+			if ( valid_etag( revision ) )
+				headers = curl_slist_append( nullptr, ( "If-None-Match: " + revision ).c_str() );
+			curl_easy_setopt( request, CURLOPT_URL, url.c_str() );
+			curl_easy_setopt( request, CURLOPT_USERAGENT, "Attract-Mode-Plus" );
+			curl_easy_setopt( request, CURLOPT_FOLLOWLOCATION, 1L );
+			curl_easy_setopt( request, CURLOPT_FAILONERROR, 1L );
+			curl_easy_setopt( request, CURLOPT_CONNECTTIMEOUT, 10L );
+			curl_easy_setopt( request, CURLOPT_TIMEOUT, 60L );
+			curl_easy_setopt( request, CURLOPT_NOSIGNAL, 1L );
+			curl_easy_setopt( request, CURLOPT_HTTPHEADER, headers );
+			curl_easy_setopt( request, CURLOPT_HEADERFUNCTION, &CoreArchive::header );
+			curl_easy_setopt( request, CURLOPT_HEADERDATA, this );
+			curl_easy_setopt( request, CURLOPT_WRITEFUNCTION, &CoreArchive::receive );
+			curl_easy_setopt( request, CURLOPT_WRITEDATA, this );
+			attached = curl_multi_add_handle( transfer, request ) == CURLM_OK;
+			return attached;
+		}
+
+		long status() const
+		{
+			long code = 0;
+			curl_easy_getinfo( request, CURLINFO_RESPONSE_CODE, &code );
+			return code;
+		}
+
+		static std::size_t header( char *data, std::size_t size, std::size_t count, void *context )
+		{
+			auto &stream = *static_cast<CoreArchive *>( context );
+			const std::string line( data, size * count );
+			if ( line.compare( 0, 5, "HTTP/" ) == 0 ) stream.etag.clear();
+			if ( lowercase( line.substr( 0, 5 ) ) == "etag:" )
+			{
+				const auto value = line.substr( 5 );
+				stream.etag = trim( value.substr( 0, value.find_first_of( "\r\n" ) ) );
+			}
+			return size * count;
+		}
+
+		static std::size_t receive( char *data, std::size_t size, std::size_t count, void *context )
+		{
+			auto &stream = *static_cast<CoreArchive *>( context );
+			if ( !stream.updating && stream.status() == 200 ) stream.updating = true;
+			if ( stream.bytes.size() >= 65536 )
+			{
+				stream.paused = true;
+				return CURL_WRITEFUNC_PAUSE;
+			}
+			stream.bytes.insert( stream.bytes.end(), data, data + size * count );
+			return size * count;
+		}
+
+		static la_ssize_t read( struct archive *, void *context, const void **buffer )
+		{
+			auto &stream = *static_cast<CoreArchive *>( context );
+			stream.bytes.clear();
+			if ( stream.stop ) return -1;
+			if ( stream.paused )
+			{
+				stream.paused = false;
+				if ( curl_easy_pause( stream.request, CURLPAUSE_CONT ) != CURLE_OK ) return -1;
+			}
+			while ( stream.bytes.empty() && !stream.done )
+			{
+				int running = 0;
+				if ( stream.stop || curl_multi_perform( stream.transfer, &running ) != CURLM_OK ) return -1;
+				if ( !running )
+				{
+					stream.done = true;
+					int remaining = 0;
+					if ( const auto *result = curl_multi_info_read( stream.transfer, &remaining );
+						result && result->data.result != CURLE_OK ) return -1;
+				}
+				else if ( stream.bytes.empty() && curl_multi_wait( stream.transfer, nullptr, 0, 100, nullptr ) != CURLM_OK )
+					return -1;
+			}
+			*buffer = stream.bytes.data();
+			return static_cast<la_ssize_t>( stream.bytes.size() );
+		}
+	};
+
+	bool read_core_archive( struct archive *input, CoreFiles &content, CoreModules &modules,
+		const std::atomic<bool> &stop )
+	{
+		std::set<std::string> names;
+		struct archive_entry *entry;
+		int status = ARCHIVE_EOF;
+		bool found = false;
+		while ( !stop && ( status = archive_read_next_header( input, &entry ) ) == ARCHIVE_OK )
+		{
+			const char *name = archive_entry_pathname_utf8( entry );
+			if ( !name ) return false;
+			const std::string full( name );
+			const auto prefix = full.find( '/' );
+			if ( prefix == std::string::npos ) continue;
+			if ( full.compare( prefix+1, 5, "core/" ) != 0 )
+			{
+				if ( found ) break;
+				continue;
+			}
+			found = true;
+			if ( archive_entry_filetype( entry ) == AE_IFDIR ) continue;
+			const auto relative = full.substr( prefix+6 );
+			if ( relative.find( '\\' ) != std::string::npos ) return false;
+			const auto path = fs::u8path( relative );
+			if ( !valid_core_path( path ) || archive_entry_filetype( entry ) != AE_IFREG
+				|| archive_entry_hardlink( entry ) || !names.insert( lowercase( relative ) ).second ) return false;
+			auto part = path.begin();
+			const auto top = part->u8string();
+			if ( top[0] == '.' ) continue;
+			CoreFiles *files = &content;
+			if ( top == "modules" )
+			{
+				if ( ++part == path.end() ) return false;
+				const auto module = (part++)->u8string();
+				if ( !valid_name( module ) || part == path.end() ) return false;
+				const auto version = (part++)->u8string();
+				if ( FeModuleVersion::parse( version ).length != 3 || part == path.end() ) return false;
+				files = &modules[module][version];
+			}
+			else if ( lowercase( top ) == "modules" || !content_entry( top ) ) return false;
+
+			std::string data;
+			char buffer[65536];
+			la_ssize_t count;
+			while ( ( count = archive_read_data( input, buffer, sizeof(buffer) ) ) > 0 )
+				data.append( buffer, static_cast<std::size_t>( count ) );
+			if ( count < 0 ) return false;
+			files->emplace_back( path, std::move( data ) );
+		}
+		if ( stop || !found || ( status != ARCHIVE_OK && status != ARCHIVE_EOF ) ) return false;
+		for ( const auto &[name, releases] : modules )
+			for ( const auto &[version, files] : releases )
+			{
+				const auto entry = fs::u8path( "modules/" + name + '/' + version + "/module.nut" );
+				if ( std::none_of( files.begin(), files.end(), [&]( const auto &file ) { return file.first == entry; } ) )
+					return false;
+			}
+		return true;
+	}
+
+	void stage_core_file( const fs::path &target, const std::string &data )
+	{
+		fs::create_directories( target.parent_path() );
+		if ( !write_text( target, data ) ) throw std::runtime_error( "Cannot write core file: " + target.u8string() );
+	}
+
+	bool same_core_file( const fs::path &path, const std::string &data )
+	{
+		std::error_code error;
+		if ( !fs::is_regular_file( fs::symlink_status( path, error ) ) || fs::file_size( path ) != data.size() ) return false;
+		std::ifstream input( path, std::ios::binary );
+		return input && std::equal( std::istreambuf_iterator<char>( input ), {}, data.begin(), data.end() );
+	}
+#endif
 }
+
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+struct FeCore::UpdateSnapshot
+{
+	std::string revision;
+	CoreFiles content;
+	CoreModules modules;
+};
+#endif
 
 FeModuleVersion FeModuleVersion::parse( const std::string &text )
 {
@@ -294,22 +589,29 @@ std::string FeModuleVersion::str() const
 	return result;
 }
 
-FeCore::FeCore( const std::string &profile, const std::string &bundled ) :
+FeCore::FeCore( const std::string &profile, const std::string &bundled, const std::string &update_branch ) :
 	m_profile( profile ),
 	m_user_dir( profile + "user/" ),
 	m_bundled( bundled.empty() ? fs::path() : fs::u8path( bundled ).lexically_normal() ),
 #ifdef _WIN32
-	m_managed( m_bundled.empty() ? fs::u8path( profile + "core" ) : m_bundled )
+	m_managed( m_bundled.empty() ? fs::u8path( profile + "core" ) : m_bundled ),
 #else
-	m_managed( fs::u8path( profile + "core" ) )
+	m_managed( fs::u8path( profile + "core" ) ),
 #endif
+	m_update_branch( update_branch.empty() ? default_update_branch : update_branch )
 {
+	activate_updates();
+}
+
+FeCore::~FeCore()
+{
+	finish_update_check();
 }
 
 std::vector<std::string> FeCore::content_roots() const
 {
 	std::vector<std::string> roots{ m_user_dir, m_profile, directory( m_managed ) };
-	if ( !m_bundled.empty() && m_bundled != m_managed )
+	if ( !m_bundled.empty() && m_bundled != m_managed && !path_present( m_managed / content_revision_file ) )
 		roots.push_back( directory( m_bundled ) );
 	return roots;
 }
@@ -323,6 +625,15 @@ bool FeCore::find( const std::string &path, std::string &result ) const
 			return true;
 		}
 	return false;
+}
+
+std::string FeCore::revision_for( const std::string &path ) const
+{
+	if ( !within( fs::u8path( path ).lexically_normal(), m_managed ) ) return {};
+	std::ifstream input( m_managed / content_revision_file, std::ios::binary );
+	std::string revision;
+	std::getline( input, revision );
+	return revision;
 }
 
 bool FeCore::write_allowed( const std::string &path ) const
@@ -534,4 +845,201 @@ bool FeCore::get_module( const std::string &name, const FeModuleVersion &request
 		if ( local && best.length ) return true;
 	}
 	return best.length != 0;
+}
+
+fs::path FeCore::update_path( const char *name ) const
+{
+	return m_managed / "updates" / ( m_update_branch == default_update_branch ? name : m_update_branch + '-' + name );
+}
+
+bool FeCore::activate_updates()
+{
+	if ( update_running() ) return false;
+	const bool files_changed = m_reload_needed.exchange( false );
+	const auto pending = update_path( "pending" );
+	const auto marker = pending / content_revision_file;
+	if ( !managed_path( pending ) || !path_present( marker ) ) return files_changed;
+	try
+	{
+		UpdateLock lock( m_managed );
+		if ( !lock || !path_present( marker ) ) return files_changed;
+		if ( contains_link( pending ) ) throw std::runtime_error( "Link in staged core update" );
+		std::string revision;
+		std::vector<fs::path> files;
+		if ( !read_content_revision( marker, revision, files ) ) throw std::runtime_error( "Invalid staged core revision" );
+		for ( const auto &path : files )
+		{
+			std::error_code error;
+			if ( !content_entry( path.begin()->u8string() ) ||
+				( !fs::is_regular_file( pending / path, error ) && !fs::is_regular_file( m_managed / path, error ) ) )
+				throw std::runtime_error( "Missing or invalid core update file: " + path.u8string() );
+		}
+		const auto obsolete = obsolete_core_entries( m_managed, files );
+		for ( const auto &path : obsolete )
+			if ( contains_link( path ) ) throw std::runtime_error( "Link in core content: " + path.u8string() );
+		for ( const auto &path : obsolete ) fs::remove_all( path );
+		for ( const auto &path : files )
+		{
+			if ( !path_present( pending / path ) ) continue;
+			const auto target = m_managed / path;
+			fs::create_directories( target.parent_path() );
+			fs::rename( pending / path, target );
+		}
+		finish_core_update( pending, m_managed );
+	}
+	catch ( const std::exception &e )
+	{
+		FeLog() << "Cannot install core update: " << e.what() << std::endl;
+	}
+	return true;
+}
+
+void FeCore::start_update_check( const std::string &module, const FeModuleVersion &version )
+{
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+	if ( m_stop || update_running() || ( !module.empty() && !valid_name( module ) ) ) return;
+	m_update_progress = 0;
+	m_check = std::async( std::launch::async, [this, module, version]
+	{
+		stage_updates( module, version );
+		m_updating = false;
+	} );
+#endif
+}
+
+bool FeCore::update_running() const
+{
+	return m_check.valid() && m_check.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready;
+}
+
+void FeCore::finish_update_check()
+{
+	m_stop = true;
+	if ( m_check.valid() ) m_check.wait();
+}
+
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+const FeCore::UpdateSnapshot *FeCore::get_update_snapshot( const std::string &current )
+{
+	if ( m_snapshot || m_stop ) return m_snapshot.get();
+
+	FeDebug() << "Checking core updates from GitHub branch " << m_update_branch << std::endl;
+	CoreArchive stream( m_stop, m_updating );
+	const auto url = "https://codeload.github.com/oomek/attractplus/tar.gz/refs/heads/" + url_escape( m_update_branch );
+	if ( !stream.open( url, current ) ) return nullptr;
+	std::unique_ptr<archive, decltype(&archive_read_free)> input( archive_read_new(), archive_read_free );
+	archive_read_support_filter_gzip( input.get() );
+	archive_read_support_format_tar( input.get() );
+	const auto opened = archive_read_open( input.get(), &stream, nullptr, &CoreArchive::read, nullptr );
+	if ( stream.status() == 304 )
+	{
+		FeDebug() << "Core content is up to date" << std::endl;
+		return nullptr;
+	}
+
+	auto snapshot = std::make_unique<UpdateSnapshot>();
+	if ( opened != ARCHIVE_OK || stream.status() != 200
+		|| !read_core_archive( input.get(), snapshot->content, snapshot->modules, m_stop ) )
+	{
+		if ( !m_stop ) FeLog() << "Cannot read core archive from GitHub branch " << m_update_branch
+			<< " (HTTP " << stream.status() << ")" << std::endl;
+		return nullptr;
+	}
+	if ( valid_etag( stream.etag ) ) snapshot->revision = stream.etag;
+	m_snapshot = std::move( snapshot );
+	return m_snapshot.get();
+}
+#endif
+
+void FeCore::stage_updates( const std::string &required_module, const FeModuleVersion &required_version )
+{
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+	try
+	{
+		std::string revision;
+		std::vector<fs::path> files;
+		const auto revision_file = m_managed / content_revision_file;
+		const bool current = read_content_revision( revision_file, revision, files )
+			&& std::all_of( files.begin(), files.end(), [this]( const fs::path &path )
+				{ return fs::is_regular_file( m_managed / path ); } );
+		const auto *update = get_update_snapshot( required_module.empty() && current ? revision : std::string() );
+		if ( !update || m_stop ) return;
+
+		const auto pending = update_path( "pending" );
+		const auto work = update_path( "download" );
+		const auto staging = pending.parent_path();
+		if ( !managed_path( pending ) || !managed_path( work ) ) return;
+		fs::create_directories( m_managed );
+		UpdateLock lock( m_managed );
+		if ( !lock ) return;
+		fs::remove_all( work );
+		if ( path_present( staging ) && fs::is_empty( staging ) ) fs::remove( staging );
+
+		std::map<std::string, const CoreFiles::value_type *> expected;
+		for ( const auto &file : update->content ) expected.emplace( core_path_key( file.first ), &file );
+		for ( const auto &[module, releases] : update->modules )
+		{
+			std::map<int, FeModuleVersion> latest;
+			for ( const auto &release : releases )
+			{
+				const auto version = FeModuleVersion::parse( release.first );
+				auto &candidate = latest[version.parts[0]];
+				if ( !candidate.length || candidate.parts < version.parts ) candidate = version;
+			}
+			for ( const auto &[release, members] : releases )
+			{
+				const auto version = FeModuleVersion::parse( release );
+				const bool newest = version.parts == latest.at( version.parts[0] ).parts;
+				const bool exact = module == required_module && required_version.length == 3 && required_version.matches( version );
+				const auto path = fs::path( "modules" ) / fs::u8path( module ) / release;
+				std::error_code error;
+				if ( !newest && !exact && !fs::is_directory( fs::symlink_status( m_managed / path, error ) )
+					&& ( m_bundled.empty() || m_bundled == m_managed || !fs::is_directory( fs::symlink_status( m_bundled / path, error ) ) ) ) continue;
+				for ( const auto &file : members ) expected.emplace( core_path_key( file.first ), &file );
+			}
+		}
+
+		files.clear();
+		std::ostringstream updated;
+		updated << update->revision << '\n';
+		std::vector<const CoreFiles::value_type *> staged_files;
+		for ( const auto &[key, entry] : expected )
+		{
+			files.push_back( entry->first );
+			updated << entry->first.generic_u8string() << '\n';
+			if ( !same_core_file( m_managed / entry->first, entry->second ) ) staged_files.push_back( entry );
+		}
+
+		const bool defer = !obsolete_core_entries( m_managed, files ).empty()
+			|| std::any_of( staged_files.begin(), staged_files.end(), [this]( const auto *file )
+				{ return path_present( m_managed / file->first ); } );
+		const auto record = updated.str();
+		if ( !defer && staged_files.empty() && !path_present( pending ) && same_core_file( revision_file, record ) ) return;
+		m_updating = true;
+		std::size_t staged = 0;
+		for ( const auto *file : staged_files )
+		{
+			stage_core_file( work / file->first, file->second );
+			m_update_progress = static_cast<int>( std::min<std::size_t>( 99, ++staged * 100 / staged_files.size() ) );
+		}
+		stage_core_file( work / content_revision_file, record );
+
+		if ( !m_stop )
+		{
+			if ( contains_link( pending ) ) throw std::runtime_error( "Link in staged core update" );
+			fs::remove_all( pending );
+			fs::rename( work, pending );
+			move_missing_files( pending, m_managed, pending / content_revision_file );
+			if ( !defer ) finish_core_update( pending, m_managed );
+			if ( defer || !staged_files.empty() ) m_reload_needed = true;
+			m_update_progress = 100;
+		}
+		fs::remove_all( work );
+		if ( path_present( staging ) && fs::is_empty( staging ) ) fs::remove( staging );
+	}
+	catch ( const std::exception &e )
+	{
+		FeLog() << "Core update check failed: " << e.what() << std::endl;
+	}
+#endif
 }

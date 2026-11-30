@@ -420,6 +420,27 @@ void FeOverlay::splash_message( const std::string &msg, const std::string &aux )
 	m_wnd.display();
 }
 
+bool FeOverlay::show_core_update()
+{
+	const auto &core = m_feSettings.core();
+	if ( !core.updating() ) return false;
+	splash_message( _( "Updating Core Content" ) + " " + std::to_string( core.update_progress() ) + "%" );
+	return true;
+}
+
+bool FeOverlay::wait_for_core_update()
+{
+	while ( m_wnd.isOpen() && m_feSettings.core().update_running() )
+	{
+		SDL_PumpEvents();
+		if ( SDL_HasEvent( SDL_EVENT_QUIT ) || SDL_HasEvent( SDL_EVENT_WINDOW_CLOSE_REQUESTED ) )
+			return false;
+		show_core_update();
+		fe_sleep( fe_milliseconds( 15 ) );
+	}
+	return m_wnd.isOpen();
+}
+
 void FeOverlay::splash_logo( const std::string &aux )
 {
 	FeRectangle bg = layout_background();

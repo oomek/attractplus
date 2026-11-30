@@ -920,8 +920,29 @@ namespace
 	}
 };
 
+bool FeVM::reload_after_core_update()
+{
+	if ( !m_feSettings->core().reload_needed() ) return false;
+
+	switch ( m_feSettings->get_present_state() )
+	{
+	case FeSettings::Intro_Showing:
+		if ( !load_intro() ) post_command( FeInputMap::EventStartup );
+		break;
+	case FeSettings::ScreenSaver_Showing:
+		load_screensaver();
+		break;
+	case FeSettings::Layout_Showing:
+		if ( m_feSettings->displays_count() > 0 ) load_layout();
+		else m_feSettings->activate_core_update();
+		break;
+	}
+	return true;
+}
+
 bool FeVM::on_new_layout()
 {
+	m_feSettings->activate_core_update();
 	std::string nv;
 	if ( m_modules.error.empty() )
 		nv = sq_slot_to_json( "fe.nv" );
@@ -930,17 +951,37 @@ bool FeVM::on_new_layout()
 	m_feSettings->save_state();
 	save_script_nv();
 	save_layout_nv();
-	m_modules = {};
-	m_modules.initializing = true;
-	const bool loaded = run_layout_scripts( nv );
-	m_modules.initializing = false;
-	if ( m_modules.error.empty() ) return loaded;
+	std::set<std::pair<std::string, std::string>> attempted;
+	for ( ;; )
+	{
+		m_modules = {};
+		m_modules.initializing = true;
+		const bool loaded = run_layout_scripts( nv );
+		m_modules.initializing = false;
+		if ( m_modules.error.empty() ) return loaded;
 
-	clear_layout();
-	set_transforms();
-	FeLog() << m_modules.error << std::endl;
-	m_overlay->common_basic_dialog( m_modules.error, { _( "Ok" ) }, 0, 0 );
-	return false;
+		const std::string error = m_modules.error;
+		const bool should_fetch = !m_modules.missing.empty()
+			&& attempted.emplace( m_modules.missing, m_modules.request.str() ).second;
+		clear_layout();
+		set_transforms();
+		if ( should_fetch )
+		{
+			auto &core = m_feSettings->core();
+			if ( !m_overlay->wait_for_core_update() ) return false;
+			m_feSettings->activate_core_update();
+			std::string path;
+			if ( core.get_module( m_modules.missing, m_modules.request, m_modules.newest_major, path ) ) continue;
+
+			core.start_update_check( m_modules.missing, m_modules.request );
+			if ( !m_overlay->wait_for_core_update() ) return false;
+			m_feSettings->activate_core_update();
+			if ( core.get_module( m_modules.missing, m_modules.request, m_modules.newest_major, path ) ) continue;
+		}
+		FeLog() << error << std::endl;
+		m_overlay->common_basic_dialog( error, { _( "Ok" ) }, 0, 0 );
+		return false;
+	}
 }
 
 bool FeVM::run_layout_scripts( const std::string &nv )
@@ -3940,26 +3981,32 @@ SQInteger FeVM::load_module( HSQUIRRELVM vm )
 	}
 
 	const std::string requirement = request.length ? " " + request.str() : "";
-	auto failure = [&]( const std::string &error )
+	auto failure = [&]( const std::string &error, bool missing )
 	{
 		if ( state.initializing && state.error.empty() )
 		{
 			state.error = error;
+			if ( missing )
+			{
+				state.missing = id;
+				state.request = request;
+				state.newest_major = newest;
+			}
 		}
 		return sq_throwerror( vm, error.c_str() );
 	};
 
 	if ( path.empty() || !file_exists( path ) )
-		return failure( "Required module is unavailable: " + module + requirement );
+		return failure( "Required module is unavailable: " + module + requirement, suffix.empty() );
 	if ( !package.empty() )
 	{
 		const auto selected = state.loaded.try_emplace( id, ModuleState::LoadedModule{ package } );
 		if ( selected.first->second.path != package )
-			return failure( "Conflicting module versions requested for " + id );
+			return failure( "Conflicting module versions requested for " + id, false );
 		if ( suffix.empty() && !request.length ) selected.first->second.default_requests[newest] = true;
 	}
 	if ( !state.running.insert( path ).second )
-		return failure( "Circular module loading: " + module );
+		return failure( "Circular module loading: " + module, false );
 
 	const auto slash_pos = path.find_last_of( "/\\" );
 	dir = path.substr( 0, slash_pos+1 );
@@ -3978,7 +4025,7 @@ SQInteger FeVM::load_module( HSQUIRRELVM vm )
 		fe.Bind( _SC("module_dir"), previous_dir );
 		fe.Bind( _SC("module_file"), previous_file );
 	}
-	if ( !error.empty() ) return failure( "Error loading module " + module + requirement + "\n" + error );
+	if ( !error.empty() ) return failure( "Error loading module " + module + requirement + "\n" + error, false );
 	sq_pushbool( vm, SQTrue );
 	return 1;
 }

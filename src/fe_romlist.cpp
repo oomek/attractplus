@@ -425,7 +425,7 @@ bool FeRomList::load_romlist(
 
 	FeClock load_timer;
 	const auto *global_filter = display.get_global_filter();
-	const auto count_key = FeCache::display_size_key( *this, global_filter, group_clones );
+	const auto count_key = FeCache::display_size_key( *this, m_core, global_filter, group_clones );
 
 	bool test_available = display.test_for_targets({ FeRomInfo::FileIsAvailable });
 	bool test_stats = display.test_for_targets( std::set<FeRomInfo::Index>( FeRomInfo::Stats.begin(), FeRomInfo::Stats.end() ) );
@@ -458,7 +458,7 @@ bool FeRomList::load_romlist(
 		{
 			m_display_size = count_entries();
 			if ( !count_key.source.empty()
-				&& count_key == FeCache::display_size_key( *this, global_filter, group_clones ) )
+				&& count_key == FeCache::display_size_key( *this, m_core, global_filter, group_clones ) )
 				FeCache::save_display_size( *this, count_key, m_display_size );
 		}
 	}
@@ -481,7 +481,7 @@ int FeRomList::read_cached_display_size( const std::string &path, const std::str
 {
 	m_romlist_path = path;
 	m_romlist_name = romlist_name;
-	return FeCache::read_display_size( *this, FeCache::display_size_key( *this, global_filter, group_clones ) );
+	return FeCache::read_display_size( *this, FeCache::display_size_key( *this, m_core, global_filter, group_clones ) );
 }
 
 int FeRomList::count_entries() const

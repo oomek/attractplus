@@ -59,7 +59,7 @@ public:
 
 	FeNetTask();
 
-	bool do_task( long *code = NULL );
+	bool do_task( long *code = NULL, long timeout = 0 );
 
 	// this function consumes the task's result, so it will no longer be
 	// available for future calls to this function...

@@ -308,6 +308,12 @@ bool fe_zip_get_dir(
 
 #endif // USE_LIBARCHIVE
 
+void fe_zip_clear_cache()
+{
+	std::lock_guard<std::recursive_mutex> lock( g_ccache_mutex );
+	g_ccache.clear();
+}
+
 const char *FE_ARCHIVE_EXT[] =
 {
 	".zip",

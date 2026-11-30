@@ -173,6 +173,8 @@ public:
 		FeSoundSystem &ss );
 
 	void splash_message( const std::string &, const std::string &aux="" );
+	bool show_core_update();
+	bool wait_for_core_update();
 	void splash_logo( const std::string &aux="" );
 
 	int confirm_dialog( const std::string &msg,
