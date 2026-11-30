@@ -24,6 +24,7 @@
 #include "fe_util.hpp"
 #include "fe_util_sq.hpp"
 #include "fe_cache.hpp"
+#include "fe_core.hpp"
 
 #include <iostream>
 #include "nowide/fstream.hpp"
@@ -78,8 +79,9 @@ bool FeRomListSorter::operator()( const FeRomInfo &one_obj, const FeRomInfo &two
 	return m_reverse ? !asc : asc;
 }
 
-FeRomList::FeRomList( const std::string &config_path )
+FeRomList::FeRomList( const std::string &config_path, const FeCore *core )
 	: m_config_path( config_path ),
+	m_core( core ),
 	m_fav_changed( false ),
 	m_tags_changed( false ),
 	m_availability_checked( false ),
@@ -141,6 +143,11 @@ std::vector<std::string> FeRomList::get_tag_names()
 	std::string tag_dir = get_tag_dir();
 	if ( directory_exists( tag_dir ) )
 		get_basename_from_extension( names, tag_dir, FE_TAG_FILE_EXTENSION );
+	if ( m_core )
+		for ( const auto &root : m_core->content_roots() )
+			get_basename_from_extension( names, root + FE_ROMLIST_SUBDIR + m_romlist_name + '/', FE_TAG_FILE_EXTENSION );
+	std::sort( names.begin(), names.end() );
+	names.erase( std::unique( names.begin(), names.end() ), names.end() );
 	return names;
 }
 
@@ -276,7 +283,10 @@ void FeRomList::load_tag_data(
 	for ( std::vector<std::string>::iterator itt=tags.begin(); itt!=tags.end(); ++itt )
 	{
 		tag = *itt;
-		nowide::ifstream file( get_tag_path( tag ) );
+		std::string path = get_tag_path( tag );
+		if ( m_core && !file_exists( path ) )
+			m_core->find( FE_ROMLIST_SUBDIR + m_romlist_name + '/' + tag + FE_TAG_FILE_EXTENSION, path );
+		nowide::ifstream file( path );
 		if ( !file.is_open() ) continue;
 
 		// Add tag to the master list
@@ -759,8 +769,18 @@ void FeRomList::save_tags()
 		std::string path = get_tag_path( tag );
 		if ( values.first == values.second )
 		{
-			delete_file( path );
-			return;
+			bool inherited = false;
+			if ( m_core )
+				for ( const auto &root : m_core->content_roots() )
+				{
+					const auto fallback = root + FE_ROMLIST_SUBDIR + m_romlist_name + '/' + tag + FE_TAG_FILE_EXTENSION;
+					if ( fallback != path && file_exists( fallback ) ) inherited = true;
+				}
+			if ( inherited )
+				write_file_content( path, "" );
+			else
+				delete_file( path );
+			continue;
 		}
 
 		// Write values to file
@@ -1022,14 +1042,6 @@ void FeRomList::load_stats( int filter_idx, int idx )
 
 // -------------------------------------------------------------------------------------
 
-// NOTE: this function is implemented in fe_settings.cpp
-bool internal_resolve_config_file(
-	const std::string &config_path,
-	std::string &result,
-	const char *subdir,
-	const std::string &name  );
-
-
 FeEmulatorInfo *FeRomList::get_emulator( const std::string & emu )
 {
 	if ( emu.empty() )
@@ -1046,8 +1058,9 @@ FeEmulatorInfo *FeRomList::get_emulator( const std::string & emu )
 
 	// Emulator not loaded yet, load it now
 	//
-	std::string filename;
-	if ( internal_resolve_config_file( m_config_path, filename, FE_EMULATOR_SUBDIR, emu + FE_EMULATOR_FILE_EXTENSION ) )
+	const std::string relative = FE_EMULATOR_SUBDIR + emu + FE_EMULATOR_FILE_EXTENSION;
+	std::string filename = m_config_path + relative;
+	if ( file_exists( filename ) || ( m_core && m_core->find( relative, filename ) ) )
 	{
 		FeEmulatorInfo new_emu( emu );
 		if ( new_emu.load_from_file( filename ) )
@@ -1085,7 +1098,7 @@ FeEmulatorInfo *FeRomList::create_emulator( const std::string &emu, const std::s
 		if ( !new_emu.load_from_file( defaults_file ) )
 			FeLog() << "Unable to open file: " << defaults_file << std::endl;
 	}
-	else if ( internal_resolve_config_file( m_config_path, defaults_file, FE_TEMPLATE_SUBDIR, FE_EMULATOR_DEFAULT ) )
+	else if ( m_core && m_core->find( std::string( FE_TEMPLATE_SUBDIR ) + FE_EMULATOR_DEFAULT, defaults_file ) )
 	{
 		if ( !new_emu.load_from_file( defaults_file ) )
 			FeLog() << "Unable to open file: " << defaults_file << std::endl;

@@ -688,14 +688,14 @@ bool FeSettings::build_romlist( const std::vector< FeImportTask > &task_list,
 			FeLog() << "*** Scraping artwork for: " << (*itr).emulator_name << std::endl;
 
 			FeRomInfoListType romlist;
-			std::string fn = get_config_dir() + FE_ROMLIST_SUBDIR + (*itr).emulator_name + FE_ROMLIST_FILE_EXTENSION;
+			std::string fn = get_user_dir() + FE_ROMLIST_SUBDIR + (*itr).emulator_name + FE_ROMLIST_FILE_EXTENSION;
 
 			FeImporterContext ctx( *emu, romlist );
 			ctx.use_net = false;
 
 			if ( file_exists( fn ) )
 			{
-				FeRomList loader( get_config_dir() );
+				FeRomList loader( get_user_dir() );
 				loader.load_from_file( fn, ";" );
 				ctx.romlist.swap( loader.get_list() );
 			}
@@ -706,7 +706,7 @@ bool FeSettings::build_romlist( const std::vector< FeImportTask > &task_list,
 			}
 
 			ctx.scrape_art = true;
-			confirm_directory( get_config_dir(), FE_SCRAPER_SUBDIR );
+			confirm_directory( get_user_dir(), FE_SCRAPER_SUBDIR );
 
 			// do the mame-specific scrapers first, followed
 			// by the more general thegamesdb scraper.
@@ -756,7 +756,7 @@ bool FeSettings::build_romlist( const std::vector< FeImportTask > &task_list,
 	if ( task_list.size() > 1 )
 		best_name = "multi";
 
-	path = get_config_dir();
+	path = get_user_dir();
 	confirm_directory( path, FE_ROMLIST_SUBDIR );
 
 	path += FE_ROMLIST_SUBDIR;
@@ -827,7 +827,7 @@ bool FeSettings::build_romlist( const std::vector<std::string> &emu_list, const 
 	FeLog() << " - Removing any duplicate entries..." << std::endl;
 	total_romlist.unique();
 
-	std::string filename = get_config_dir();
+	std::string filename = get_user_dir();
 	confirm_directory( filename, FE_ROMLIST_SUBDIR );
 
 	if ( uiu )
@@ -862,7 +862,7 @@ bool FeSettings::scrape_artwork( const std::string &emu_name, UiUpdate uiu, void
 
 	FeRomInfoListType romlist;
 
-	std::string fn = get_config_dir() + FE_ROMLIST_SUBDIR + emu_name + FE_ROMLIST_FILE_EXTENSION;
+	std::string fn = get_user_dir() + FE_ROMLIST_SUBDIR + emu_name + FE_ROMLIST_FILE_EXTENSION;
 
 	FeImporterContext ctx( *emu, romlist );
 	ctx.uiupdate = uiu;
@@ -871,7 +871,7 @@ bool FeSettings::scrape_artwork( const std::string &emu_name, UiUpdate uiu, void
 
 	if ( file_exists( fn ) )
 	{
-		FeRomList loader( get_config_dir() );
+		FeRomList loader( get_user_dir() );
 		loader.load_from_file( fn, ";" );
 		ctx.romlist.swap( loader.get_list() );
 	}
@@ -886,7 +886,7 @@ bool FeSettings::scrape_artwork( const std::string &emu_name, UiUpdate uiu, void
 
 	ctx.progress_range = ( 100-ctx.progress_past ) / 2;
 	ctx.scrape_art = true;
-	confirm_directory( get_config_dir(), FE_SCRAPER_SUBDIR );
+	confirm_directory( get_user_dir(), FE_SCRAPER_SUBDIR );
 
 	bool cancelled = false;
 	FeEmulatorInfo::InfoSource is = ctx.emulator.get_info_source();

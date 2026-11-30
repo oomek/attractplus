@@ -36,6 +36,7 @@ jobs:
       with:
         path: am
         submodules: 'true'
+        fetch-depth: 0
 
     - name: Prepare
       id: vars

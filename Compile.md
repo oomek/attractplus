@@ -65,7 +65,7 @@ These instructions assume that you have the GNU C/C++ compilers and basic build 
 
    This will copy the "attract" executable to `/usr/local/bin/` and default data to `/usr/local/share/attract/`.
 
-   For a single user install on Linux or FreeBSD, you can complete this step by copying the contents of the "config" directory from the Attract-Mode Plus source directory to the location that you will use as your Attract-Mode Plus config directory. By default, this config directory is located in `$HOME/.attract` on Linux/FreeBSD systems.
+   For a single-user install on Linux or FreeBSD, copy the source `core/` directory into your profile at `$HOME/.attract/core/`.
 
    NOTE: The Attract-Mode Plus makefile tries to follow the GNU standards for specifying installation directories: https://www.gnu.org/prep/standards/html_node/Directory-Variables.html. If you want to change the location where Attract-Mode Plus looks for its default data from `/usr/local/share/attract` you should change these values appropriately before running the `make` and `make install` commands.
 
@@ -106,7 +106,7 @@ These instructions assume that you have X Code installed.
 
    to install on a system-wide basis. This will copy the 'attract' executable to `/usr/local/bin/` and data to `/usr/local/share/attract/`
 
-   If you prefer to do a single user install, you can complete this step by copying the contents of the "config" directory from the Attract-Mode Plus source directory to the location that you will use as your Attract-Mode Plus config directory. By default, this config directory is `$HOME/.attract` on OS X.
+   For a single-user install, copy the source `core/` directory into your profile at `$HOME/.attract/core/`.
 
 ---
 
@@ -144,7 +144,7 @@ The recommended way to build Windows binaries for Attract-Mode Plus is to cross 
 
    This step will create the "attract.exe" executable file.
 
-5. Copy the contents of the config directory from the Attract-Mode Plus source directory and the executable you just built into the same directory on your Windows-based system, and you should be ready to go!
+5. Copy the executable and the source `core/` directory to the same folder on Windows. AM+ saves settings in `user/config/` inside that folder.
 
 ---
 

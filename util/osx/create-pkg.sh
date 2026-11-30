@@ -68,7 +68,8 @@ APPCONTENT="${SCRATCH}"/disk/Attract.app/Contents
 # Create bundle folder structure
 mkdir -p "${APPCONTENT}"/{MacOS,Resources,libs}
 
-cp -r ../config "${APPCONTENT}"/
+cp -r ../core "${APPCONTENT}"/config
+python3 ../util/core-content.py bundle "${APPCONTENT}"/config --repo ..
 [[ -d ../../extras ]] && cp -r ../../extras/* "${APPCONTENT}"/config/
 cp -a ../attract "${APPCONTENT}"/MacOS/
 cp -a "${SCRIPT_PATH}"/attract.icns "${APPCONTENT}"/Resources/

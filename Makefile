@@ -139,6 +139,7 @@ _DEP =\
 	scraper_base.hpp \
 	scraper_xml.hpp \
 	fe_settings.hpp \
+	fe_core.hpp \
 	fe_config.hpp \
 	fe_animation.hpp \
 	fe_grid.hpp \
@@ -191,6 +192,7 @@ _OBJ =\
 	fe_input.o \
 	fe_romlist.o \
 	fe_settings.o \
+	fe_core.o \
 	scraper_base.o \
 	scraper_xml.o \
 	scraper_general.o \
@@ -793,11 +795,12 @@ $(DATA_PATH):
 install: $(DATA_PATH)
 	install -D $(EXE) $(DESTDIR)$(bindir)/$(EXE)
 	mkdir -p $(DESTDIR)$(DATA_PATH)
-	cp -r config/* $(DESTDIR)$(DATA_PATH)
+	cp -r core/. $(DESTDIR)$(DATA_PATH)
+	python3 util/core-content.py bundle $(DESTDIR)$(DATA_PATH)
 
 smallclean:
-	-$(RM) $(OBJ_DIR)/*.o *~ core $(RES_FONTS_DIR)/*.h $(RES_IMGS_DIR)/*.h $(RES_LANGUAGE_DIR)/*.h
+	-$(RM) $(OBJ_DIR)/*.o *~ $(RES_FONTS_DIR)/*.h $(RES_IMGS_DIR)/*.h $(RES_LANGUAGE_DIR)/*.h
 
 clean:
-	-$(RM) -r $(OBJ_DIR)/*.o $(EXPAT_OBJ_DIR)/*.o $(SQUIRREL_OBJ_DIR)/*.o $(SQSTDLIB_OBJ_DIR)/*.o $(AUDIO_OBJ_DIR)/*.o $(NOWIDE_OBJ_DIR)/*.o $(OBJ_DIR)/*.a $(OBJ_DIR)/*.res $(GLSLANG_OBJ_DIR)/* $(GLSLANG_TOKEN) $(SDL3_OBJ_DIR)/* $(SDL3_IMAGE_OBJ_DIR)/* $(RES_FONTS_DIR)/*.h $(RES_IMGS_DIR)/*.h $(RES_LANGUAGE_DIR)/*.h *~ core $(SDL3_IMAGE_DOWNLOAD_TOKEN)
+	-$(RM) -r $(OBJ_DIR)/*.o $(EXPAT_OBJ_DIR)/*.o $(SQUIRREL_OBJ_DIR)/*.o $(SQSTDLIB_OBJ_DIR)/*.o $(AUDIO_OBJ_DIR)/*.o $(NOWIDE_OBJ_DIR)/*.o $(OBJ_DIR)/*.a $(OBJ_DIR)/*.res $(GLSLANG_OBJ_DIR)/* $(GLSLANG_TOKEN) $(SDL3_OBJ_DIR)/* $(SDL3_IMAGE_OBJ_DIR)/* $(RES_FONTS_DIR)/*.h $(RES_IMGS_DIR)/*.h $(RES_LANGUAGE_DIR)/*.h *~ $(SDL3_IMAGE_DOWNLOAD_TOKEN)
 	-git -C extlibs/sdl3-image submodule deinit -f --all

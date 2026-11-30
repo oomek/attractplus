@@ -197,7 +197,7 @@ namespace
 
 	bool run_script( const std::string &path,
 		const std::string &filename,
-		bool silent=false )
+		bool silent=false, std::string *error=nullptr )
 	{
 		std::string path_to_run=path;
 		try
@@ -216,6 +216,7 @@ namespace
 		}
 		catch( const Sqrat::Exception &e )
 		{
+			if ( error ) *error = e.Message();
 			if ( !silent )
 				FeLog() << "Script Error in " << path_to_run
 					<< " - " << e.Message() << std::endl;
@@ -496,13 +497,14 @@ FeVM::~FeVM()
 // Load fe.nv from file
 void FeVM::load_script_nv() {
 	std::string nv;
-	read_file_content( m_feSettings->get_config_dir() + FE_CFG_SUBDIR + FE_SCRIPT_NV_FILE, nv );
+	read_file_content( m_feSettings->get_config_read_path( FE_SCRIPT_NV_FILE ), nv );
 	sq_run_code( "fe.nv <- " + ( nv.empty() ? "{}" : nv ) );
 }
 
 // Save fe.nv to file
 void FeVM::save_script_nv() {
-	write_file_content( m_feSettings->get_config_dir() + FE_CFG_SUBDIR + FE_SCRIPT_NV_FILE, sq_slot_to_json( "fe.nv" ) );
+	if ( !m_modules.error.empty() ) return;
+	write_file_content( m_feSettings->get_user_dir() + FE_CFG_SUBDIR + FE_SCRIPT_NV_FILE, sq_slot_to_json( "fe.nv" ) );
 }
 
 // Load the fe.layout.nv for the current layout
@@ -514,11 +516,11 @@ void FeVM::load_layout_nv() {
 	else
 		m_last_layout = m_feSettings->get_display( idx )->get_layout();
 
-	if ( m_last_layout.empty() )
+	if ( m_last_layout.empty() || !m_modules.error.empty() )
 		return;
 
 	std::string layout_nv;
-	read_file_content( m_feSettings->get_config_dir() + FE_CFG_SUBDIR + FE_LAYOUT_NV_FILE, layout_nv );
+	read_file_content( m_feSettings->get_config_read_path( FE_LAYOUT_NV_FILE ), layout_nv );
 	if ( layout_nv.empty() ) layout_nv = "{}";
 
 	std::string key = sq_escape_string( m_last_layout );
@@ -542,7 +544,7 @@ void FeVM::save_layout_nv() {
 		return;
 
 	std::string layout_nv;
-	read_file_content( m_feSettings->get_config_dir() + FE_CFG_SUBDIR + FE_LAYOUT_NV_FILE, layout_nv );
+	read_file_content( m_feSettings->get_config_read_path( FE_LAYOUT_NV_FILE ), layout_nv );
 	if ( layout_nv.empty() ) layout_nv = "{}";
 
 	// All layout nv's are stored in one table
@@ -554,7 +556,7 @@ void FeVM::save_layout_nv() {
 	if ( json.empty() )
 		return;
 
-	write_file_content( m_feSettings->get_config_dir() + FE_CFG_SUBDIR + FE_LAYOUT_NV_FILE, json );
+	write_file_content( m_feSettings->get_user_dir() + FE_CFG_SUBDIR + FE_LAYOUT_NV_FILE, json );
 	sq_run_code( "try { delete " + temp + " } catch (err) {}" );
 }
 
@@ -678,8 +680,15 @@ void FeVM::vm_close()
 }
 
 namespace {
+	SQBool script_write_allowed( HSQUIRRELVM vm, const SQChar *path )
+	{
+		auto *frontend = static_cast<FeVM *>( sq_getforeignptr( vm ) );
+		return !frontend || ( path && frontend->get_fes()->core().write_allowed( path ) );
+	}
+
 	void register_libs( HSQUIRRELVM vm )
 	{
+		sqstd_setfilewritecheck( script_write_allowed );
 		sqstd_register_bloblib( vm );
 		sqstd_register_iolib( vm );
 		sqstd_register_mathlib( vm );
@@ -912,6 +921,29 @@ namespace
 
 bool FeVM::on_new_layout()
 {
+	std::string nv;
+	if ( m_modules.error.empty() )
+		nv = sq_slot_to_json( "fe.nv" );
+	else
+		read_file_content( m_feSettings->get_config_read_path( FE_SCRIPT_NV_FILE ), nv );
+	m_feSettings->save_state();
+	save_script_nv();
+	save_layout_nv();
+	m_modules = {};
+	m_modules.initializing = true;
+	const bool loaded = run_layout_scripts( nv );
+	m_modules.initializing = false;
+	if ( m_modules.error.empty() ) return loaded;
+
+	clear_layout();
+	set_transforms();
+	FeLog() << m_modules.error << std::endl;
+	m_overlay->common_basic_dialog( m_modules.error, { _( "Ok" ) }, 0, 0 );
+	return false;
+}
+
+bool FeVM::run_layout_scripts( const std::string &nv )
+{
 	using namespace Sqrat;
 
 	// Loaded layout settings prior to starting the layout
@@ -920,14 +952,6 @@ bool FeVM::on_new_layout()
 	const FeLayoutInfo &layout_params
 		= m_feSettings->get_current_config( FeSettings::Current );
 
-
-	// Grab the contents of the existing "non-volatile" squirrel table before reinitializing
-	//
-	std::string nv = sq_slot_to_json( "fe.nv" );
-
-	m_feSettings->save_state();
-	save_script_nv();
-	save_layout_nv();
 
 	// Squirrel VM gets reinitialized on each layout
 	//
@@ -950,6 +974,7 @@ bool FeVM::on_new_layout()
 		.Const( _SC("OS"), get_OS_string() )
 		.Const( _SC("ShadersAvailable"), fe_shaders_available() )
 		.Const( _SC("FeConfigDirectory"), m_feSettings->get_config_dir().c_str() )
+		.Const( _SC("FeUserDirectory"), m_feSettings->get_user_dir().c_str() )
 		.Const( _SC("Infinity"), std::numeric_limits<float>::infinity())
 #ifdef DATA_PATH
 		.Const( _SC("FeDataDirectory"), DATA_PATH )
@@ -1903,7 +1928,7 @@ bool FeVM::on_new_layout()
 	fe.Func<bool (*)(const char *)>(_SC("get_input_state"), &FeVM::cb_get_input_state);
 	fe.Func<float (*)(const char *)>(_SC("get_input_pos"), &FeVM::cb_get_input_pos);
 	fe.Func<bool (*)(const char *)>(_SC("do_nut"), &FeVM::do_nut);
-	fe.Func<bool (*)(const char *)>(_SC("load_module"), &FeVM::load_module);
+	fe.SquirrelFunc( _SC("load_module"), &FeVM::load_module );
 	fe.Func<void (*)(const char *)>(_SC("log"), &FeVM::print_to_console);
 #ifdef USE_LIBCURL
 	fe.Func<bool (*)(const char *, const char *)>(_SC("get_url"), &FeVM::get_url);
@@ -1998,6 +2023,8 @@ bool FeVM::on_new_layout()
 	Array obj( vm );
 	fe.Bind( _SC("obj"), obj );
 	RootTable().Bind( _SC("fe"),  fe );
+	fe.SetValue( _SC("module_dir"), "" );
+	fe.SetValue( _SC("module_file"), "" );
 
 	// We keep a "non-volatile" table for use by layouts/plugins, the
 	// string content of which gets copied over from layout to layout
@@ -2006,6 +2033,15 @@ bool FeVM::on_new_layout()
 	sq_run_code( "fe.nv <- " + (nv.empty() ? "{}" : nv) );
 
 	load_layout_nv();
+
+	auto run = [&]( const std::string &path, const std::string &file )
+	{
+		std::string detail;
+		const bool found = run_script( path, file, true, &detail );
+		if ( !detail.empty() && m_modules.error.empty() )
+			FeLog() << "Script Error in " << path << file << " - " << detail << std::endl;
+		return found;
+	};
 
 	//
 	// Run any plugin script(s), skip for intro
@@ -2034,7 +2070,12 @@ bool FeVM::on_new_layout()
 				m_script_id = i;
 				m_script_options[i];
 
-				run_script( plug_path, plug_name );
+				run( plug_path, plug_name );
+				if ( !m_modules.error.empty() )
+				{
+					m_script_cfg = nullptr;
+					return false;
+				}
 				lock_layout_version();
 			}
 		}
@@ -2081,7 +2122,7 @@ bool FeVM::on_new_layout()
 			FeLog() << " ! Error opening layout: "
 				<< di->get_info( FeDisplayInfo::Layout ) << std::endl;
 	}
-	else if ( !run_script( path, filename ) )
+	else if ( !run( path, filename ) )
 	{
 		if ( ps == FeSettings::Intro_Showing )
 			return false; // silent fail if intro is not found
@@ -2094,6 +2135,8 @@ bool FeVM::on_new_layout()
 	fe.SetValue( _SC("script_dir"), "" );
 	fe.SetValue( _SC("script_file"), "" );
 	m_script_cfg = NULL;
+
+	if ( !m_modules.error.empty() ) return false;
 
 	if ( !skip_layout )
 	{
@@ -2822,6 +2865,7 @@ class FeConfigVM
 private:
 	HSQUIRRELVM m_stored_vm;
 	HSQUIRRELVM m_vm;
+	FeVM::ModuleState m_saved_modules;
 
 public:
 	FeConfigVM(
@@ -2832,6 +2876,8 @@ public:
 	{
 		m_stored_vm = Sqrat::DefaultVM::Get();
 		FeVM *fe_vm = (FeVM *)sq_getforeignptr( m_stored_vm );
+		m_saved_modules = std::move( fe_vm->m_modules );
+		fe_vm->m_modules = {};
 
 		m_vm = sq_open( 1024 );
 		sq_setforeignptr( m_vm, fe_vm );
@@ -2878,6 +2924,7 @@ public:
 		register_ease_enum();
 
 		Sqrat::ConstTable().Const( _SC("FeConfigDirectory"), fe_vm->m_feSettings->get_config_dir().c_str() );
+		Sqrat::ConstTable().Const( _SC("FeUserDirectory"), fe_vm->m_feSettings->get_user_dir().c_str() );
 
 		Sqrat::Table fe;
 		HSQUIRRELVM vm = Sqrat::DefaultVM::Get();
@@ -2942,7 +2989,7 @@ public:
 			fe.Overload<bool (*)(const char *, const char *, Sqrat::Object, const char *)>(_SC("plugin_command"), &FeVM::cb_plugin_command);
 			fe.Overload<bool (*)(const char *, const char *, const char *)>(_SC("plugin_command"), &FeVM::cb_plugin_command);
 			fe.Overload<bool (*)(const char *, const char *)>(_SC("plugin_command"), &FeVM::cb_plugin_command);
-			fe.Func<bool (*)(const char *)>(_SC("load_module"), &FeVM::load_module);
+			fe.SquirrelFunc( _SC("load_module"), &FeVM::load_module );
 			fe.Func<bool (*)(const char *)>(_SC("do_nut"), &FeVM::do_nut);
 			fe.Func<void (*)(const char *)>(_SC("log"), &FeVM::print_to_console);
 			// Deprecated: use fs.path_expand instead
@@ -2960,6 +3007,8 @@ public:
 		}
 
 		Sqrat::RootTable().Bind( _SC("fe"), fe );
+		fe.SetValue( _SC("module_dir"), "" );
+		fe.SetValue( _SC("module_file"), "" );
 
 		// Load nv data for the config to use
 		fe.SetValue( _SC("nv"), Sqrat::Table() );
@@ -2993,6 +3042,7 @@ public:
 	{
 		// Save nv changes to disk
 		FeVM *fe_vm = (FeVM *)sq_getforeignptr( m_stored_vm );
+		fe_vm->m_modules = std::move( m_saved_modules );
 		fe_vm->save_script_nv();
 		fe_vm->save_layout_nv();
 
@@ -3260,14 +3310,14 @@ bool FeVM::setup_wizard()
 		return false;
 	}
 
-	std::string read_base = m_feSettings->get_config_dir();
+	std::string read_base = m_feSettings->get_user_dir();
 	read_base += FE_TEMPLATE_EMULATOR_SUBDIR;
 
-	std::string write_base = m_feSettings->get_config_dir();
+	std::string write_base = m_feSettings->get_user_dir();
 	write_base += FE_EMULATOR_SUBDIR;
 
 	// Ensure the emulator directory exists before writing files
-	confirm_directory( m_feSettings->get_config_dir(), FE_EMULATOR_SUBDIR );
+	confirm_directory( m_feSettings->get_user_dir(), FE_EMULATOR_SUBDIR );
 
 	bool cancelled=false;
 	for ( std::vector<std::string>::iterator itr = emus_to_import.begin();
@@ -3757,26 +3807,103 @@ bool FeVM::do_nut( const char *script_file )
 	return found;
 }
 
-bool FeVM::load_module( const char *module )
+SQInteger FeVM::load_module( HSQUIRRELVM vm )
 {
-	HSQUIRRELVM vm = Sqrat::DefaultVM::Get();
-	FeVM *fev = (FeVM *)sq_getforeignptr( vm );
-	fev->lock_layout_version();
+	auto &fev = *static_cast<FeVM *>( sq_getforeignptr( vm ) );
+	auto &state = fev.m_modules;
+	auto invalid_argument = [&]( const char *error )
+	{
+		if ( state.initializing && state.error.empty() ) state.error = error;
+		return sq_throwerror( vm, error );
+	};
+	const SQChar *name;
+	const auto argc = sq_gettop( vm );
+	if ( argc != 2 || SQ_FAILED( sq_getstring( vm, 2, &name ) ) )
+		return invalid_argument( "fe.load_module expects a module name" );
 
-	std::string module_dir;
-	std::string module_file;
-	fev->m_feSettings->get_module_path( module, module_dir, module_file );
+	fev.lock_layout_version();
+	std::string module( name );
+	std::replace( module.begin(), module.end(), '\\', '/' );
+	const auto slash = module.find( '/' );
+	std::string id = module.substr( 0, slash );
+	if ( tail_compare( id, ".nut" ) ) id.resize( id.size()-4 );
+	const std::string suffix = slash == std::string::npos ? "" : module.substr( slash+1 );
+	std::string path, dir, file;
+	std::string package;
+	if ( fev.m_feSettings->get_module_path( module, dir, file ) )
+	{
+		path = dir + file;
+		if ( suffix.empty() ) package = path;
+	}
+	else
+	{
+		const auto selected = state.loaded.find( id );
+		const auto *loaded = selected == state.loaded.end() ? nullptr : &selected->second;
+		if ( loaded && ( !suffix.empty() || loaded->default_requested ) )
+			path = loaded->path;
+		else
+			fev.m_feSettings->core().get_module( id, {}, false, path, true,
+				loaded ? &loaded->path : nullptr );
+		if ( !path.empty() )
+		{
+			package = path;
+			const auto entry = std::filesystem::u8path( path );
+			if ( !suffix.empty() )
+			{
+				auto relative = std::filesystem::u8path( suffix );
+				for ( const auto &part : relative )
+					if ( part == ".." ) return sq_throwerror( vm, _SC("Invalid module path") );
+				if ( relative.has_root_path() ) return sq_throwerror( vm, _SC("Invalid module path") );
+				if ( suffix != id + ".nut" && suffix != "module.nut" )
+				{
+					if ( relative.extension().empty() ) relative += ".nut";
+					path = ( entry.parent_path() / relative ).u8string();
+				}
+			}
+		}
+	}
 
+	auto failure = [&]( const std::string &error )
+	{
+		if ( state.initializing && state.error.empty() )
+		{
+			state.error = error;
+		}
+		return sq_throwerror( vm, error.c_str() );
+	};
+
+	if ( path.empty() || !file_exists( path ) )
+		return failure( "Required module is unavailable: " + module );
+	if ( !package.empty() )
+	{
+		const auto selected = state.loaded.try_emplace( id, ModuleState::LoadedModule{ package } );
+		if ( selected.first->second.path != package )
+			return failure( "Conflicting module versions requested for " + id );
+		if ( suffix.empty() ) selected.first->second.default_requested = true;
+	}
+	if ( !state.running.insert( path ).second )
+		return failure( "Circular module loading: " + module );
+
+	const auto slash_pos = path.find_last_of( "/\\" );
+	dir = path.substr( 0, slash_pos+1 );
+	file = path.substr( slash_pos+1 );
 	Sqrat::Table fe( Sqrat::RootTable().GetSlot( _SC("fe") ) );
-	fe.SetValue( _SC("module_dir"), module_dir );
-	fe.SetValue( _SC("module_file"), module_file );
-
-	bool found = internal_do_nut( module_dir, module_file );
-
-	if ( !found )
-		FeLog() << "Error, module not found: '" << module << "'" << std::endl;
-
-	return found;
+	auto previous_dir = fe.GetSlot( _SC("module_dir") );
+	auto previous_file = fe.GetSlot( _SC("module_file") );
+	fe.SetValue( _SC("module_dir"), dir );
+	fe.SetValue( _SC("module_file"), file );
+	std::string error;
+	++state.depth;
+	run_script( dir, file, true, &error );
+	state.running.erase( path );
+	if ( --state.depth )
+	{
+		fe.Bind( _SC("module_dir"), previous_dir );
+		fe.Bind( _SC("module_file"), previous_file );
+	}
+	if ( !error.empty() ) return failure( "Error loading module " + module + "\n" + error );
+	sq_pushbool( vm, SQTrue );
+	return 1;
 }
 
 #ifdef USE_LIBCURL
@@ -3794,6 +3921,7 @@ bool FeVM::get_url( const char *url, const char *path )
 	std::string file_url = url;
 	std::string file_path = path;
 	if ( is_relative_path( file_path )) file_path = script_path + file_path;
+	if ( !script_write_allowed( vm, file_path.c_str() ) ) return false;
 	FeNetTask my_task( file_url, file_path, FeNetTask::SpecialFileTask );
 	return my_task.do_task();
 }
@@ -3878,12 +4006,12 @@ time_t FeVM::cb_get_file_mtime( const char *file )
 
 bool FeVM::cb_set_file_mtime( const char *file, time_t mtime )
 {
-	return set_file_mtime( file, mtime );
+	return script_write_allowed( Sqrat::DefaultVM::Get(), file ) && set_file_mtime( file, mtime );
 }
 
 bool FeVM::cb_copy_file( const char *src, const char *dst )
 {
-	return copy_file( src, dst );
+	return script_write_allowed( Sqrat::DefaultVM::Get(), dst ) && copy_file( src, dst );
 }
 
 const char *FeVM::cb_read_file( const char *src )
@@ -3895,12 +4023,12 @@ const char *FeVM::cb_read_file( const char *src )
 
 bool FeVM::cb_write_file( const char *dst, const char *content )
 {
-	return write_file_content( dst, content );
+	return script_write_allowed( Sqrat::DefaultVM::Get(), dst ) && write_file_content( dst, content );
 }
 
 bool FeVM::cb_append_file( const char *dst, const char *content )
 {
-	return append_file_content( dst, content );
+	return script_write_allowed( Sqrat::DefaultVM::Get(), dst ) && append_file_content( dst, content );
 }
 
 Sqrat::Array FeVM::cb_get_dir( const char *path )
@@ -3952,6 +4080,7 @@ bool FeVM::cb_make_dir( const char *path )
 		full_path = path;
 
 	full_path = clean_path( full_path );
+	if ( !script_write_allowed( vm, full_path.c_str() ) ) return false;
 
 #ifdef SDL_PLATFORM_WINDOWS
 	std::wstring wide_path = nowide::widen( full_path );

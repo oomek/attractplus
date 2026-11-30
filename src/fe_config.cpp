@@ -512,7 +512,7 @@ bool FeEmulatorEditMenu::save( FeConfigContext &ctx )
 				ctx.opt_list[j++].get_value() );
 	}
 
-	std::string filename = ctx.fe_settings.get_config_dir();
+	std::string filename = ctx.fe_settings.get_user_dir();
 	confirm_directory( filename, FE_EMULATOR_SUBDIR );
 
 	const std::string name = m_emulator->get_info( FeEmulatorInfo::Name );
@@ -615,7 +615,7 @@ void FeEmulatorGenMenu::get_options( FeConfigContext &ctx )
 	ctx.fe_settings.get_list_of_emulators( emu_file_list );
 
 	FeRLGenDefaults defaults;
-	defaults.load_from_file( ctx.fe_settings.get_config_dir() + GENERATOR_FN );
+	defaults.load_from_file( ctx.fe_settings.get_user_dir() + GENERATOR_FN );
 	m_default_name = defaults.get_default_name();
 
 	for ( std::vector<std::string>::iterator itr=emu_file_list.begin(); itr < emu_file_list.end(); ++itr )
@@ -659,7 +659,7 @@ bool FeEmulatorGenMenu::on_option_select(
 		if ( !ctx.edit_dialog( _( "Enter Romlist name" ), res ) || res.empty() )
 			return false;
 
-		std::string path = ctx.fe_settings.get_config_dir();
+		std::string path = ctx.fe_settings.get_user_dir();
 		path += FE_ROMLIST_SUBDIR;
 		path += res;
 		path += FE_ROMLIST_FILE_EXTENSION;
@@ -675,7 +675,7 @@ bool FeEmulatorGenMenu::on_option_select(
 
 		// Save these settings as defaults for next time
 		FeRLGenDefaults defaults( res, emu_list );
-		defaults.save( ctx.fe_settings.get_config_dir() + GENERATOR_FN );
+		defaults.save( ctx.fe_settings.get_user_dir() + GENERATOR_FN );
 
 		if ( fep )
 			fep->set_video_play_state(
@@ -766,7 +766,7 @@ bool FeEmulatorSelMenu::on_option_select(
 
 	if ( e )
 	{
-		std::string romlist_dir = ctx.fe_settings.get_config_dir();
+		std::string romlist_dir = ctx.fe_settings.get_user_dir();
 		romlist_dir += FE_ROMLIST_SUBDIR;
 		m_edit_menu.set_emulator( e, flag, romlist_dir );
 		submenu = &m_edit_menu;

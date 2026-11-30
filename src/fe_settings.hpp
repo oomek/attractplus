@@ -24,6 +24,7 @@
 #define FE_SETTINGS_HPP
 
 #include "fe_base.hpp"
+#include "fe_core.hpp"
 #include "fe_info.hpp"
 #include "fe_romlist.hpp"
 #include "fe_input.hpp"
@@ -195,6 +196,7 @@ public:
 
 private:
 	std::string m_config_path;
+	FeCore m_core;
 	std::string m_exit_command;
 	std::string m_exit_message;
 	std::string m_exit_question;
@@ -553,6 +555,10 @@ public:
 		std::string &module_file ) const;
 
 	const std::string &get_config_dir() const;
+	std::string get_config_read_path( const char *name ) const;
+	const std::string &get_user_dir() const { return m_core.user_dir(); }
+	FeCore &core() { return m_core; }
+	bool resolve_content( std::string &result, const char *subdir, const std::string &name ) const;
 	bool config_file_exists() const;
 
 	// [out] fpath = if font is in a zip file, this is the path to the zip
@@ -702,7 +708,7 @@ public:
 	bool check_romlist_configured( const std::string &n ) const;
 	void get_romlists_list( std::vector < std::string > &ll ) const;
 
-	void save() const;
+	void save( bool missing_only=false ) const;
 
 	void set_language( const std::string &l );
 	void get_languages_list( std::vector < FeLanguage > &ll ) const;

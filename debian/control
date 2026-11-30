@@ -2,7 +2,7 @@ Source: attractplus
 Section: games
 Priority: optional
 Maintainer: Andrew Mickelson <andrew@attractmode.org>
-Build-Depends: debhelper (>= 10), pkgconf, git,
+Build-Depends: debhelper (>= 10), pkgconf, git, python3,
  libarchive-dev, libavcodec-dev, libavformat-dev, libswresample-dev,
  libavutil-dev, libfontconfig-dev, libfreetype6-dev, libglu-dev,
  libjpeg62-turbo-dev | libjpeg-turbo8-dev, cmake, libudev-dev,

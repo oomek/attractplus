@@ -763,7 +763,7 @@ void download_media( FeNetQueue &q, const std::string &url,
 
 bool FeSettings::screenscraper_scraper( FeImporterContext &c )
 {
-	std::string path = get_config_dir();
+	std::string path = get_user_dir();
 	confirm_directory( path, FE_SCRAPER_SUBDIR );
 	path += FE_SCRAPER_SUBDIR;
 
@@ -783,8 +783,8 @@ bool FeSettings::screenscraper_scraper( FeImporterContext &c )
 	FeDebug() << " - ScreenScraper systemeid: " << sysid << " for \""
 		<< c.emulator.get_info( FeEmulatorInfo::System ) << "\"" << std::endl;
 
-	confirm_directory( get_config_dir(), FE_SCRAPER_SUBDIR );
-	std::string emu_path = get_config_dir();
+	confirm_directory( get_user_dir(), FE_SCRAPER_SUBDIR );
+	std::string emu_path = get_user_dir();
 	emu_path += FE_SCRAPER_SUBDIR;
 	emu_path += emu_name;
 	emu_path += "/";

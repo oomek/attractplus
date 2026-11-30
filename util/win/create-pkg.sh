@@ -23,7 +23,6 @@ SCRIPT_PATH=`pwd`;
 cd ..
 ### end: init
 
-LASTTAG=$(git describe --tag --abbrev=0)
 VERSION=$(git describe --tag | sed 's/-[^-]\{8\}$//')
 
 function finish {
@@ -38,27 +37,12 @@ APP="${SCRATCH}"/install
 mkdir -p "${APP}"
 
 # configuration
-cp -r ../config/* "${APP}"
-
-# documentation
-cp -a ../License.txt ../*.md "${APP}"/
-./output-changelog-md.sh ${LASTTAG} > "${APP}"/Changelog.md
+mkdir -p "$APP/core" "$APP/user/config"
+cp -r ../core/. "$APP/core/"
+python3 ../util/core-content.py bundle "$APP/core" --repo ..
 
 # extras
-[[ -d ../../extras ]] && cp -r ../../extras/* "${APP}"
-
-find "${APP}"/ -name '*.md' | while read f
-do
-	fp="${f%.md}"
-	if ! [ -x "$(command -v pandoc)" ]; then
-		mv "${f}" "${fp}.txt"
-	else
-		pandoc -f markdown_github -t html5 "${f}" -o "${fp}.html" && rm "${f}"
-	fi
-done
-
-# Unix to Windows line endings
-find "${APP}" -type f -regextype posix-egrep -regex '.*\.(md|txt|cfg|nut|nutr|msg|frag)$' -print0 | xargs -0 sed -i 's/$/\r/'
+[[ -d ../../extras ]] && cp -r ../../extras/* "$APP/user/"
 
 # make and zip
 MAKEOPTS="CROSS=1 WINDOWS_STATIC=1"

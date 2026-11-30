@@ -165,6 +165,7 @@ public:
 	static void set_settings(
 		FeSettings *fes
 	);
+	static const std::string &get_cache_path() { return m_cache_path; }
 
 	// ----------------------------------------------------------------------------------
 

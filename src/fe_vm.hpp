@@ -93,6 +93,20 @@ private:
 	const FeScriptConfigurable *m_script_cfg;
 	int m_script_id;
 	std::string m_last_layout;
+	struct ModuleState
+	{
+		struct LoadedModule
+		{
+			std::string path;
+			bool default_requested = false;
+		};
+
+		std::map<std::string, LoadedModule> loaded;
+		std::set<std::string> running;
+		std::string error;
+		bool initializing = false;
+		int depth = 0;
+	} m_modules;
 
 	std::queue< FeInputMap::Command > m_posted_commands;
 	std::vector< FeCallback > m_ticks;
@@ -189,6 +203,7 @@ public:
 	void vm_close();
 	void vm_init();
 	bool on_new_layout();
+	bool run_layout_scripts( const std::string &nv );
 	bool on_tick();
 	void on_transition( FeTransitionType, int var );
 	void init_with_default_layout();
@@ -277,7 +292,7 @@ public:
 	static bool cb_get_input_state( const char *input );
 	static float cb_get_input_pos( const char *input );
 	static bool do_nut(const char *);
-	static bool load_module( const char *module_file );
+	static SQInteger load_module( HSQUIRRELVM vm );
 	static void print_to_console( const char *str );
 #ifdef USE_LIBCURL
 	static bool get_url( const char *url, const char *path );

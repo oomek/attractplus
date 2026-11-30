@@ -165,6 +165,7 @@ private:
 	std::string m_romlist_path;
 	std::string m_romlist_name;
 	const std::string &m_config_path;
+	const class FeCore *m_core;
 	bool m_fav_changed;
 	bool m_tags_changed;
 	bool m_availability_checked;
@@ -209,7 +210,7 @@ private:
 	void store_extra_tags( FeRomInfo &rom );
 
 public:
-	FeRomList( const std::string &config_path );
+	FeRomList( const std::string &config_path, const class FeCore *core=nullptr );
 	~FeRomList();
 
 	void init_as_empty_list();
