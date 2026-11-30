@@ -40,7 +40,7 @@ See [Compile.md](./Compile.md) if you intend to compile Attract-Mode Plus from s
    ```
 
    AM+ moves an existing profile's `config/` to `user/config/`. If a file already exists at the new location, AM+ preserves the older copy under `user/migration-backup/`.
-   On Windows, `core/` beside the executable holds official content. On Linux, AM+ downloads core files to `~/.attract/core/`. AM+ looks in `user/` before `core/`.
+   On Windows, `core/` beside the executable holds official content. On Linux, AM+ uses `~/.attract/core/`. On first launch it downloads core content, or copies the files from the package when the download is unavailable. AM+ looks in `user/` before `core/`.
 2. If you are running Attract-Mode Plus for the first time, you will be prompted to select the language to use and then the frontend will load directly to its configuration mode. If you do not start in config mode, pressing the `TAB` key will get you there. By default, config mode can be navigated using the up/ down arrows, enter to select an option, and escape to go back.
 
 3. Select the `Emulators` option, where you will be presented with the option of editing the configuration for the emulators Attract-Mode Plus auto-detected (if any). `Edit` an existing emulator or select `Add` to add a new emulator configuration. Default configuration templates are provided for various popular emulators to help you get started, however some settings will likely have to be customized for your system (file locations etc).

@@ -31,6 +31,8 @@ public:
 	std::string revision_for( const std::string &path ) const;
 	bool write_allowed( const std::string &path ) const;
 	void migrate();
+	bool needs_initial_install() const;
+	void stage_bundled_content();
 
 	bool get_module( const std::string &name, const FeModuleVersion &request,
 		bool newest_major, std::string &path, bool local_overrides=true, const std::string *loaded=nullptr ) const;
