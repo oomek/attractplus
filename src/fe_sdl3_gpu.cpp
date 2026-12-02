@@ -1613,6 +1613,23 @@ FeSdl3GpuContext::~FeSdl3GpuContext()
 
 void FeSdl3GpuContext::submit_frame( FeRenderFrame frame )
 {
+	// Later text can grow an atlas that earlier text in this frame also uses.
+	auto update_font_pages = []( std::vector<FeRenderGeometry> &geometry )
+	{
+		for ( auto &image : geometry )
+		{
+			if ( image.texture_source_type != FeRenderTextureSourceFontPage || !image.texture_id ) continue;
+			const auto *page = static_cast<const FeFont::TexturePageId *>( image.texture_id );
+			unsigned int width, height;
+			if ( !page->font->getTextureSize( page->character_size, width, height ) ) continue;
+			image.texture_width = width;
+			image.texture_height = height;
+			image.texture_content_version = page->font->getTextureVersion( page->character_size );
+		}
+	};
+	update_font_pages( frame.images );
+	for ( auto &surface : frame.surfaces ) update_font_pages( surface.geometry );
+
 	m_frame = std::move( frame );
 	m_has_submitted_frame = true;
 	m_prepared_images.clear();

@@ -58,7 +58,6 @@ FeText::FeText( FePresentableParent &p, const std::string &str,
 void FeText::setFont( const FeFont &f )
 {
 	m_font = &f;
-	m_glyphs_dirty = true;
 	m_draw_text.setFont( m_scale_style == ScaleNone ? f : f.getUnhinted() );
 }
 
@@ -316,15 +315,16 @@ void FeText::update_font_size()
 	{
 		m_pixel_charsize = std::max( 1.f, char_size );
 		m_outline_ratio = m_outline / m_grid_charsize;
-		m_glyphs_dirty = true;
 	}
 
 	float scale = 1.f / m_scale_factor;
 	if ( m_scale_style != ScaleNone )
 	{
 		const float desired = std::max( 1.f, char_size * m_scale_factor );
-		m_raster_size = m_first_size;
-		while ( m_raster_size < m_last_size && desired > m_raster_size )
+		const unsigned int base = 1u << static_cast<unsigned int>( std::clamp(
+			std::floor( std::log2( m_pixel_charsize * m_scale_factor )), 0.f, 10.f ));
+		m_raster_size = std::max( 1u, base / 4 );
+		while ( m_raster_size < base * 4 && desired > m_raster_size )
 			m_raster_size *= 2;
 		scale *= desired / m_raster_size;
 	}
@@ -337,40 +337,11 @@ void FeText::update_font_size()
 	update_outline();
 }
 
-void FeText::prepare_glyphs( const std::string &str )
+void FeText::layout_text() const
 {
-	if ( m_scale_style == ScaleNone || !m_font )
-		return;
-	if ( !m_glyphs_dirty && str == m_prepared_string )
-		return;
-
-	// Five doubled levels, prepared for all characters before any group resize.
-	const unsigned int base = 1u << static_cast<unsigned int>( std::clamp(
-		std::floor( std::log2( std::max( 1.f, m_pixel_charsize * m_scale_factor ))), 0.f, 10.f ));
-	m_first_size = std::max( 1u, base / 4 );
-	m_last_size = base * 4;
-	const FeFont &font = m_font->getUnhinted();
-	const bool bold = m_draw_text.getStyle() & FeJustifyText::Bold;
-	auto chars = utf8_to_utf32( str + " Xx" );
-	if ( m_draw_text.getCase() & FeTextPrimitive::Capitalize )
-	{
-		const auto count = chars.size();
-		for ( std::size_t i = 0; i < count; ++i )
-			chars += std::toupper( chars[i] );
-	}
-	for ( unsigned int size = m_first_size; size <= m_last_size; size *= 2 )
-		for ( auto c : chars )
-		{
-			if ( c == '\n' || c == '\r' )
-				continue;
-			if ( m_draw_text.getCase() & FeTextPrimitive::Uppercase ) c = std::toupper( c );
-			if ( m_draw_text.getCase() & FeTextPrimitive::Lowercase ) c = std::tolower( c );
-			font.getGlyph( c, size, bold );
-			if ( m_outline_ratio > 0.f )
-				font.getGlyph( c, size, bold, m_outline_ratio * size );
-		}
-	m_prepared_string = str;
-	m_glyphs_dirty = false;
+	if ( !m_resolved_text ) return;
+	m_draw_text.setString( *m_resolved_text );
+	m_resolved_text.reset();
 }
 
 void FeText::update_margin()
@@ -418,7 +389,6 @@ void FeText::update_transform()
 
 void FeText::on_new_selection( FeSettings *feSettings )
 {
-	// Prepare glyphs after the initial box has been resolved through the parent grid.
 	if ( !m_geometry_initialized ) return;
 
 	std::string str = m_string;
@@ -429,9 +399,9 @@ void FeText::on_new_selection( FeSettings *feSettings )
 
 	m_magic = feSettings->do_text_substitutions( str, get_effective_filter_offset(), get_effective_index_offset() ) || m_magic;
 
-	prepare_glyphs( str );
 	update_font_size();
-	m_draw_text.setString( str );
+	// Scripts often set the final size and style after creating the text.
+	m_resolved_text = std::move( str );
 }
 
 void FeText::set_scale_factor( float scale_x, float scale_y )
@@ -469,6 +439,7 @@ void FeText::refresh_script_geometry()
 
 void FeText::build_render_geometry( std::vector<FeRenderGeometry> &geometry ) const
 {
+	layout_text();
 	const std::size_t begin = geometry.size();
 	m_draw_text.append_render_geometry( geometry, get_z() );
 	if ( get_shader() )
@@ -532,7 +503,6 @@ void FeText::set_outline( float t )
 	t = std::max( 0.0f, t );
 	m_outline = t;
 	m_outline_ratio = t / m_grid_charsize;
-	m_glyphs_dirty = true;
 	update_outline();
 	FePresent::script_do_update( this );
 }
@@ -568,16 +538,19 @@ void FeText::set_first_line_hint( int l )
 
 int FeText::get_first_line_hint()
 {
+	layout_text();
 	return m_draw_text.getFirstLineHint();
 }
 
 int FeText::get_lines()
 {
+	layout_text();
 	return m_draw_text.getLines();
 }
 
 int FeText::get_lines_total()
 {
+	layout_text();
 	return m_draw_text.getLinesTotal();
 }
 
@@ -588,6 +561,7 @@ const char *FeText::get_string()
 
 const char *FeText::get_string_wrapped()
 {
+	layout_text();
 	m_string_wrapped = m_draw_text.getStringWrapped();
 	return m_string_wrapped.c_str();
 }
@@ -613,6 +587,7 @@ float FeText::get_cursor_pos( int i )
 {
 	if ( m_string.empty() || get_word_wrap() )
 		return 0;
+	layout_text();
 	int pos = std::clamp( i, 0, (int)m_string.size() );
 	std::basic_string<std::uint32_t> str = utf8_to_utf32( m_string );
 	return pixels_to_grid_width( m_draw_text.setString( str, pos ).x
@@ -621,11 +596,13 @@ float FeText::get_cursor_pos( int i )
 
 float FeText::get_actual_width()
 {
+	layout_text();
 	return pixels_to_grid_width( m_draw_text.getActualWidth() );
 }
 
 float FeText::get_actual_height()
 {
+	layout_text();
 	return pixels_to_grid_height( m_draw_text.getActualHeight() );
 }
 
@@ -917,7 +894,6 @@ void FeText::set_style(int s)
 	if ( s != m_draw_text.getStyle() )
 	{
 		m_draw_text.setStyle(s);
-		m_glyphs_dirty = true;
 		FePresent::script_do_update( this );
 	}
 }
@@ -946,7 +922,6 @@ void FeText::set_case(int c)
 	if ( c != m_draw_text.getCase() )
 	{
 		m_draw_text.setCase( (FeTextPrimitive::Case)c );
-		m_glyphs_dirty = true;
 		FePresent::script_do_update( this );
 	}
 }
