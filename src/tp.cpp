@@ -367,7 +367,6 @@ Vec2f FeTextPrimitive::setString(
 	// Calculate the number of lines we can fit in our RectShape
 	//
 	const FeFont *font = getFont();
-	const FeGlyph *glyph = &font->getGlyph( L'X', m_texts[0].getCharacterSize(), m_texts[0].getStyle() & FeJustifyText::Bold );
 	float glyphSize = getGlyphSize();
 	FloatRect rectSize( m_bg_position.x, m_bg_position.y, m_bg_size.x, m_bg_size.y );
 	float spacing = getLineSpacingFactored( font, m_texts[0].getCharacterSize() * m_texts[0].getScale().y );
