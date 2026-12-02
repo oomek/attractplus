@@ -28,6 +28,7 @@
 #include "fe_presentable.hpp"
 #include "fe_renderer.hpp"
 #include "tp.hpp"
+#include <optional>
 
 class FeSettings;
 
@@ -171,12 +172,13 @@ private:
 	FeText &operator=( const FeText & );
 
 	void update_font_size();
-	void prepare_glyphs( const std::string & );
+	void layout_text() const;
 	void update_margin();
 	void update_outline();
 	void update_transform();
 
-	FeTextPrimitive m_draw_text;
+	mutable FeTextPrimitive m_draw_text;
+	mutable std::optional<std::string> m_resolved_text;
 	std::string m_string;
 	std::string m_string_wrapped;
 	std::string m_font_name;
@@ -197,13 +199,9 @@ private:
 	const FeFont *m_font{};
 	int m_scale_style{ScaleParent};
 	bool m_geometry_initialized{false};
-	bool m_glyphs_dirty{true};
-	std::string m_prepared_string;
 	float m_grid_charsize{-1.f};
 	float m_pixel_charsize{-1.f};
 	float m_outline_ratio{};
-	unsigned int m_first_size{1};
-	unsigned int m_last_size{1};
 	unsigned int m_raster_size{1};
 	bool m_magic;
 	bool m_link_outline_alpha{true}; // legacy - outline_alpha linked to alpha
