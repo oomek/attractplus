@@ -41,6 +41,7 @@
 class FeWindow;
 class FeOverlay;
 class FeConfigContext;
+class FeWizzardMenu;
 
 namespace Sqrat
 {
@@ -91,6 +92,7 @@ private:
 	bool m_sort_zorder_triggered;
 	bool m_process_console_input;
 	const FeScriptConfigurable *m_script_cfg;
+	std::unique_ptr<FeWizzardMenu> m_wizzard;
 	int m_script_id;
 	std::string m_last_layout;
 	struct ModuleState
@@ -183,6 +185,8 @@ public:
 	void save_layout_nv();
 
 	void set_overlay( FeOverlay *feo );
+	void start_wizzard( const std::string &source );
+	FeWizzardMenu *wizzard_menu();
 
 	void flag_redraw() { m_redraw_triggered = true; };
 	void flag_sort_zorder() { m_sort_zorder_triggered = true; };

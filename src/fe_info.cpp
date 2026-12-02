@@ -28,6 +28,7 @@
 #include <iostream>
 #include <sstream>
 #include <ctime>
+#include <filesystem>
 
 #include <iomanip>
 
@@ -337,11 +338,19 @@ bool FeRomInfo::update_stats( const std::string &path, int count_incr, int playe
 
 bool FeRomInfo::save_stats( const std::string &path )
 {
-	// Save stats to cache, and continue to save original stat file as well
-	FeCache::set_stats_info( path, m_info );
+	namespace fs = std::filesystem;
+	const auto emulator = fs::u8path( m_info[Emulator] );
+	const auto romname = fs::u8path( m_info[Romname] );
+	const auto is_relative = []( const fs::path &name )
+	{
+		return !name.has_root_path() && std::find( name.begin(), name.end(), fs::path( ".." ) ) == name.end();
+	};
+	if ( path.empty() || romname.empty() || !is_relative( emulator ) || !is_relative( romname ) )
+		return false;
 
-	confirm_directory( path, m_info[Emulator] );
-	std::string filename = path + m_info[Emulator] + "/" + m_info[Romname] + FE_STAT_FILE_EXTENSION;
+	const std::string filename = path + m_info[Emulator] + "/" + m_info[Romname] + FE_STAT_FILE_EXTENSION;
+	std::error_code ec;
+	fs::create_directories( fs::u8path( filename ).parent_path(), ec );
 	nowide::ofstream myfile( filename.c_str() );
 
 	if ( !myfile.is_open() )
@@ -359,6 +368,13 @@ bool FeRomInfo::save_stats( const std::string &path )
 		<< m_info[PlayedSession] << std::endl
 		<< m_info[PlayedLongest] << std::endl;
 	myfile.close();
+	if ( !myfile )
+	{
+		FeLog() << "Error writing stat file: " << filename << std::endl;
+		return false;
+	}
+
+	FeCache::set_stats_info( path, m_info );
 	return true;
 }
 

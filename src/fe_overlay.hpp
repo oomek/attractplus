@@ -35,6 +35,7 @@
 class FeSettings;
 class FeInputMapEntry;
 class FeBaseConfigMenu;
+class FeWizzardMenu;
 class FeTextPrimitive;
 struct SDL_Surface;
 
@@ -181,7 +182,7 @@ public:
 		bool default_yes = false,
 		FeInputMap::Command default_exit = FeInputMap::Exit);
 
-	bool config_dialog( int default_sel, FeInputMap::Command extra_exit );
+	bool config_dialog( int default_sel, FeInputMap::Command extra_exit, FeWizzardMenu *wizzard );
 	bool edit_game_dialog( int default_sel, FeInputMap::Command extra_exit );
 	bool layout_options_dialog( bool preview, int &default_sel, FeInputMap::Command extra_exit );
 	bool plugin_options_dialog( int &default_sel, FeInputMap::Command extra_exit );

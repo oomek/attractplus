@@ -169,6 +169,7 @@ _DEP =\
 	fe_justify_text.hpp \
 	fe_rectangle.hpp \
 	fe_vm.hpp \
+	fe_wizzard.hpp \
 	fe_blend.hpp \
 	fe_cache.hpp \
 	path_cache.hpp \
@@ -226,6 +227,7 @@ _OBJ =\
 	fe_justify_text.o \
 	fe_rectangle.o \
 	fe_vm.o \
+	fe_wizzard.o \
 	fe_blend.o \
 	zip.o \
 	fe_cache.o \

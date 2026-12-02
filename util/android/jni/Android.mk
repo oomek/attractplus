@@ -43,6 +43,7 @@ LOCAL_SRC_FILES := \
         src/fe_text.cpp \
         src/fe_listbox.cpp \
         src/fe_vm.cpp \
+        src/fe_wizzard.cpp \
         src/zip.cpp \
         src/main.cpp \
         src/fe_net.cpp \

@@ -30,15 +30,22 @@
 
 #include <curl/curl.h>
 
+struct FeNetBuffer
+{
+	std::vector<char> data;
+	std::size_t limit;
+};
+
 static size_t write_curl_callback( void *contents, size_t size, size_t nmemb, void *userp )
 {
-	size_t add_size = size * nmemb;
+	const size_t add_size = size * nmemb;
+	if ( !add_size ) return 0;
+	auto &buffer = *static_cast<FeNetBuffer *>( userp );
+	const size_t old_size = buffer.data.size();
+	if ( buffer.limit && add_size > buffer.limit - old_size ) return 0;
 
-	std::vector<char> *mem = (std::vector<char> *)userp;
-	size_t old_size = mem->size();
-
-	mem->resize( old_size + add_size );
-	memcpy( &((*mem)[old_size]), contents, add_size );
+	buffer.data.resize( old_size + add_size );
+	memcpy( buffer.data.data() + old_size, contents, add_size );
 
 	return add_size;
 }
@@ -83,20 +90,22 @@ const FeNetTask &FeNetTask::operator=( const FeNetTask &o )
 	return *this;
 }
 
-bool FeNetTask::do_task( long *code, long timeout )
+bool FeNetTask::do_task( long *code, long timeout, std::size_t max_http_bytes, const std::atomic<bool> *cancelled )
 {
 	const char *UA_VALUE = "Attract-Mode-Plus/3.x";
 
-	std::vector<char> rbuff;
+	FeNetBuffer buffer{ {}, max_http_bytes };
+	const auto &rbuff = buffer.data;
 
 	CURL *curl_handle;
 	CURLcode res;
 
 	// set up our http request
 	curl_handle = curl_easy_init();
+	if ( !curl_handle ) return false;
 
 	curl_easy_setopt( curl_handle, CURLOPT_WRITEFUNCTION, write_curl_callback );
-	curl_easy_setopt( curl_handle, CURLOPT_WRITEDATA, (void *)&rbuff );
+	curl_easy_setopt( curl_handle, CURLOPT_WRITEDATA, &buffer );
 	curl_easy_setopt( curl_handle, CURLOPT_USERAGENT, UA_VALUE );
 
 	// set to abort if slower than 30 bytes/sec during 60 seconds
@@ -114,17 +123,46 @@ bool FeNetTask::do_task( long *code, long timeout )
 	curl_easy_setopt( curl_handle, CURLOPT_FAILONERROR, 1L );
 
 	curl_easy_setopt( curl_handle, CURLOPT_URL, m_url.c_str() );
+	if ( cancelled )
+	{
+		curl_easy_setopt( curl_handle, CURLOPT_NOSIGNAL, 1L );
+		curl_easy_setopt( curl_handle, CURLOPT_NOPROGRESS, 0L );
+		curl_easy_setopt( curl_handle, CURLOPT_XFERINFODATA, cancelled );
+		curl_easy_setopt( curl_handle, CURLOPT_XFERINFOFUNCTION,
+			+[]( void *data, curl_off_t, curl_off_t, curl_off_t, curl_off_t ) -> int {
+				return static_cast<const std::atomic<bool> *>( data )->load() ? 1 : 0;
+			} );
+	}
 
-		res = curl_easy_perform( curl_handle );
+	if ( max_http_bytes )
+	{
+#if LIBCURL_VERSION_NUM >= 0x075500
+		curl_easy_setopt( curl_handle, CURLOPT_PROTOCOLS_STR, "http,https" );
+		curl_easy_setopt( curl_handle, CURLOPT_REDIR_PROTOCOLS_STR, "http,https" );
+#else
+		const long protocols = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+		curl_easy_setopt( curl_handle, CURLOPT_PROTOCOLS, protocols );
+		curl_easy_setopt( curl_handle, CURLOPT_REDIR_PROTOCOLS, protocols );
+#endif
+		curl_easy_setopt( curl_handle, CURLOPT_MAXREDIRS, 5L );
+	}
+	res = curl_easy_perform( curl_handle );
+	if ( res == CURLE_OK && max_http_bytes )
+	{
+		long status = 0;
+		curl_easy_getinfo( curl_handle, CURLINFO_RESPONSE_CODE, &status );
+		if ( status < 200 || status >= 300 ) res = CURLE_HTTP_RETURNED_ERROR;
+	}
 
 	if ( res != CURLE_OK )
 	{
+		const auto url = max_http_bytes ? m_url.substr( 0, m_url.find_first_of( "?#" ) ) : m_url;
 		if ( res == CURLE_HTTP_RETURNED_ERROR )
 		{
 			long rcode;
 			curl_easy_getinfo( curl_handle, CURLINFO_RESPONSE_CODE, &rcode );
 
-			fe_log_threadsafe( " * Http error: " + std::to_string( rcode ) + " (" + m_url + ")" );
+			fe_log_threadsafe( " * Http error: " + std::to_string( rcode ) + " (" + url + ")" );
 
 			if ( code )
 				*code = rcode;
@@ -138,11 +176,11 @@ bool FeNetTask::do_task( long *code, long timeout )
 				 res == CURLE_OPERATION_TIMEDOUT ||
 				 res == CURLE_COULDNT_RESOLVE_PROXY )
 			{
-				fe_log_threadsafe( " - Network error: " + m_result + " (" + m_url + ")" );
+				fe_log_threadsafe( " - Network error: " + m_result + " (" + url + ")" );
 			}
 			else
 			{
-				fe_log_threadsafe( " ! Error processing request: " + m_result + " (" + m_url + ")" );
+				fe_log_threadsafe( " ! Error processing request: " + m_result + " (" + url + ")" );
 			}
 		}
 
@@ -170,8 +208,7 @@ bool FeNetTask::do_task( long *code, long timeout )
 	}
 	else
 	{
-		m_result.clear();
-		m_result.append( &(rbuff[0]), rbuff.size() );
+		m_result.assign( rbuff.begin(), rbuff.end() );
 	}
 
 	return true;

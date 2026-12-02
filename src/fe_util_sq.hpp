@@ -26,10 +26,18 @@
 #include <squirrel.h>
 #include <string>
 #include "fe_base.hpp"
+#include "fe_input.hpp"
 
 //
 // Squirrel utility functions.
 //
+
+class FeOverlay;
+namespace Sqrat { class Array; }
+
+void fe_sq_print( HSQUIRRELVM, const SQChar *format, ... );
+int fe_show_script_list_dialog( FeOverlay &overlay, const Sqrat::Array &options, const char *title,
+	int default_sel, int cancel_sel, FeInputMap::Command extra_exit );
 
 std::string scstdstr( const SQChar* s );
 

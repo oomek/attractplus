@@ -22,7 +22,38 @@
 
 #include "fe_util_sq.hpp"
 #include "fe_util.hpp" // perform_substitution
+#include "fe_overlay.hpp"
 #include <sqrat.h>
+#include <cstdarg>
+#include <cstdio>
+
+void fe_sq_print( HSQUIRRELVM, const SQChar *s, ... )
+{
+	char buff[2048];
+	va_list vl;
+	va_start(vl, s);
+	vsnprintf( buff, 2048, s, vl);
+	va_end(vl);
+
+	FeLog() << buff;
+}
+
+int fe_show_script_list_dialog( FeOverlay &overlay, const Sqrat::Array &options, const char *title,
+	int default_sel, int cancel_sel, FeInputMap::Command extra_exit )
+{
+	std::vector<std::string> entries;
+	Sqrat::Object::iterator item;
+	while ( options.Next( item ) )
+	{
+		std::string value;
+		fe_get_object_string( options.GetVM(), item.getValue(), value );
+		entries.push_back( std::move( value ) );
+	}
+
+	if ( entries.size() > 2 )
+		return overlay.common_list_dialog( title, entries, default_sel, cancel_sel, extra_exit );
+	return overlay.common_basic_dialog( title, entries, default_sel, cancel_sel, extra_exit );
+}
 
 // Convert SQChar to std::string
 std::string scstdstr( const SQChar* s )
