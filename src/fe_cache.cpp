@@ -1,5 +1,7 @@
 #include "fe_cache.hpp"
+#include <charconv>
 #include <ctime>
+#include <SDL3/SDL_filesystem.h>
 
 // Enable the romlist cache
 // - disabling prevents all caching
@@ -139,6 +141,9 @@ bool FeCache::load_available( const FeRomList &romlist, std::map<std::string, st
 bool FeCache::validate_available( FeRomList &romlist, std::map<std::string, std::vector<std::string>> &emu_roms ) { return false; }
 bool FeCache::save_romlist( const FeRomList &romlist ) { return false; }
 bool FeCache::load_romlist( FeRomList &romlist ) { return false; }
+FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &, const FeCore *, const FeFilter *, bool ) { return {}; }
+int FeCache::read_display_size( const FeRomList &, const DisplaySizeKey & ) { return -1; }
+void FeCache::save_display_size( const FeRomList &, const DisplaySizeKey &, int ) {}
 bool FeCache::save_globalfilter( const FeDisplayInfo &display, const FeRomList &romlist ) { return false; }
 bool FeCache::load_globalfilter( const FeDisplayInfo &display, FeRomList &romlist ) { return false; }
 bool FeCache::save_filter( FeDisplayInfo &display, const FeFilterEntry &entry, const int filter_index ) { return false; }
@@ -240,7 +245,7 @@ bool FeCache::save_cache(
 			archive( data );
 		}
 		file.close();
-		return true;
+		return !file.fail();
 	}
 	catch (...)
 	{
@@ -287,6 +292,26 @@ void FeCache::delete_cache(
 // - Used to detect external changes to the romlist
 //
 
+namespace
+{
+	const std::string size_prefix = "display_size:";
+	const std::string size_source = size_prefix + "source";
+
+	void remove_display_sizes( std::map<std::string, std::string> &data )
+	{
+		for ( auto it = data.lower_bound( size_prefix );
+			it != data.end() && it->first.compare( 0, size_prefix.size(), size_prefix ) == 0; )
+			it = data.erase( it );
+	}
+
+	std::string file_stamp( const std::string &path )
+	{
+		SDL_PathInfo info;
+		if ( !SDL_GetPathInfo( path.c_str(), &info ) || info.type != SDL_PATHTYPE_FILE ) return {};
+		return as_str( path.size() ) + ':' + path + ':' + as_str( info.modify_time ) + ':' + as_str( info.size ) + ';';
+	}
+}
+
 bool FeCache::save_romlistmeta(
 	const FeRomList &romlist,
 	std::map<std::string, std::string> &info
@@ -327,12 +352,12 @@ void FeCache::invalidate_romlistmeta(
 }
 
 void FeCache::get_romlistmeta_data(
-	FeRomList &romlist,
+	const FeRomList &romlist,
 	std::map<std::string, std::string> &data
 )
 {
 	const auto path = romlist.get_romlist_path();
-	data["romlist_mtime"] = as_str( get_file_mtime( path ) );
+	data["romlist_source"] = file_stamp( path );
 	if ( m_feSettings )
 	{
 		const auto revision = m_feSettings->core().revision_for( path );
@@ -351,6 +376,7 @@ bool FeCache::validate_romlistmeta(
 
 	std::map<std::string, std::string> next;
 	get_romlistmeta_data( romlist, next );
+	remove_display_sizes( prev );
 	bool valid = ( prev == next );
 
 	if ( !valid )
@@ -366,6 +392,57 @@ bool FeCache::validate_romlistmeta(
 
 	_debug();
 	return valid;
+}
+
+FeCache::DisplaySizeKey FeCache::display_size_key( FeRomList &romlist, const FeCore *core,
+	const FeFilter *filter, bool group_clones )
+{
+	// These inputs can change independently of the romlist and tag files.
+	std::set<FeRomInfo::Index> volatile_fields( FeRomInfo::Stats.begin(), FeRomInfo::Stats.end() );
+	volatile_fields.insert( { FeRomInfo::FileIsAvailable, FeRomInfo::Shuffle } );
+	if ( filter && filter->test_for_targets( std::move( volatile_fields ) ) ) return {};
+
+	DisplaySizeKey key;
+	const auto path = romlist.get_romlist_path();
+	key.source = file_stamp( path );
+	if ( key.source.empty() ) return {};
+	if ( core ) key.source += core->revision_for( path );
+	key.rules = size_prefix + as_str( group_clones ) + ':' + get_filter_id( filter, true );
+	if ( filter && filter->test_for_targets( { FeRomInfo::Favourite } ) )
+		key.inputs = file_stamp( romlist.get_fav_path() );
+	key.inputs += '|';
+	if ( filter && filter->test_for_targets( { FeRomInfo::Tags } ) )
+		for ( const auto &tag : romlist.get_tag_names() )
+			key.inputs += file_stamp( romlist.resolve_tag_path( tag ) );
+	key.inputs += '|';
+	return key;
+}
+
+int FeCache::read_display_size( const FeRomList &romlist, const DisplaySizeKey &key )
+{
+	if ( key.source.empty() ) return -1;
+	std::map<std::string, std::string> data;
+	FeCacheMap metadata( data );
+	if ( !load_cache( get_romlistmeta_filename( romlist ), metadata ) || data[size_source] != key.source )
+		return -1;
+	const auto it = data.find( key.rules );
+	if ( it == data.end() || it->second.compare( 0, key.inputs.size(), key.inputs ) != 0 ) return -1;
+	const char *end = it->second.data() + it->second.size();
+	int count;
+	const auto result = std::from_chars( it->second.data() + key.inputs.size(), end, count );
+	return result.ec == std::errc() && result.ptr == end && count >= 0 ? count : -1;
+}
+
+void FeCache::save_display_size( const FeRomList &romlist, const DisplaySizeKey &key, int size )
+{
+	if ( key.source.empty() ) return;
+	std::map<std::string, std::string> data;
+	FeCacheMap metadata( data );
+	if ( !load_cache( get_romlistmeta_filename( romlist ), metadata ) ) data.clear();
+	if ( data[size_source] != key.source ) remove_display_sizes( data );
+	data[size_source] = key.source;
+	data[key.rules] = key.inputs + as_str( size );
+	save_romlistmeta( romlist, data );
 }
 
 // -------------------------------------------------------------------------------------
@@ -463,10 +540,9 @@ void FeCache::get_display_metadata(
 	data["prefix_mode"] = m_feSettings->get_info(FeSettings::PrefixMode);
 
 	// favs/tags
-	data["fav_mtime"] = as_str( get_file_mtime( romlist.get_fav_path() ) );
-	std::vector<std::string> tags = romlist.get_tag_names();
-	for ( std::vector<std::string>::iterator itt=tags.begin(); itt!=tags.end(); ++itt )
-		data["tag_" + (*itt) + "_mtime"] = as_str( get_file_mtime( romlist.get_tag_path(*itt) ) );
+	data["fav_source"] = file_stamp( romlist.get_fav_path() );
+	for ( const auto &tag : romlist.get_tag_names() )
+		data["tag_" + tag + "_source"] = file_stamp( romlist.resolve_tag_path( tag ) );
 
 	// global_filter
 	FeFilter *f = display.get_global_filter();
@@ -718,22 +794,24 @@ void FeCache::invalidate_filter(
 // Returns a simple identifier string for the filter, by joining all its rules together
 // - Used to detect rule changes
 std::string FeCache::get_filter_id(
-	FeFilter *filter
+	const FeFilter *filter, bool rules_only
 )
 {
 	std::string id = "";
 	if ( !filter ) return id;
 
-	id += as_str( filter->get_sort_by() ) + ";";
-	id += as_str( filter->get_reverse_order() ) + ";";
-	id += as_str( filter->get_list_limit() ) + ";";
-
-	std::vector<FeRule> &rules = filter->get_rules();
-	for ( std::vector<FeRule>::iterator itr=rules.begin(); itr!=rules.end(); ++itr )
+	if ( !rules_only )
 	{
-		FeRule rule = *itr;
+		id += as_str( filter->get_sort_by() ) + ";";
+		id += as_str( filter->get_reverse_order() ) + ";";
+		id += as_str( filter->get_list_limit() ) + ";";
+	}
+
+	for ( const auto &rule : filter->get_rules() )
+	{
 		id += as_str( rule.get_target() ) + ";";
 		id += as_str( rule.get_comp() ) + ";";
+		if ( rules_only ) id += as_str( rule.get_what().size() ) + ':';
 		id += rule.get_what() + ";";
 		id += as_str( rule.is_exception() ) + ";";
 	}

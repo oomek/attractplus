@@ -92,7 +92,7 @@ private:
 	);
 
 	static void get_romlistmeta_data(
-		FeRomList &romlist,
+		const FeRomList &romlist,
 		std::map<std::string, std::string> &data
 	);
 
@@ -138,7 +138,7 @@ private:
 	);
 
 	static std::string get_filter_id(
-		FeFilter *filter
+		const FeFilter *filter, bool rules_only=false
 	);
 
 	// ----------------------------------------------------------------------------------
@@ -161,6 +161,21 @@ private:
 	);
 
 public:
+	struct DisplaySizeKey
+	{
+		std::string source;
+		std::string rules;
+		std::string inputs;
+
+		bool operator==( const DisplaySizeKey &other ) const
+		{
+			return source == other.source && rules == other.rules && inputs == other.inputs;
+		}
+	};
+
+	static DisplaySizeKey display_size_key( FeRomList &, const FeCore *, const FeFilter *, bool group_clones );
+	static int read_display_size( const FeRomList &, const DisplaySizeKey & );
+	static void save_display_size( const FeRomList &, const DisplaySizeKey &, int );
 
 	static void set_settings(
 		FeSettings *fes

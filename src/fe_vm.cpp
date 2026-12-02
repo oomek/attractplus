@@ -1835,6 +1835,7 @@ bool FeVM::run_layout_scripts( const std::string &nv )
 		.Prop( _SC("romlist"), &FeDisplayInfo::get_romlist_name )
 		.Prop( _SC("in_cycle"), &FeDisplayInfo::show_in_cycle )
 		.Prop( _SC("in_menu"), &FeDisplayInfo::show_in_menu )
+		.GlobalProp( _SC("size"), &FeVM::cb_get_display_size )
 	);
 
 	fe.Bind( _SC("Filter"), Class <FeFilter, NoConstructor>()
@@ -2992,6 +2993,7 @@ public:
 				.Prop( _SC("romlist"), &FeDisplayInfo::get_romlist_name )
 				.Prop( _SC("in_cycle"), &FeDisplayInfo::show_in_cycle )
 				.Prop( _SC("in_menu"), &FeDisplayInfo::show_in_menu )
+				.GlobalProp( _SC("size"), &FeVM::cb_get_display_size )
 			);
 
 			fe.Bind( _SC("Filter"), Sqrat::Class <FeFilter, Sqrat::NoConstructor>()
@@ -4621,6 +4623,13 @@ void FeVM::cb_set_display( int idx, bool stack_previous  )
 void FeVM::cb_set_display( int idx )
 {
 	cb_set_display( idx, false, true );
+}
+
+int FeVM::cb_get_display_size( FeDisplayInfo *display )
+{
+	HSQUIRRELVM vm = Sqrat::DefaultVM::Get();
+	FeVM *fev = (FeVM *)sq_getforeignptr( vm );
+	return display ? fev->m_feSettings->get_display_size( *display ) : -1;
 }
 
 const char *FeVM::cb_get_text( const char *t, int index_offset, int filter_offset )

@@ -171,6 +171,7 @@ private:
 	bool m_availability_checked;
 	bool m_played_stats_checked;
 	bool m_group_clones;
+	int m_display_size = -1;
 	int m_comparisons; // for keeping stats during load
 
 	FeRomList( const FeRomList & );
@@ -206,6 +207,7 @@ private:
 	void load_fav_data( std::map<std::string, std::vector<FeRomInfo*>> &rom_map );
 	void load_tag_data( std::map<std::string, std::vector<FeRomInfo*>> &rom_map );
 	void load_shuffle_data();
+	int count_entries() const;
 	int apply_global_filter( FeDisplayInfo &display );
 	void store_extra_tags( FeRomInfo &rom );
 
@@ -219,12 +221,17 @@ public:
 	std::vector<std::string> get_tag_names();
 	std::string get_tag_dir();
 	std::string get_tag_path( std::string tag );
+	std::string resolve_tag_path( const std::string &tag );
 
 	bool load_romlist( const std::string &romlist_path,
 		const std::string &romlist_name,
 		FeDisplayInfo &display,
 		bool group_clones,
 		bool load_stats );
+
+	int get_display_size() const { return m_display_size; }
+	int read_cached_display_size( const std::string &path, const std::string &romlist_name,
+		const FeFilter *global_filter, bool group_clones );
 
 	void create_filters( FeDisplayInfo &display ); // called by load_romlist()
 
@@ -233,7 +240,7 @@ public:
 		const std::string &fn );
 
 	void mark_favs_and_tags_changed();
-	void save_state();
+	bool save_state();
 	bool set_fav( FeRomInfo &rom, FeDisplayInfo &display, bool fav );
 
 	std::vector<std::string> get_tags_available();

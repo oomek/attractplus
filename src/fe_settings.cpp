@@ -139,6 +139,7 @@ bool FeSettings::resolve_content(
 void FeSettings::activate_core_update()
 {
 	if ( !m_core.activate_updates() ) return;
+	m_display_sizes.clear();
 	m_path_cache.clear();
 	m_layout_dirs.clear();
 	fe_zip_clear_cache();
@@ -446,6 +447,7 @@ void FeSettings::clear()
 	m_current_display = -1;
 
 	m_inputmap.clear();
+	m_display_sizes.clear();
 	m_displays.clear();
 	m_rl.clear_emulators();
 	m_plugins.clear();
@@ -797,6 +799,7 @@ void FeSettings::init_display()
 	FeLog() << std::endl << "*** Initializing display: '" << get_current_display_title() << "'" << std::endl;
 
 	m_loaded_game_extras = false;
+	m_display_sizes.clear();
 
 	//
 	// Setting new_index to negative causes us to do the 'Displays Menu' w/ custom layout
@@ -810,10 +813,12 @@ void FeSettings::init_display()
 		for ( unsigned int i=0; i<m_display_menu.size(); i++ )
 		{
 			FeDisplayInfo *p = &(m_displays[m_display_menu[i]]);
+			get_display_size( *p );
 
 			FeRomInfo rom( p->get_info( FeDisplayInfo::Name ) );
 			rom.set_info( FeRomInfo::Title, p->get_info( FeDisplayInfo::Name ) );
 			rom.set_info( FeRomInfo::Emulator, "@" );
+			rom.index = m_display_menu[i];
 
 			rl.push_back( rom );
 		}
@@ -827,6 +832,7 @@ void FeSettings::init_display()
 			rom.set_info( FeRomInfo::Title, exit_str );
 			rom.set_info( FeRomInfo::Emulator, "@exit" );
 			rom.set_info( FeRomInfo::AltRomname, "exit" );
+			rom.index = -1;
 
 			rl.push_back( rom );
 		}
@@ -872,7 +878,10 @@ void FeSettings::init_display()
 		m_group_clones,
 		m_track_usage
 	))
+	{
+		m_display_sizes.emplace( m_current_display, m_rl.get_display_size() );
 		m_rl.create_filters( m_displays[m_current_display] );
+	}
 	else
 		FeLog() << "Error opening romlist: " << romlist_name << std::endl;
 
@@ -1075,7 +1084,8 @@ void FeSettings::save_state()
 	if ( display_idx < 0 )
 		display_idx = m_selected_display;
 
-	m_rl.save_state();
+	if ( m_rl.save_state() )
+		m_display_sizes.clear();
 
 	confirm_directory( get_user_dir(), FE_CFG_SUBDIR );
 	const auto filename = get_user_dir() + FE_CFG_SUBDIR + FE_STATE_FILE;
@@ -2970,7 +2980,9 @@ bool FeSettings::update_stats_absolute( int play_count, int play_time, int filte
 	if ( !rom->update_stats( path, play_count, play_time ) )
 		return false;
 
-	bool changed = m_rl.fix_filters( m_displays[m_current_display], std::set<FeRomInfo::Index>( FeRomInfo::Stats.begin(), FeRomInfo::Stats.end() ) );
+	const std::set<FeRomInfo::Index> targets( FeRomInfo::Stats.begin(), FeRomInfo::Stats.end() );
+	m_display_sizes.clear();
+	bool changed = m_rl.fix_filters( m_displays[m_current_display], targets );
 
 	// Stats update may have changed the list, and the current selection
 	if ( changed && ( &m_rl.lookup( filter_index, selected_rom_index ) != selected_rom ))
@@ -3246,6 +3258,19 @@ bool FeSettings::get_special_token_value( std::string &token, int filter_index, 
 		case FeRomInfo::ListSize:
 			value = as_str( get_filter_size( filter_index ) );
 			return true;
+		case FeRomInfo::DisplaySize:
+		{
+			value.clear();
+			int index = m_current_display;
+			if ( index < 0 && rom_index >= 0 && rom_index < get_filter_size( filter_index ) )
+				index = get_rom_absolute( filter_index, rom_index )->index;
+			if ( auto *display = get_display( index ) )
+			{
+				const int count = get_display_size( *display );
+				if ( count >= 0 ) value = as_str( count );
+			}
+			return true;
+		}
 		case FeRomInfo::ListEntry:
 			value = as_str( rom_index + 1 );
 			return true;
@@ -3653,8 +3678,12 @@ bool FeSettings::set_info( int index, const std::string &value )
 		break;
 
 	case GroupClones:
+	{
+		const bool previous = m_group_clones;
 		m_group_clones = config_str_to_bool( value );
+		if ( previous != m_group_clones ) m_display_sizes.clear();
 		break;
+	}
 
 	case StartupMode:
 		{
@@ -3761,8 +3790,12 @@ bool FeSettings::set_info( int index, const std::string &value )
 		break;
 
 	case TrackUsage:
+	{
+		const bool previous = m_track_usage;
 		m_track_usage = config_str_to_bool( value );
+		if ( previous != m_track_usage ) m_display_sizes.clear();
 		break;
+	}
 
 	case MultiMon:
 		if ( fe_runtime_supports_multimon() )
@@ -3888,6 +3921,24 @@ FeDisplayInfo *FeSettings::get_display( int index )
 	return &(*itr);
 }
 
+int FeSettings::get_display_size( FeDisplayInfo &display )
+{
+	const int index = &display - m_displays.data();
+	auto [entry, inserted] = m_display_sizes.try_emplace( index, 0 );
+	if ( !inserted ) return entry->second;
+
+	const auto &name = display.get_romlist_name();
+	std::string path;
+	if ( name.empty() || !resolve_content( path, FE_ROMLIST_SUBDIR, name + FE_ROMLIST_FILE_EXTENSION ) )
+		return entry->second;
+
+	FeRomList romlist( get_user_dir(), &m_core );
+	int size = romlist.read_cached_display_size( path, name, display.get_global_filter(), m_group_clones );
+	if ( size < 0 && romlist.load_romlist( path, name, display, m_group_clones, m_track_usage ) )
+		size = romlist.get_display_size();
+	return entry->second = size;
+}
+
 void FeSettings::create_filter( FeDisplayInfo &d, const std::string &name ) const
 {
 	FeFilter new_filter( name );
@@ -3989,6 +4040,7 @@ void FeSettings::delete_display( int index )
 	if ( ( index < 0 ) || ( index >= (int)m_displays.size() ))
 		return;
 
+	m_display_sizes.clear();
 	std::vector<FeDisplayInfo>::iterator itr=m_displays.begin() + index;
 	m_displays.erase( itr );
 
@@ -4766,6 +4818,7 @@ bool FeSettings::update_romlist_after_edit(
 	// Update the romlist file - it this fails do nothing else
 	if ( !update_romlist_file( romlist_name, original, replacement, u_type ) )
 		return false;
+	m_display_sizes.clear();
 
 	// Update the current in-memory romlist entry
 	update_romlist_entry( original, replacement, u_type );

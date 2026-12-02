@@ -180,6 +180,7 @@ The following _Magic Tokens_ are supported:
 
 -  List
    -  `[DisplayName]` - The name of the Display
+   -  `[DisplaySize]` - The number of items after applying the display's global filter. With Group Clones enabled, each clone group counts once. In the Displays Menu, the count is for the display on that row. Expands to an empty string on the Exit row or when the count is unavailable.
    -  `[FilterName]` - The name of the Filter
    -  `[ListSize]` - The number of items in the list
    -  `[SortName]` - The attribute the list was sorted by
@@ -1733,6 +1734,7 @@ This class is a container for information about the available displays. Instance
 -  `romlist` - Get the romlist used by this display.
 -  `in_cycle` - Get whether the display is shown in the prev display/next display cycle.
 -  `in_menu` - Get whether the display is shown in the "Displays Menu"
+-  `size` - Get the number of items after applying the display's global filter. With Group Clones enabled, each clone group counts once. Returns `-1` when the count is unavailable.
 
 ---
 
