@@ -1294,7 +1294,7 @@ void FeImageLoader::cache_image( const char *fn )
 
 void FeImageLoader::prefetch_image( const char *fn, bool legacy )
 {
-	if ( !m_imp || !( legacy ? cache_max() : FeResourceCache::get().limit() ) )
+	if ( !fn || !*fn || !m_imp || !( legacy ? cache_max() : FeResourceCache::get().limit() ) )
 		return;
 
 	// Queue the filename for background loading
