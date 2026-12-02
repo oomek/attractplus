@@ -24,6 +24,7 @@
 #include "fe_overlay.hpp"
 #include "fe_settings.hpp"
 #include "fe_config.hpp"
+#include "fe_wizzard.hpp"
 #include "fe_color.hpp"
 #include "fe_util.hpp"
 #include <SDL3/SDL.h>
@@ -1036,14 +1037,14 @@ void FeOverlay::input_map_dialog(
 	m_feSettings.reset_input();
 }
 
-bool FeOverlay::config_dialog( int default_sel, FeInputMap::Command extra_exit )
+bool FeOverlay::config_dialog( int default_sel, FeInputMap::Command extra_exit, FeWizzardMenu *wizzard )
 {
-	FeConfigMenu m;
+	FeConfigMenu m( wizzard );
 	bool settings_changed=false;
-	if ( display_config_dialog( &m, settings_changed, default_sel, extra_exit ) < 0 )
+	if ( display_config_dialog( &m, settings_changed, default_sel, extra_exit ) < 0 && m_wnd.isOpen() )
 		m_wnd.close();
 
-	return settings_changed;
+	return m_wnd.isOpen() && ( ( wizzard && wizzard->take_settings_changed() ) || settings_changed );
 }
 
 bool FeOverlay::edit_game_dialog( int default_sel, FeInputMap::Command extra_exit )
@@ -1555,6 +1556,7 @@ int FeOverlay::display_config_dialog(
 	int default_sel,
 	FeInputMap::Command extra_exit )
 {
+	constexpr int return_to_wizzard = -998;
 	style_init();
 	FeConfigContextImp ctx( m_feSettings, *this );
 	ctx.update_to_menu( m );
@@ -1679,6 +1681,16 @@ int FeOverlay::display_config_dialog(
 		FeBaseConfigMenu *sm( NULL );
 		if ( m->on_option_select( ctx, sm ) == false )
 			continue;
+		if ( !m_wnd.isOpen() ) return ExitToDesktop;
+		if ( ctx.return_to_wizzard )
+		{
+			if ( auto *wizzard = dynamic_cast<FeWizzardMenu *>( m ) )
+			{
+				wizzard->prepare();
+				return display_config_dialog( m, parent_setting_changed, -1, extra_exit );
+			}
+			return return_to_wizzard;
+		}
 
 		if ( ctx.update_req )
 		{
@@ -1731,6 +1743,14 @@ int FeOverlay::display_config_dialog(
 				{
 					bool submenu_setting_changed( false );
 					int sm_ret = display_config_dialog( sm, submenu_setting_changed, -1, extra_exit );
+					if ( sm_ret == return_to_wizzard )
+					{
+						if ( auto *wizzard = dynamic_cast<FeWizzardMenu *>( m ) )
+						{
+							wizzard->prepare();
+							return display_config_dialog( m, parent_setting_changed, -1, extra_exit );
+						}
+					}
 					if ( sm_ret < 0 ) return sm_ret;
 
 					if ( submenu_setting_changed )

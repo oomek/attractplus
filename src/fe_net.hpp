@@ -24,6 +24,7 @@
 #define FE_NET_HPP
 
 #include <mutex>
+#include <atomic>
 #include <thread>
 #include <deque>
 #include <queue>
@@ -59,7 +60,8 @@ public:
 
 	FeNetTask();
 
-	bool do_task( long *code = NULL, long timeout = 0 );
+	bool do_task( long *code = NULL, long timeout = 0, std::size_t max_http_bytes = 0,
+		const std::atomic<bool> *cancelled = nullptr );
 
 	// this function consumes the task's result, so it will no longer be
 	// available for future calls to this function...

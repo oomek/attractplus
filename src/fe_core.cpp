@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_stdinc.h>
 
 #if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
@@ -654,6 +655,26 @@ bool FeCore::write_allowed( const std::string &path ) const
 		}
 	}
 	return true;
+}
+
+std::string FeCore::external_script_path( const std::string &path, const std::string &default_profile ) const
+{
+	std::error_code error;
+	const auto absolute = fs::absolute( fs::u8path( path ), error );
+	if ( error || !fs::is_regular_file( absolute, error ) ) return {};
+	const auto normalized = absolute.lexically_normal();
+
+	const char *base = SDL_GetBasePath();
+	const std::string installation = base ? base : get_program_path();
+	if ( installation.empty() ) return {};
+	for ( const auto &root : { fs::u8path( m_profile ), m_managed, m_bundled,
+		fs::u8path( default_profile ), fs::u8path( installation ) } )
+	{
+		if ( root.empty() ) continue;
+		const auto absolute_root = fs::absolute( root, error ).lexically_normal();
+		if ( error || within( normalized, absolute_root ) ) return {};
+	}
+	return absolute.u8string();
 }
 
 bool FeCore::managed_path( const fs::path &path ) const

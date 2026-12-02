@@ -21,6 +21,7 @@
  */
 
 #include "fe_config.hpp"
+#include "fe_wizzard.hpp"
 #include "fe_info.hpp"
 #include "fe_settings.hpp"
 #include "fe_joystick.hpp"
@@ -2229,10 +2230,12 @@ void FeConfigMenu::get_options( FeConfigContext &ctx )
 
 	// Select Emulators if none exist, otherwise select Displays
 	ctx.default_sel = emu_list.size() == 0 ? 0 : 1;
+	if ( m_wizzard ) ++ctx.default_sel;
 
 	ctx.set_style( FeConfigContext::SelectionList, _( "Configure" ));
 	ctx.help_msg = FE_COPYRIGHT;
 
+	if ( m_wizzard ) ctx.add_opt( Opt::MENU, m_wizzard->name(), "" );
 	ctx.add_opt( Opt::MENU, _( "Emulators" ), "", _( "_help_main_emu" ) );
 	ctx.add_opt( Opt::MENU, _( "Displays" ), "", _( "_help_main_display" ) );
 	ctx.add_opt( Opt::MENU, _( "Controls" ), "", _( "_help_main_control" ) );
@@ -2254,7 +2257,14 @@ void FeConfigMenu::get_options( FeConfigContext &ctx )
 
 bool FeConfigMenu::on_option_select( FeConfigContext &ctx, FeBaseConfigMenu *& submenu )
 {
-	switch (ctx.curr_sel)
+	if ( m_wizzard && ctx.curr_sel == 0 )
+	{
+		m_wizzard->prepare();
+		submenu = m_wizzard;
+		return true;
+	}
+
+	switch ( ctx.curr_sel - ( m_wizzard ? 1 : 0 ) )
 	{
 		case 0: submenu = &m_emu_menu; break;
 		case 1: submenu = &m_list_menu; break;

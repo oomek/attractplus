@@ -90,6 +90,7 @@ void write_option( std::string args, std::string help = "" )
 
 void process_args( int argc, char *argv[],
 			std::string &config_path,
+			std::string &wizzard_source,
 			std::string &core_update_branch,
 			bool &process_console,
 			std::string &startup_display,
@@ -126,6 +127,16 @@ void process_args( int argc, char *argv[],
 				FeLog() << "Error, no profile directory specified with --config option." << std::endl;
 				exit(1);
 			}
+		}
+		else if (( strcmp( argv[next_arg], "-z" ) == 0 )
+				|| ( strcmp( argv[next_arg], "--wizzard" ) == 0 ))
+		{
+			if ( ++next_arg == argc || !argv[next_arg][0] || argv[next_arg][0] == '-' )
+			{
+				FeLog() << "Error, --wizzard requires a .nut path or URL." << std::endl;
+				exit( 1 );
+			}
+			wizzard_source = argv[next_arg++];
 		}
 		else if ( strcmp( argv[next_arg], "--core-update-branch" ) == 0 )
 		{
@@ -415,6 +426,7 @@ void process_args( int argc, char *argv[],
 			write_option( "-n, --console", "Enable script console" );
 #endif
 			write_option( "-c, --config <dir>", "Set the profile directory" );
+			write_option( "-z, --wizzard <path-or-url>", "Run an external Wizzard script" );
 			write_option( "--core-update-branch <branch>", "Read core updates from a GitHub branch" );
 			write_option( "-d, --display <display> [filter] [rom]", "Show the given Display, Filter, and Rom on startup" );
 			write_option( "-w, --window <x> <y> <w> <h>", "Set the position and size for window modes" );

@@ -30,6 +30,7 @@ public:
 	bool find( const std::string &path, std::string &result ) const;
 	std::string revision_for( const std::string &path ) const;
 	bool write_allowed( const std::string &path ) const;
+	std::string external_script_path( const std::string &path, const std::string &default_profile ) const;
 	void migrate();
 	bool needs_initial_install() const;
 	void stage_bundled_content();

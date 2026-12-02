@@ -919,20 +919,22 @@ void FeSettings::load_displays_configs()
 
 void FeSettings::save_displays_configs() const
 {
-	std::string displays_file = get_user_dir() + FE_CFG_SUBDIR + FE_DISPLAYS_FILE;
-	nowide::ofstream file( displays_file.c_str() );
-	if ( file.is_open() )
+	write_displays_configs( get_user_dir() + FE_CFG_SUBDIR + FE_DISPLAYS_FILE );
+}
+
+bool FeSettings::write_displays_configs( const std::string &filename ) const
+{
+	nowide::ofstream file( filename.c_str() );
+	if ( !file ) return false;
+	write_header( file );
+
+	for ( const auto &display : m_displays )
 	{
-		write_header( file );
-
-		for ( std::vector<FeDisplayInfo>::const_iterator it=m_displays.begin(); it != m_displays.end(); ++it )
-		{
-			write_section( file, "display", (*it).get_info( FeDisplayInfo::Name ) );
-			(*it).save( file, 1 );
-		}
-
-		file.close();
+		write_section( file, "display", display.get_info( FeDisplayInfo::Name ) );
+		display.save( file, 1 );
 	}
+	file.close();
+	return !!file;
 }
 
 void FeSettings::load_plugins_configs()
@@ -2850,7 +2852,23 @@ void FeSettings::prep_for_launch( std::string &command,
 		std::vector < std::string > in_list;
 		std::vector < std::string > out_list;
 
-		get_filename_from_base( in_list, out_list, path, rom_name, my_filter );
+		// Wizard romlists use media subdirectories for alternate releases.
+		// Resolve those paths exactly; never launch a different release with a similar name.
+		if ( rom_name.find( '/' ) != std::string::npos )
+		{
+			for ( const auto &ext : exts )
+			{
+				if ( ext == FE_DIR_TOKEN ) continue;
+				const auto filename = path + rom_name + ext;
+				if ( file_exists( filename ) )
+				{
+					in_list.push_back( filename );
+					break;
+				}
+			}
+		}
+		else
+			get_filename_from_base( in_list, out_list, path, rom_name, my_filter );
 
 		if (( check_subdirs ) && ( directory_exists( path + rom_name ) ))
 			in_list.push_back( path + rom_name );
@@ -4952,7 +4970,7 @@ bool FeSettings::write_romlist(
 		outfile << (*itl).as_output() << std::endl;
 
 	outfile.close();
-	return true;
+	return !!outfile;
 }
 
 bool FeSettings::get_emulator_setup_script( std::string &path, std::string &file )

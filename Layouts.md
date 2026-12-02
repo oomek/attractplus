@@ -14,6 +14,7 @@
    -  [Intro](#intro)
    -  [Screensaver](#screensaver)
    -  [Plugin](#plugin)
+   -  [Wizzard script](#wizzard-script)
    -  [Module](#module)
    -  [Squirrel Language](#squirrel-language)
 -  [Common Structures](#common-structures)
@@ -147,6 +148,40 @@ The `Screensaver` is a Layout that gets loaded after a user-configured period of
 ### Plugin
 
 Plugins are Layouts that provide additional features to _every_ Display. Plugins are located in the `plugins/` directory, in a single `.nut` file, or in their own subdirectory (or archive) with a file named `plugin.nut`.
+
+### Wizzard script
+
+Pass an external `.nut` file or HTTP/HTTPS URL with `--wizzard` or `-z`. AM+ runs its top-level code once when the window opens and adds the filename without `.nut` at the top of Configure. The script keeps its state across layout and configuration reloads.
+
+-  `wizzard_menu()` is optional. Return an array of tables with a `label` and an optional `action` function or `items` array for a submenu. AM+ calls `wizzard_menu()` when you open the entry and supplies Back at every level. Actions without a pill take no arguments.
+-  Set `items` to a function returning an array to build a submenu when it opens. A row with only a `label` displays information. A boolean `selected` displays a pill, and on an action row the callback receives the toggled value. Return `"root"` from an action to return to the main Wizzard menu.
+-  `wizzard_tick(elapsed_ms)` is optional. It runs on the frontend thread and receives milliseconds since the script started. Return promptly so the frontend can process input and redraw.
+-  `fe.overlay.list_dialog(options, title)` is available at startup and in menu actions. Pass an array of options and a title. The dialog returns the selected index, or `-1` on Back.
+-  Wizzard scripts can use `fe.log()`, `fe.plugin_command_bg()`, `FeConfigDirectory`, and `FeUserDirectory`.
+-  `fe.wizzard.progress(title, detail, percent)` shows progress and returns false if the user cancels. Call `fe.wizzard.get_text(url)` after starting progress to read an HTTP or HTTPS response. It throws on cancellation or request failure.
+-  `fe.wizzard.get_imports()` returns the saved systems keyed by ID. Each has a `title`, `versions`, and `rows`. `fe.wizzard.save_system(id, title, versions, rows)` creates a Display and romlist or appends new rows to an existing Wizzard system. Use a lowercase ID with letters, digits, or hyphens. Rows contain `name`, `title`, and `clone` strings. Additional string, array, and table fields are stored in `user/config/wizzard.json`. The ID is used for each row's `Emulator` and the romlist filename.
+
+```squirrel
+function wizzard_menu()
+{
+    return [
+        { label = "About", items = [
+            { label = "Show Message", action = function() { fe.overlay.list_dialog(["OK"], "Wizzard") } }
+        ] }
+    ]
+}
+
+fe.overlay.list_dialog(["OK"], "Wizzard")
+```
+
+A locally loaded Wizzard can call `fe.wizzard.configure_emulator(system_id, recipes)`
+from a menu action. The recipe table may contain `windows`, `macos`, and `linux`
+entries. Each entry provides `executable` (the basename), `args` (including
+`[romfilename]`), `romext`, and optional `system` and `required_file` fields.
+A required file must be relative to the executable's folder. AM+ asks for
+the full executable path, substitutes `[exedir]` in the arguments, and shows
+the command for approval before saving. Existing ROM paths and artwork
+are kept. Wizzards loaded from a URL cannot configure executable commands.
 
 ### Module
 

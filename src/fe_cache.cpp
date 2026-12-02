@@ -1,6 +1,7 @@
 #include "fe_cache.hpp"
 #include <charconv>
 #include <ctime>
+#include <filesystem>
 #include <SDL3/SDL_filesystem.h>
 
 // Enable the romlist cache
@@ -884,7 +885,11 @@ bool FeCache::load_stats(
 	FeCacheList cacheList( m_stats_cache[emulator] );
 	bool success = load_cache( get_stats_filename( emulator ), cacheList );
 	debug( "Load Stats Cache", emulator, success );
-	if ( !success ) invalidate_stats( emulator );
+	if ( !success )
+	{
+		m_stats_cache.erase( emulator );
+		invalidate_stats( emulator );
+	}
 	_debug();
 	return success;
 }
@@ -912,28 +917,34 @@ bool FeCache::validate_stats(
 	// Abort if invalid path to load stats from
 	if ( path.empty() ) return false;
 
-	// Abort if there are no stats to load
-	std::vector<std::string> file_list;
-	std::string stats_path = path + emulator + "/";
-	if ( !get_basename_from_extension( file_list, stats_path, FE_STAT_FILE_EXTENSION, true ) ) return false;
+	namespace fs = std::filesystem;
+	const auto stats_path = fs::u8path( path + emulator + "/" ).lexically_normal();
+	std::error_code ec;
+	fs::recursive_directory_iterator it( stats_path, fs::directory_options::skip_permission_denied, ec );
+	if ( ec ) return false;
 
-	// Create new stats cache object for emulator
-	m_stats_cache[emulator] = {};
-
-	// Parse ALL stat files into cache object
-	int stats_size = FeRomInfo::Stats.size();
+	// Keep the relative folder in the cache key so same-named media stay distinct.
+	auto &stats = m_stats_cache[emulator];
+	const int stats_size = FeRomInfo::Stats.size();
 	std::string stat_line;
-	for ( std::vector<std::string>::iterator itf=file_list.begin(); itf != file_list.end(); ++itf )
+	for ( const fs::recursive_directory_iterator end; !ec && it != end; it.increment( ec ) )
 	{
-		nowide::ifstream stat_file( stats_path + *itf + FE_STAT_FILE_EXTENSION );
+		const auto &filename = it->path();
+		std::error_code file_ec;
+		if ( filename.extension() != FE_STAT_FILE_EXTENSION || !it->is_regular_file( file_ec ) ) continue;
+
+		auto relative = filename.lexically_relative( stats_path );
+		const auto romname = relative.replace_extension().generic_u8string();
+		nowide::ifstream stat_file( filename.u8string() );
 		if ( !stat_file.is_open() ) continue;
 
-		m_stats_cache[emulator][*itf].reserve( stats_size );
+		auto &values = stats[romname];
+		values.reserve( stats_size );
 		for ( int i=0; i<stats_size; i++ )
 		{
 			stat_line.clear();
 			if ( stat_file.good() ) getline( stat_file, stat_line );
-			m_stats_cache[emulator][*itf].push_back( stat_line.empty() ? "0" : stat_line );
+			values.push_back( stat_line.empty() ? "0" : stat_line );
 		}
 		stat_file.close();
 	}

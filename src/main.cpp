@@ -61,6 +61,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 void process_args( int argc, char *argv[],
 			std::string &config_path,
+			std::string &wizzard_source,
 			std::string &core_update_branch,
 			bool &process_console,
 			std::string &startup_display,
@@ -90,7 +91,7 @@ static BOOL WINAPI console_ctrl_handler( DWORD type )
 
 int main(int argc, char *argv[])
 {
-	std::string config_path, log_file, core_update_branch;
+	std::string config_path, log_file, core_update_branch, wizzard_source;
 	bool launch_game = false;
 	bool initial_load = true;
 	bool process_console = false;
@@ -116,7 +117,7 @@ int main(int argc, char *argv[])
 	SDL_SetHintWithPriority( SDL_HINT_VIDEO_DRIVER, "x11,wayland,kmsdrm", SDL_HINT_NORMAL );
 #endif
 
-	process_args( argc, argv, config_path, core_update_branch, process_console, startup_display, startup_filter, startup_rom, log_file, log_level, window_topmost, window_args );
+	process_args( argc, argv, config_path, wizzard_source, core_update_branch, process_console, startup_display, startup_filter, startup_rom, log_file, log_level, window_topmost, window_args );
 
 	FeSettings feSettings( config_path, core_update_branch );
 	feSettings.set_window_topmost( window_topmost );
@@ -212,10 +213,12 @@ int main(int argc, char *argv[])
 
 	// Set transforms now in case load_layout never gets called (ie: first-run), required for multimon
 	feVM.set_transforms();
+	feVM.start_wizzard( wizzard_source );
 
-	bool exit_selected=false;
+	const bool startup_closed = !window.isOpen();
+	bool exit_selected = startup_closed;
 
-	const bool install_core = feSettings.core().needs_initial_install();
+	const bool install_core = !startup_closed && feSettings.core().needs_initial_install();
 	if ( install_core )
 	{
 		if ( feSettings.get_info_bool( FeSettings::CheckForUpdates ) )
@@ -228,9 +231,9 @@ int main(int argc, char *argv[])
 		feSettings.load_default_display();
 	}
 
-	feSettings.migration_cleanup_dialog( &feOverlay );
+	if ( !startup_closed ) feSettings.migration_cleanup_dialog( &feOverlay );
 
-	if ( feSettings.get_info( FeSettings::Language ).empty() )
+	if ( !startup_closed && feSettings.get_info( FeSettings::Language ).empty() )
 	{
 #ifdef SDL_PLATFORM_ANDROID
 		android_copy_assets();
@@ -245,7 +248,7 @@ int main(int argc, char *argv[])
 			feVM.setup_wizard();
 	}
 
-	soundsys.sound_event( FeInputMap::EventStartup );
+	if ( !startup_closed ) soundsys.sound_event( FeInputMap::EventStartup );
 
 	bool redraw=true, has_focus=true;
 	std::optional<FeEvent> joy_guard;
@@ -263,7 +266,7 @@ int main(int argc, char *argv[])
 	bool config_mode = false;
 
 #ifdef USE_LIBCURL
-	if ( feSettings.get_info_bool( FeSettings::CheckForUpdates ) )
+	if ( !startup_closed && feSettings.get_info_bool( FeSettings::CheckForUpdates ) )
 	{
 		versionChecker.initiate();
 		if ( !install_core ) feSettings.core().start_update_check();
@@ -271,7 +274,7 @@ int main(int argc, char *argv[])
 #endif
 
 	// Only show intro if there are displays configured
-	if ( !(feSettings.displays_count() < 1) )
+	if ( !startup_closed && feSettings.displays_count() > 0 )
 	{
 		// Display set by commandline so startup with provided selection
 		if ( !startup_display.empty() )
@@ -352,7 +355,7 @@ int main(int argc, char *argv[])
 			int old_aa = feSettings.get_antialiasing();
 			int old_multimon = feSettings.get_multimon();
 
-			if ( feOverlay.config_dialog( -1, FeInputMap::Configure ) )
+			if ( feOverlay.config_dialog( -1, FeInputMap::Configure, feVM.wizzard_menu() ) )
 			{
 				feSettings.on_joystick_connect(); // update joystick mappings
 
@@ -377,6 +380,7 @@ int main(int argc, char *argv[])
 				);
 				feVM.load_layout();
 			}
+			if ( !window.isOpen() ) break;
 			feVM.reset_screen_saver();
 			config_mode=false;
 			redraw=true;

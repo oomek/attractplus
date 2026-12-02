@@ -24,6 +24,7 @@
 // #define FE_DEBUG_USERCONFIG
 
 #include "fe_vm.hpp"
+#include "fe_wizzard.hpp"
 #include "fe_resource_cache.hpp"
 #include "fe_animation.hpp"
 #include "fe_settings.hpp"
@@ -43,6 +44,7 @@
 
 #ifdef USE_LIBCURL
 #include "fe_net.hpp"
+#include <curl/curl.h>
 #endif
 
 #include "fe_util.hpp"
@@ -63,11 +65,11 @@
 #include <stdio.h>
 #include <ctime>
 #include <cstring>
-#include <stdarg.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 #ifndef SDL_PLATFORM_WINDOWS
 #include <sys/stat.h>
@@ -140,17 +142,6 @@ namespace
 	//
 	// Squirrel callback functions
 	//
-	void printFunc(HSQUIRRELVM v, const SQChar *s, ...)
-	{
-		char buff[2048];
-		va_list vl;
-		va_start(vl, s);
-		vsnprintf( buff, 2048, s, vl);
-		va_end(vl);
-
-		FeLog() << buff;
-	}
-
 	bool my_callback( const char *buffer, void *opaque )
 	{
 		try
@@ -871,7 +862,7 @@ void FeVM::vm_init()
 {
 	vm_close();
 	HSQUIRRELVM vm = sq_open( 1024 );
-	sq_setprintfunc( vm, printFunc, printFunc );
+	sq_setprintfunc( vm, fe_sq_print, fe_sq_print );
 	sq_pushroottable( vm );
 	sq_setforeignptr( vm, this );
 	register_libs( vm );
@@ -2480,6 +2471,7 @@ void FeVM::advance_navigation()
 bool FeVM::on_tick()
 {
 	using namespace Sqrat;
+	if ( m_wizzard ) m_wizzard->tick();
 	const bool navigating = navigation_busy();
 	advance_navigation();
 	bool redraw = process_console_input() || navigating || m_redraw_triggered;
@@ -2687,42 +2679,10 @@ int FeVM::list_dialog(
 	FeInputMap::Command extra_exit
 )
 {
-	HSQUIRRELVM vm = Sqrat::DefaultVM::Get();
-
 	if ( m_overlay->overlay_is_on() )
 		return cancel_sel;
 
-	std::vector < std::string > list_entries;
-
-	Sqrat::Object::iterator it;
-	while ( t.Next( it ) )
-	{
-		std::string value;
-		fe_get_object_string( vm, it.getValue(), value );
-
-		list_entries.push_back( value );
-	}
-
-	int retval;
-
-	if ( list_entries.size() > 2 )
-	{
-		retval = m_overlay->common_list_dialog(
-				std::string( title ),
-				list_entries,
-				default_sel,
-				cancel_sel,
-				extra_exit );
-	}
-	else
-	{
-		retval = m_overlay->common_basic_dialog(
-				std::string( title ),
-				list_entries,
-				default_sel,
-				cancel_sel,
-				extra_exit );
-	}
+	const int retval = fe_show_script_list_dialog( *m_overlay, t, title, default_sel, cancel_sel, extra_exit );
 
 	FeInputMap::Command menu_command = m_overlay->get_menu_command();
 	if ( menu_command != FeInputMap::Command::Back )
@@ -2923,7 +2883,7 @@ public:
 
 		m_vm = sq_open( 1024 );
 		sq_setforeignptr( m_vm, fe_vm );
-		sq_setprintfunc( m_vm, printFunc, printFunc );
+		sq_setprintfunc( m_vm, fe_sq_print, fe_sq_print );
 		sq_pushroottable( m_vm );
 
 		if ( !limited )

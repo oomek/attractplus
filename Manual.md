@@ -240,6 +240,15 @@ A complete list of command line options can be found by running:
 attract --help
 ```
 
+Use `-z` or `--wizzard` to run an external Squirrel script for the current session. Its filename supplies the first entry in the Configure menu.
+
+```sh
+attract -z D:/EMU/Wizzard.nut
+attract --wizzard https://example.com/Wizzard.nut
+```
+
+Use a `.nut` file outside the AM+ installation and profile directories, or an HTTP or HTTPS URL you trust. See [Wizzard scripts](./Layouts.md#wizzard-script) for the script interface.
+
 Attract-Mode Plus by default will print log messages to the console window (stdout). To suppress these messages, run with the following option:
 
 ```sh

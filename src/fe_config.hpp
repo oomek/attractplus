@@ -119,6 +119,7 @@ public:
 	int default_sel;
 	bool save_req; 	// flag whether save() should be called on this menu
 	bool update_req;	// flag whether update_to_menu should be called, triggered when is_function changes config
+	bool return_to_wizzard = false;
 
 	FeConfigContext( FeSettings & );
 
@@ -493,6 +494,8 @@ public:
 		FeBaseConfigMenu *& submenu );
 };
 
+class FeWizzardMenu;
+
 class FeConfigMenu : public FeBaseConfigMenu
 {
 private:
@@ -505,8 +508,10 @@ private:
 	FePluginSelMenu m_plugin_menu;
 	FeScraperMenu m_scraper_menu;
 	FeMiscMenu m_misc_menu;
+	FeWizzardMenu *m_wizzard;
 
 public:
+	explicit FeConfigMenu( FeWizzardMenu *wizzard ) : m_wizzard( wizzard ) {}
 	void get_options( FeConfigContext &ctx );
 	bool on_option_select( FeConfigContext &ctx,
 		FeBaseConfigMenu *& submenu );

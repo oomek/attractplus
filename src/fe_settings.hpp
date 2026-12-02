@@ -34,6 +34,8 @@
 #include "path_cache.hpp"
 #include <deque>
 
+struct FeWizzardEmulatorRecipe;
+
 extern const char *FE_ART_EXTENSIONS[];
 
 extern const char *FE_DEFAULT_CFG_PATH;
@@ -313,6 +315,7 @@ private:
 	void clear();
 	void load_displays_configs();
 	void save_displays_configs() const;
+	bool write_displays_configs( const std::string &filename ) const;
 	void load_plugins_configs();
 	void save_plugins_configs() const;
 	void load_layouts_configs();
@@ -642,6 +645,18 @@ public:
 		const std::string &filename,
 		const FeRomInfoListType &romlist
 	);
+	bool wizzard_system_exists( const std::string &id ) const;
+	bool save_wizzard_system( const std::string &id, const std::string &title, bool updating,
+		FeRomInfoListType &rows, const std::string &index, std::string &error );
+	using WizzardEmulatorRecipe = FeWizzardEmulatorRecipe;
+	bool resolve_wizzard_emulator( const WizzardEmulatorRecipe &recipe, const std::string &input,
+		std::string &executable, std::string &args, std::string &error ) const;
+	bool has_wizzard_emulator_config( const std::string &id );
+	bool configure_wizzard_emulator( const std::string &id, const std::string &executable,
+		const std::string &args, const std::string &system, const std::string &extensions,
+		bool replace, std::string &error );
+	bool remove_wizzard_system( const std::string &id, const std::string &title,
+		const std::string &index, std::string &error );
 
 	// Returns true if the stats update may have altered the current filters
 	bool update_stats_offset( int count_incr, int time_incr, int filter_offset, int rom_offset );
