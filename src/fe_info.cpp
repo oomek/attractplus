@@ -104,6 +104,7 @@ const char *FeRomInfo::specialStrings[] =
 	"PlayedAgo",
 	"ScoreStar",
 	"ScoreStarAlt",
+	"DisplaySize",
 	NULL
 };
 
