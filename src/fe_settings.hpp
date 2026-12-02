@@ -219,6 +219,7 @@ private:
 	std::string m_default_romlist;
 	FeDisplayInfo m_default_display;
 	std::vector<FeDisplayInfo> m_displays;
+	std::map<int, int> m_display_sizes;
 	std::vector<FePlugInfo> m_plugins;
 	std::vector<FeLayoutInfo> m_layout_params;
 	std::vector<FeRomInfo *> m_current_search;
@@ -691,6 +692,8 @@ public:
 
 	std::vector<FeDisplayInfo> *get_displays();
 	FeDisplayInfo *get_display( int index );
+	int get_display_size( FeDisplayInfo &display );
+	void invalidate_display_sizes() { m_display_sizes.clear(); }
 	FeDisplayInfo *create_display( const std::string &n );
 	void delete_display( int index );
 	bool check_duplicate_display_name( const std::string &name, int exclude_index = -1 ) const;

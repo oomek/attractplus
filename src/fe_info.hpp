@@ -160,6 +160,7 @@ public:
 		PlayedAgo,
 		ScoreStar,
 		ScoreStarAlt,
+		DisplaySize,
 		LAST_SPECIAL
 	};
 
@@ -222,6 +223,8 @@ public:
 	{
 		if ( version != FE_CACHE_VERSION ) throw "Invalid FeRomInfo cache";
 		archive( m_info, index );
+		if ( m_info.size() != LAST_INFO ) throw "Invalid FeRomInfo fields";
+		m_info.resize( LAST_INDEX );
 		m_display_title = FeRomTitleFormatter::get_display_title( m_info[ Title ] );
 		m_sort_title = FeRomTitleFormatter::get_sort_title( m_info[ Title ] );
 	}
@@ -327,6 +330,7 @@ public:
 	void set_size( int s ) { m_size=s; };
 
 	std::vector<FeRule> &get_rules() { return m_rules; };
+	const std::vector<FeRule> &get_rules() const { return m_rules; }
 	int get_rule_count() const { return m_rules.size(); };
 
 	FeRomInfo::Index get_sort_by() const { return m_sort_by; }

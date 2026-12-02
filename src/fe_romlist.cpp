@@ -96,6 +96,7 @@ void FeRomList::init_as_empty_list()
 {
 	m_romlist_path.clear();
 	m_romlist_name.clear();
+	m_display_size = -1;
 	m_list.clear();
 	m_filtered_list.clear();
 	m_filtered_list.push_back( FeFilterEntry() ); // there always has to be at least one filter
@@ -408,6 +409,8 @@ bool FeRomList::load_romlist(
 	m_played_stats_checked = !load_stats;
 
 	FeClock load_timer;
+	const auto *global_filter = display.get_global_filter();
+	const auto count_key = FeCache::display_size_key( *this, global_filter, group_clones );
 
 	bool test_available = display.test_for_targets({ FeRomInfo::FileIsAvailable });
 	bool test_stats = display.test_for_targets( std::set<FeRomInfo::Index>( FeRomInfo::Stats.begin(), FeRomInfo::Stats.end() ) );
@@ -432,6 +435,19 @@ bool FeRomList::load_romlist(
 	if ( !(response & RomlistResponse::Loaded_Global) )
 		response |= apply_global_filter( display );
 
+	const bool loaded = response & ( RomlistResponse::Loaded_File | RomlistResponse::Loaded_Romlist | RomlistResponse::Loaded_Global );
+	if ( loaded )
+	{
+		m_display_size = FeCache::read_display_size( *this, count_key );
+		if ( m_display_size < 0 )
+		{
+			m_display_size = count_entries();
+			if ( !count_key.source.empty()
+				&& count_key == FeCache::display_size_key( *this, global_filter, group_clones ) )
+				FeCache::save_display_size( *this, count_key, m_display_size );
+		}
+	}
+
 	FeLog() << " - Loaded romlist '" << m_romlist_name << "' in " << load_timer.getElapsedTime().asMilliseconds() << " ms (";
 	FeLog() << romlist_size << " entries";
 	if ( response & RomlistResponse::Loaded_File ) 		FeLog() << " from romlist";
@@ -442,9 +458,25 @@ bool FeRomList::load_romlist(
 	if ( response & RomlistResponse::Saved_Global ) 	FeLog() << ", updated globalfilter cache";
 	FeLog() << ")" << std::endl;
 
-	return ( response & RomlistResponse::Loaded_Romlist )
-		|| ( response & RomlistResponse::Loaded_Global )
-		|| ( response & RomlistResponse::Loaded_File );
+	return loaded;
+}
+
+int FeRomList::read_cached_display_size( const std::string &path, const std::string &romlist_name,
+	const FeFilter *global_filter, bool group_clones )
+{
+	m_romlist_path = path;
+	m_romlist_name = romlist_name;
+	return FeCache::read_display_size( *this, FeCache::display_size_key( *this, global_filter, group_clones ) );
+}
+
+int FeRomList::count_entries() const
+{
+	if ( !m_group_clones ) return m_list.size();
+
+	std::unordered_set<std::string> groups;
+	for ( const auto &rom : m_list )
+		groups.insert( rom.get_clone_parent() );
+	return groups.size();
 }
 
 //
@@ -663,10 +695,12 @@ void FeRomList::create_filters(
 //
 // Save changed favs and tags
 //
-void FeRomList::save_state()
+bool FeRomList::save_state()
 {
+	const bool changed = m_fav_changed || m_tags_changed;
 	save_favs();
 	save_tags();
+	return changed;
 }
 
 //
@@ -891,7 +925,7 @@ bool FeRomList::set_tag( FeRomInfo &rom, FeDisplayInfo &display, const std::stri
 //
 bool FeRomList::fix_filters( FeDisplayInfo &display, std::set<FeRomInfo::Index> targets )
 {
-	FeCache::invalidate_rominfo( display.get_romlist_name(), targets );
+	FeCache::invalidate_rominfo( *this, targets );
 
 	bool retval = false;
 	for ( int i=0; i<display.get_filter_count(); i++ )

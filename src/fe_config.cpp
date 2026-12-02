@@ -1156,6 +1156,7 @@ bool FeDisplayEditMenu::save( FeConfigContext &ctx )
 			else
 				display->set_info( i, ctx.opt_list[i].get_value() );
 		}
+		ctx.fe_settings.invalidate_display_sizes();
 	}
 
 	return true;
