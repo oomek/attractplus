@@ -309,7 +309,7 @@ namespace
 	{
 		SDL_PathInfo info;
 		if ( !SDL_GetPathInfo( path.c_str(), &info ) || info.type != SDL_PATHTYPE_FILE ) return {};
-		return as_str( path.size() ) + ':' + path + ':' + as_str( info.modify_time ) + ':' + as_str( info.size ) + ';';
+		return as_str( path.size() ) + ':' + path + ':' + std::to_string( info.modify_time ) + ':' + std::to_string( info.size ) + ';';
 	}
 }
 

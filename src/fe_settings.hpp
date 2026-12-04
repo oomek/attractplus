@@ -443,6 +443,7 @@ public:
 	bool set_search_rule( const std::string &rule );
 	const std::string &get_search_rule() const;
 
+	bool selection_opens_clone_group();
 	bool switch_to_clone_group( int index = -1 ); // set index to the index of the clone to select.  -1=default
 	bool switch_from_clone_group();
 	int get_clone_index();

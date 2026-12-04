@@ -4,3 +4,6 @@
 [submodule "extlibs/sdl3-image"]
 	path = extlibs/sdl3-image
 	url = https://github.com/libsdl-org/SDL_image.git
+[submodule "extlibs/libtorrent"]
+	path = extlibs/libtorrent
+	url = https://github.com/arvidn/libtorrent.git

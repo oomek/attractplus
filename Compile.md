@@ -15,6 +15,27 @@ build directory, leaving the submodule unchanged.
 
 ---
 
+### Wizard torrent support
+
+AM+ always builds and statically links the pinned libtorrent from
+`extlibs/libtorrent`; no system libtorrent is used. Initialize the bundled
+sources after checkout:
+
+```sh
+git submodule update --init --recursive
+```
+
+The build needs CMake, `patch`, Boost headers, OpenSSL and zlib development
+files for the target platform (or the corresponding MXE packages).
+
+Torrents run only during downloads. AM+ does not upload torrent payloads
+or retain torrent data for sharing. Temporary download data is removed
+when its job closes. Installed ROMs are stored in the emulator ROM folder.
+
+For a loopback test, build the wizzard-torrent-smoke target and run
+util/tests/wizzard_torrent_smoke.py and util/tests/wizzard_torrent_peer.py
+with the resulting executable.
+
 ## Linux, FreeBSD
 
 These instructions assume that you have the GNU C/C++ compilers and basic build utilities (make, pkg-config, ar) on your system. This means the "build-essential" and "pkg-config" packages on Debian or Ubuntu-based distributions. Other distributions should have similar packages available.

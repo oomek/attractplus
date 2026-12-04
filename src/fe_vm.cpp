@@ -2644,6 +2644,9 @@ void FeVM::on_transition(
 
 bool FeVM::script_handle_event( FeInputMap::Command c )
 {
+	if ( m_wizzard && m_wizzard->handle_signal( c ) )
+		return true;
+
 	using namespace Sqrat;
 
 	for ( std::vector<FeCallback>::iterator itr = m_sig_handlers.begin();

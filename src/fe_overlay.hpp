@@ -173,7 +173,7 @@ public:
 		FePresent &fep,
 		FeSoundSystem &ss );
 
-	void splash_message( const std::string &, const std::string &aux="" );
+	void splash_message( const std::string &, const std::string &aux="", bool tick_layout=true );
 	bool show_core_update();
 	bool wait_for_core_update();
 	void splash_logo( const std::string &aux="" );

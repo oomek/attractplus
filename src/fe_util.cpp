@@ -23,6 +23,7 @@
 #include "fe_util.hpp"
 #include "fe_base.hpp"
 #include "fe_input.hpp"
+#include "fe_info.hpp"
 #include "fe_vm.hpp"
 #include <iostream>
 #include <iomanip>
@@ -126,6 +127,88 @@ namespace
 
 namespace FeUtil
 {
+	// Use extended Windows paths for direct filesystem access when needed.
+	std::filesystem::path extended_path( const std::filesystem::path &path )
+	{
+#ifdef _WIN32
+		if ( path.native().compare( 0, 4, L"\\\\?\\" ) == 0 )
+		{
+			auto preferred = path;
+			return preferred.make_preferred();
+		}
+		if ( path.is_absolute() && path.native().size() >= 248 )
+		{
+			std::wstring native = path.lexically_normal().make_preferred().native();
+			if ( native.compare( 0, 2, L"\\\\" ) == 0 ) return L"\\\\?\\UNC\\" + native.substr( 2 );
+			return L"\\\\?\\" + native;
+		}
+#endif
+		return path;
+	}
+
+	bool plain_file( const std::filesystem::path &path )
+	{
+#ifdef _WIN32
+		const DWORD attrs = GetFileAttributesW( extended_path( path ).c_str() );
+		return attrs != INVALID_FILE_ATTRIBUTES
+			&& !( attrs & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) );
+#else
+		return std::filesystem::is_regular_file( std::filesystem::symlink_status( path ) );
+#endif
+	}
+
+	bool plain_directory( const std::filesystem::path &path )
+	{
+#ifdef _WIN32
+		const DWORD attrs = GetFileAttributesW( extended_path( path ).c_str() );
+		return attrs != INVALID_FILE_ATTRIBUTES && ( attrs & FILE_ATTRIBUTE_DIRECTORY )
+			&& !( attrs & FILE_ATTRIBUTE_REPARSE_POINT );
+#else
+		return std::filesystem::is_directory( std::filesystem::symlink_status( path ) );
+#endif
+	}
+
+	bool safe_relative_path( const std::string &name )
+	{
+		if ( name.empty() || name.find_first_of( "\\:\"<>|?*" ) != std::string::npos
+			|| std::any_of( name.begin(), name.end(), []( unsigned char c ) { return c < 32; } ) )
+			return false;
+		std::size_t start = 0;
+		for ( ;; )
+		{
+			const auto end = name.find( '/', start );
+			const std::string part = name.substr( start, end - start );
+			if ( part.empty() || part.back() == '.' || part.back() == ' ' )
+				return false;
+#ifdef _WIN32
+			std::string base = part.substr( 0, part.find( '.' ) );
+			base.erase( base.find_last_not_of( ' ' ) + 1 );
+			std::transform( base.begin(), base.end(), base.begin(),
+				[]( unsigned char c ) { return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c; } );
+			if ( base == "CON" || base == "PRN" || base == "AUX" || base == "NUL"
+				|| base == "CONIN$" || base == "CONOUT$" )
+				return false;
+			if ( base.compare( 0, 3, "COM" ) == 0 || base.compare( 0, 3, "LPT" ) == 0 )
+			{
+				const std::string suffix = base.substr( 3 );
+				if ( ( suffix.size() == 1 && suffix[0] >= '0' && suffix[0] <= '9' )
+					|| suffix == "\xc2\xb9" || suffix == "\xc2\xb2" || suffix == "\xc2\xb3" )
+					return false;
+			}
+#endif
+			if ( end == std::string::npos ) return true;
+			start = end + 1;
+		}
+	}
+
+	std::filesystem::path emulator_rom_root( const FeEmulatorInfo &emu, const std::string &path,
+		const std::string &name )
+	{
+		std::string root = emu.clean_path_with_wd( path, true );
+		perform_substitution( root, "[name]", name );
+		return std::filesystem::u8path( root );
+	}
+
 	std::string narrow( const std::basic_string<wchar_t> &s )
 	{
 		try
