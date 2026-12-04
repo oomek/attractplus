@@ -25,6 +25,7 @@
 #include "fe_overlay.hpp"
 #include "fe_window.hpp"
 #include "fe_settings.hpp"
+#include "fe_torrent.hpp"
 #include "fe_util.hpp"
 #include "fe_util_sq.hpp"
 
@@ -55,6 +56,8 @@
 #include <set>
 #include <sstream>
 #include <utility>
+#include <vector>
+
 
 extern const char *FE_DISPLAYS_FILE;
 
@@ -167,7 +170,7 @@ namespace
 	}
 
 	bool read_wizzard( FeSettings &settings, const std::string &source,
-		std::string &filename, std::string &name, std::string &script, bool &local_source )
+		std::string &filename, std::string &name, std::string &script )
 	{
 		const auto scheme = source.find( "://" );
 		if ( scheme != std::string::npos && scheme > 1 )
@@ -199,7 +202,6 @@ namespace
 #endif
 		}
 
-		local_source = true;
 		const std::string path = clean_path( source );
 		filename = std::filesystem::u8path( path ).filename().u8string();
 		if ( !wizzard_filename( filename, name ) ) return false;
@@ -322,16 +324,25 @@ class FeWizzard final : public FeWizzardMenu
 	FeWindow &m_window;
 	FeSettings &m_settings;
 	const std::string m_name;
-	const bool m_local_source;
+	struct SignalHandler
+	{
+		Sqrat::Object environment;
+		std::string name;
+	};
+
+	std::vector<std::shared_ptr<SignalHandler>> m_signal_handlers;
 	std::optional<Sqrat::Function> m_tick;
 	FeClock m_clock;
 	bool m_allow_dialog = false;
 	bool m_running_action = false;
 	bool m_settings_changed = false;
 	bool m_cancelled = false;
+	bool m_progress_active = false;
 	std::string m_progress_title, m_progress_detail;
 	int m_progress_percent = 0;
 	Menu m_menu;
+
+	FeTorrent m_torrent{ m_settings };
 
 	bool show_progress()
 	{
@@ -348,9 +359,63 @@ class FeWizzard final : public FeWizzardMenu
 				m_cancelled = true;
 		}
 		if ( m_cancelled || !m_window.isOpen() ) return false;
-		m_overlay.splash_message( m_progress_title + "\n" + std::to_string( m_progress_percent ) + "%",
-			m_progress_detail );
+		std::string title = m_progress_title;
+		if ( m_progress_percent >= 0 )
+		{
+			if ( m_progress_active )
+			{
+				const int filled = m_progress_percent / 5;
+				title += "\n[" + std::string( filled, '=' ) + std::string( 20 - filled, ' ' ) + "] ";
+			}
+			else
+				title += "\n";
+			title += std::to_string( m_progress_percent ) + "%";
+		}
+		m_overlay.splash_message( title, m_progress_detail );
 		return true;
+	}
+
+	static SQInteger update_signal_handler( HSQUIRRELVM vm, bool add )
+	{
+		FeWizzard &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+
+		const SQInteger count = sq_gettop( vm );
+		const SQChar *name = nullptr;
+		if ( ( count != 2 && count != 3 ) || SQ_FAILED( sq_getstring( vm, count, &name ) ) )
+			return sq_throwerror( vm, "Expected a function name or an environment and function name" );
+
+		Sqrat::Object environment = Sqrat::RootTable( vm );
+		if ( count == 3 )
+		{
+			HSQOBJECT object;
+			sq_getstackobj( vm, 2, &object );
+			environment = Sqrat::Object( object, vm );
+		}
+
+		if ( add )
+			self.m_signal_handlers.push_back( std::make_shared<SignalHandler>( SignalHandler{ environment, name } ) );
+		else
+		{
+			for ( auto it = self.m_signal_handlers.begin(); it != self.m_signal_handlers.end(); ++it )
+			{
+				if ( (*it)->name == name && fe_obj_compare( vm, environment.GetObject(), (*it)->environment.GetObject() ) == 0 )
+				{
+					self.m_signal_handlers.erase( it );
+					break;
+				}
+			}
+		}
+		return 0;
+	}
+
+	static SQInteger add_signal_handler( HSQUIRRELVM vm )
+	{
+		return update_signal_handler( vm, true );
+	}
+
+	static SQInteger remove_signal_handler( HSQUIRRELVM vm )
+	{
+		return update_signal_handler( vm, false );
 	}
 
 	static SQInteger progress( HSQUIRRELVM vm )
@@ -358,14 +423,72 @@ class FeWizzard final : public FeWizzardMenu
 		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
 		const SQChar *title = nullptr, *detail = nullptr;
 		SQInteger percent = 0;
-		if ( !self.m_allow_dialog || sq_gettop( vm ) != 4
+		if ( ( !self.m_allow_dialog && !self.m_progress_active ) || sq_gettop( vm ) != 4
 			|| SQ_FAILED( sq_getstring( vm, 2, &title ) ) || SQ_FAILED( sq_getstring( vm, 3, &detail ) )
 			|| SQ_FAILED( sq_getinteger( vm, 4, &percent ) ) )
 			return sq_throwerror( vm, "progress requires a title, detail and percentage" );
 		self.m_progress_title = title;
 		self.m_progress_detail = detail;
-		self.m_progress_percent = static_cast<int>( std::clamp<SQInteger>( percent, 0, 100 ) );
-		sq_pushbool( vm, self.show_progress() );
+		self.m_progress_percent = static_cast<int>( std::clamp<SQInteger>( percent,
+			self.m_progress_active ? -1 : 0, 100 ) );
+		sq_pushbool( vm, self.m_progress_active ? !self.m_cancelled : self.show_progress() );
+		return 1;
+	}
+
+	static SQInteger run_progress( HSQUIRRELVM vm )
+	{
+		FeWizzard &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *title = nullptr, *detail = nullptr;
+		if ( self.m_progress_active || sq_gettop( vm ) != 4
+			|| SQ_FAILED( sq_getstring( vm, 2, &title ) ) || SQ_FAILED( sq_getstring( vm, 3, &detail ) )
+			|| ( sq_gettype( vm, 4 ) != OT_CLOSURE && sq_gettype( vm, 4 ) != OT_NATIVECLOSURE ) )
+			return sq_throwerror( vm, "run_progress requires a title, detail and callback" );
+
+		struct Restore
+		{
+			FeWizzard &wizard;
+			bool cancelled = wizard.m_cancelled;
+			std::string title = std::move( wizard.m_progress_title );
+			std::string detail = std::move( wizard.m_progress_detail );
+			int percent = wizard.m_progress_percent;
+			~Restore()
+			{
+				wizard.m_progress_active = false;
+				wizard.m_cancelled = cancelled;
+				wizard.m_progress_title = std::move( title );
+				wizard.m_progress_detail = std::move( detail );
+				wizard.m_progress_percent = percent;
+			}
+		} restore{ self };
+		self.m_progress_active = true;
+		self.m_cancelled = false;
+		self.m_progress_title = title;
+		self.m_progress_detail = detail;
+		self.m_progress_percent = -1;
+
+		SQBool pending = SQTrue;
+		while ( self.show_progress() )
+		{
+			if ( !pending )
+			{
+				sq_pushbool( vm, SQTrue );
+				return 1;
+			}
+			sq_push( vm, 4 );
+			sq_pushroottable( vm );
+			sq_pushinteger( vm, static_cast<SQInteger>( self.m_clock.getElapsedTime().asMilliseconds() ) );
+			if ( SQ_FAILED( sq_call( vm, 2, SQTrue, SQFalse ) ) )
+			{
+				sq_getlasterror( vm );
+				return sq_throwobject( vm );
+			}
+			if ( SQ_FAILED( sq_getbool( vm, -1, &pending ) ) )
+				return sq_throwerror( vm, "run_progress callback must return a boolean" );
+			sq_pop( vm, 2 );
+			std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+		}
+
+		sq_pushbool( vm, SQFalse );
 		return 1;
 	}
 
@@ -400,6 +523,53 @@ class FeWizzard final : public FeWizzardMenu
 #endif
 	}
 
+	static SQInteger get_selection( HSQUIRRELVM vm )
+	{
+		FeWizzard &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		FeSettings &settings = self.m_settings;
+		const FeRomInfo *rom = settings.get_current_display_index() >= 0
+			&& settings.get_present_state() == FeSettings::Layout_Showing
+			? settings.get_rom_offset( 0, 0 ) : nullptr;
+		if ( !rom )
+		{
+			sq_pushnull( vm );
+			return 1;
+		}
+
+		const std::string &name = rom->get_info( FeRomInfo::Romname );
+		const std::string &emulator = rom->get_info( FeRomInfo::Emulator );
+		const bool paused = self.m_window.has_running_process() && settings.is_last_launch( 0, 0 );
+		Sqrat::Table result( vm );
+		result.SetValue( "name", name.c_str() );
+		result.SetValue( "title", rom->get_info( FeRomInfo::Title ).c_str() );
+		result.SetValue( "emulator", emulator.c_str() );
+		result.SetValue( "romlist", settings.get_display( settings.get_current_display_index() )->get_romlist_name().c_str() );
+		result.SetValue( "paused", paused );
+		result.SetValue( "opens_clone_group", settings.selection_opens_clone_group() );
+
+		const FeEmulatorInfo *emu = emulator.empty() ? nullptr : settings.get_emulator( emulator );
+		if ( emu && !name.empty() && !emu->get_paths().empty() && !emu->get_extensions().empty() )
+		{
+			bool available = false;
+			for ( const std::string &path : emu->get_paths() )
+			{
+				std::string root = emu->clean_path_with_wd( path, true );
+				perform_substitution( root, "[name]", name );
+				const std::string base = root + name;
+				for ( const std::string &extension : emu->get_extensions() )
+				{
+					available = extension == FE_DIR_TOKEN ? directory_exists( base ) : file_exists( base + extension );
+					if ( available ) break;
+				}
+				if ( available ) break;
+			}
+			result.SetValue( "rom_available", available );
+		}
+
+		sq_pushobject( vm, result.GetObject() );
+		return 1;
+	}
+
 	static SQInteger get_imports( HSQUIRRELVM vm )
 	{
 		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
@@ -413,6 +583,79 @@ class FeWizzard final : public FeWizzardMenu
 			else it = index.EraseMember( it );
 		}
 		push_wizzard_json( vm, index );
+		return 1;
+	}
+
+	static SQInteger get_import_summary( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		rapidjson::Document index;
+		if ( !read_wizzard_index( self.m_settings, index ) )
+			return sq_throwerror( vm, "Could not read user/config/wizzard.json" );
+		sq_newtable( vm );
+		for ( auto it = index.MemberBegin(); it != index.MemberEnd(); ++it )
+		{
+			const std::string id( it->name.GetString(), it->name.GetStringLength() );
+			if ( !wizzard_id( id ) || !self.m_settings.wizzard_system_exists( id ) || !it->value.IsObject() )
+				continue;
+			const auto title = it->value.FindMember( "title" );
+			const auto versions = it->value.FindMember( "versions" );
+			if ( title == it->value.MemberEnd() || !title->value.IsString()
+				|| versions == it->value.MemberEnd() || !versions->value.IsArray() )
+				continue;
+
+			sq_pushstring( vm, id.c_str(), id.size() );
+			sq_newtable( vm );
+			sq_pushstring( vm, "title", -1 );
+			push_wizzard_json( vm, title->value );
+			sq_newslot( vm, -3, SQFalse );
+			sq_pushstring( vm, "versions", -1 );
+			push_wizzard_json( vm, versions->value );
+			sq_newslot( vm, -3, SQFalse );
+			sq_newslot( vm, -3, SQFalse );
+		}
+		return 1;
+	}
+
+	static SQInteger get_import_rows( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *id = nullptr, *name = nullptr;
+		const SQInteger argc = sq_gettop( vm );
+		if ( ( argc != 2 && argc != 3 ) || SQ_FAILED( sq_getstring( vm, 2, &id ) )
+			|| !wizzard_id( id ) || ( argc == 3 && SQ_FAILED( sq_getstring( vm, 3, &name ) ) ) )
+			return sq_throwerror( vm, "get_import_rows requires a system ID and an optional ROM name" );
+		if ( self.m_settings.wizzard_system_exists( id ) )
+		{
+			rapidjson::Document index;
+			if ( !read_wizzard_index( self.m_settings, index ) )
+				return sq_throwerror( vm, "Could not read user/config/wizzard.json" );
+			const auto system = index.FindMember( id );
+			if ( system != index.MemberEnd() && system->value.IsObject() )
+			{
+				const auto rows = system->value.FindMember( "rows" );
+				if ( rows != system->value.MemberEnd() && rows->value.IsArray() )
+				{
+					if ( !name )
+					{
+						push_wizzard_json( vm, rows->value, 2 );
+						return 1;
+					}
+					for ( const auto &row : rows->value.GetArray() )
+					{
+						if ( !row.IsObject() ) continue;
+						const auto field = row.FindMember( "name" );
+						if ( field == row.MemberEnd() || !field->value.IsString()
+							|| std::strcmp( name, field->value.GetString() ) != 0 )
+							continue;
+						push_wizzard_json( vm, row, 3 );
+						return 1;
+					}
+				}
+			}
+		}
+		if ( name ) sq_pushnull( vm );
+		else sq_newarray( vm, 0 );
 		return 1;
 	}
 
@@ -497,15 +740,184 @@ class FeWizzard final : public FeWizzardMenu
 		return 0;
 	}
 
-	// Only a locally loaded script may propose launch settings; native review is mandatory.
+	// A wizard may rediscover components only beside an executable chosen by the user.
+	static bool emulator_component_name( const std::string &name )
+	{
+		return !name.empty() && name.size() <= 128 && name != "." && name != ".."
+			&& name.find_first_not_of( "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" ) == std::string::npos;
+	}
+
+	std::filesystem::path emulator_path_setting( const std::string &name ) const
+	{
+		namespace fs = std::filesystem;
+		if ( !emulator_component_name( m_name ) || !emulator_component_name( name ) )
+			throw std::runtime_error( "Invalid wizard or executable name" );
+		const auto folder = fs::u8path( m_settings.get_user_dir() + FE_CFG_SUBDIR );
+		const auto file = folder / ( "wizzard-executable-" + m_name + "-" + name + ".txt" );
+		if ( !m_settings.core().write_allowed( file.u8string() ) )
+			throw std::runtime_error( "Executable setting must be inside the AM+ profile" );
+		return file;
+	}
+
+	std::string saved_emulator_path( const std::string &name ) const
+	{
+		namespace fs = std::filesystem;
+		const auto path = emulator_path_setting( name );
+		std::error_code error;
+		const auto status = fs::symlink_status( path, error );
+		if ( !fs::exists( status ) && ( !error || error == std::errc::no_such_file_or_directory ) ) return {};
+		if ( error || !fs::is_regular_file( status ) || fs::file_size( path ) > 4096 )
+			throw std::runtime_error( "Invalid wizard executable setting" );
+		nowide::ifstream input( path.u8string(), std::ios::binary );
+		std::string value{ std::istreambuf_iterator<char>( input ), {} };
+		if ( !input || !wizzard_line( value ) ) throw std::runtime_error( "Could not read wizard executable setting" );
+		return value;
+	}
+
+	static SQInteger emulator_path( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *name = nullptr;
+		SQBool edit = SQFalse;
+		if ( sq_gettop( vm ) != 3 || SQ_FAILED( sq_getstring( vm, 2, &name ) )
+			|| SQ_FAILED( sq_getbool( vm, 3, &edit ) ) || ( edit && !self.m_running_action ) )
+			return sq_throwerror( vm, "Invalid wizard executable setting request" );
+		try
+		{
+			namespace fs = std::filesystem;
+			std::string value = self.saved_emulator_path( name );
+			if ( edit )
+			{
+				const std::string title = std::string( "Enter the full path to " ) + name;
+				const bool accepted = self.m_overlay.edit_dialog( title, value );
+				self.m_overlay.clear_menu_command();
+				if ( !accepted )
+				{
+					sq_pushnull( vm );
+					return 1;
+				}
+				FeSettings::WizzardEmulatorRecipe recipe;
+				recipe.executable_name = name;
+				std::string path, args, error;
+				if ( !self.m_settings.resolve_wizzard_emulator( recipe, value, path, args, error ) )
+					return sq_throwerror( vm, error.c_str() );
+				const auto file = self.emulator_path_setting( name );
+				const auto temp = fs::u8path( file.u8string() + ".tmp" );
+				std::error_code status_error;
+				if ( fs::exists( fs::symlink_status( temp, status_error ) )
+					|| ( status_error && status_error != std::errc::no_such_file_or_directory ) )
+					return sq_throwerror( vm, "Could not stage wizard executable setting" );
+				nowide::ofstream out( temp.u8string(), std::ios::binary );
+				out << path;
+				out.close();
+				bool saved = !!out;
+				if ( saved )
+				{
+#ifdef _WIN32
+					saved = MoveFileExW( temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING ) != 0;
+#else
+					fs::rename( temp, file, status_error );
+					saved = !status_error;
+#endif
+				}
+				if ( !saved )
+				{
+					fs::remove( temp, status_error );
+					return sq_throwerror( vm, "Could not save wizard executable setting" );
+				}
+				value = path;
+			}
+			sq_pushstring( vm, value.c_str(), value.size() );
+			return 1;
+		}
+		catch ( const std::exception &error )
+		{
+			return sq_throwerror( vm, error.what() );
+		}
+	}
+
+	static SQInteger emulator_components( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *name = nullptr, *binary_dir = nullptr, *info_dir = nullptr, *suffix = nullptr;
+		if ( !self.m_running_action || sq_gettop( vm ) != 5 || SQ_FAILED( sq_getstring( vm, 2, &name ) )
+			|| SQ_FAILED( sq_getstring( vm, 3, &binary_dir ) ) || !emulator_component_name( binary_dir )
+			|| SQ_FAILED( sq_getstring( vm, 4, &info_dir ) ) || !emulator_component_name( info_dir )
+			|| SQ_FAILED( sq_getstring( vm, 5, &suffix ) ) || !emulator_component_name( suffix ) )
+			return sq_throwerror( vm, "Invalid emulator component request" );
+		try
+		{
+			namespace fs = std::filesystem;
+			Sqrat::Array result( vm );
+			const auto saved = self.saved_emulator_path( name );
+			if ( !saved.empty() )
+			{
+				FeSettings::WizzardEmulatorRecipe recipe;
+				recipe.executable_name = name;
+				std::string executable, args, error;
+				if ( !self.m_settings.resolve_wizzard_emulator( recipe, saved, executable, args, error ) )
+					return sq_throwerror( vm, error.c_str() );
+				const auto folder = fs::u8path( executable ).parent_path();
+				const auto binaries = folder / binary_dir;
+				const auto metadata = folder / info_dir;
+				std::error_code status_error;
+				if ( fs::is_directory( fs::symlink_status( binaries, status_error ) )
+					&& fs::is_directory( fs::symlink_status( metadata, status_error ) )
+					&& fs::canonical( binaries ).parent_path() == fs::canonical( folder )
+					&& fs::canonical( metadata ).parent_path() == fs::canonical( folder ) )
+				{
+					const std::string ending = suffix;
+					for ( const auto &entry : fs::directory_iterator( binaries ) )
+					{
+						if ( result.Length() >= 2048 ) break;
+						const auto leaf = entry.path().filename().u8string();
+						if ( !emulator_component_name( leaf ) || leaf.size() <= ending.size()
+							|| leaf.compare( leaf.size() - ending.size(), ending.size(), ending ) != 0
+							|| !fs::is_regular_file( entry.symlink_status() ) ) continue;
+						const auto path = metadata / ( entry.path().stem().u8string() + ".info" );
+						if ( !fs::is_regular_file( fs::symlink_status( path, status_error ) ) || fs::file_size( path ) > 16384 ) continue;
+						nowide::ifstream in( path.u8string(), std::ios::binary );
+						char bytes[ 16385 ];
+						in.read( bytes, sizeof( bytes ) );
+						const auto length = in.gcount();
+						if ( !in.eof() || in.bad() || length == 0 || std::find( bytes, bytes + length, '\0' ) != bytes + length )
+							continue;
+						Sqrat::Table item( vm );
+						item.SetValue( "file", ( fs::path( binary_dir ) / leaf ).generic_u8string() );
+						item.SetValue( "info", std::string( bytes, length ) );
+						result.Append( item );
+					}
+				}
+			}
+			sq_pushobject( vm, result.GetObject() );
+			return 1;
+		}
+		catch ( const std::exception &error )
+		{
+			return sq_throwerror( vm, error.what() );
+		}
+	}
+
+	static SQInteger has_emulator_config( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *id = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &id ) ) || !wizzard_id( id ) )
+			return sq_throwerror( vm, "Invalid wizard emulator ID" );
+		sq_pushbool( vm, self.m_settings.has_wizzard_emulator_config( id ) );
+		return 1;
+	}
+
+	// The entered path confirms first-time setup; replacing existing settings needs a separate review.
 	static SQInteger configure_emulator( HSQUIRRELVM vm )
 	{
 		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
-		if ( !self.m_local_source )
-			return sq_throwerror( vm, "Save and run the Wizzard script locally to set up an emulator." );
 		const SQChar *id = nullptr;
-		if ( !self.m_running_action || self.m_cancelled || sq_gettop( vm ) != 3
-			|| SQ_FAILED( sq_getstring( vm, 2, &id ) ) || !wizzard_id( id ) || sq_gettype( vm, 3 ) != OT_TABLE )
+		const auto argc = sq_gettop( vm );
+		SQBool use_saved = SQFalse;
+		if ( !self.m_running_action || self.m_cancelled || ( argc != 3 && argc != 4 )
+			|| SQ_FAILED( sq_getstring( vm, 2, &id ) ) || !wizzard_id( id ) || sq_gettype( vm, 3 ) != OT_TABLE
+			|| ( argc == 4 && SQ_FAILED( sq_getbool( vm, 4, &use_saved ) ) ) )
 			return sq_throwerror( vm, "Invalid Wizzard emulator request" );
 
 #ifdef SDL_PLATFORM_WINDOWS
@@ -551,12 +963,21 @@ class FeWizzard final : public FeWizzardMenu
 			return sq_throwerror( vm, "Invalid existing Wizzard system" );
 
 		std::string error, input;
-		const bool accepted = self.m_overlay.edit_dialog( title + "\nEnter the full path to " + recipe.executable_name, input );
-		self.m_overlay.clear_menu_command();
-		if ( !accepted )
+		if ( use_saved )
 		{
-			sq_pushbool( vm, SQFalse );
-			return 1;
+			try { input = self.saved_emulator_path( recipe.executable_name ); }
+			catch ( const std::exception &exception ) { return sq_throwerror( vm, exception.what() ); }
+			if ( input.empty() ) return sq_throwerror( vm, "Set the emulator executable path first" );
+		}
+		else
+		{
+			const bool accepted = self.m_overlay.edit_dialog( title + "\nEnter the full path to " + recipe.executable_name, input );
+			self.m_overlay.clear_menu_command();
+			if ( !accepted )
+			{
+				sq_pushbool( vm, SQFalse );
+				return 1;
+			}
 		}
 
 		std::string executable, args;
@@ -564,17 +985,19 @@ class FeWizzard final : public FeWizzardMenu
 			return sq_throwerror( vm, error.c_str() );
 
 		const bool replace = self.m_settings.has_wizzard_emulator_config( id );
-		const std::string prompt = ( replace ? "Replace emulator configuration for " : "Set up emulator for " ) + title
-			+ "?\nRequested by: " + self.m_name + "\nExecutable: " + executable + "\nArguments: " + args
-			+ ( replace ? "\nROM paths and artwork stay unchanged." : "" );
-		const int selection = self.m_overlay.common_list_dialog( prompt,
-			{ "Cancel", replace ? "Replace configuration" : "Save configuration" }, 0, 0 );
-		self.m_overlay.clear_menu_command();
-		if ( selection == FeOverlay::ExitToDesktop ) self.m_window.close();
-		if ( selection != 1 )
+		if ( replace )
 		{
-			sq_pushbool( vm, SQFalse );
-			return 1;
+			const std::string prompt = "Replace emulator configuration for " + title
+				+ "?\nRequested by: " + self.m_name + "\nExecutable: " + executable + "\nArguments: " + args
+				+ "\nROM paths and artwork stay unchanged.";
+			const int selection = self.m_overlay.common_list_dialog( prompt, { "Replace configuration", "Cancel" }, 1, 1 );
+			self.m_overlay.clear_menu_command();
+			if ( selection == FeOverlay::ExitToDesktop ) self.m_window.close();
+			if ( selection != 0 )
+			{
+				sq_pushbool( vm, SQFalse );
+				return 1;
+			}
 		}
 
 		if ( !self.m_settings.configure_wizzard_emulator( id, executable, args,
@@ -585,12 +1008,154 @@ class FeWizzard final : public FeWizzardMenu
 		return 1;
 	}
 
+	// A failed configuration update must not leave half of the system deleted.
+	struct RemovalStash
+	{
+		using Path = std::filesystem::path;
+		Path path;
+		std::vector<std::pair<Path, Path>> moves;
+		bool committed = false;
+
+		explicit RemovalStash( const Path &profile )
+		{
+			const auto base = std::filesystem::canonical( profile );
+			const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+			for ( int i = 0; i < 16; ++i )
+			{
+				const auto candidate = base / ( ".wizzard-remove-" + std::to_string( stamp ) + "-" + std::to_string( i ) );
+				if ( !std::filesystem::create_directory( candidate ) ) continue;
+				path = candidate;
+				return;
+			}
+			throw std::runtime_error( "Could not reserve temporary space for system removal" );
+		}
+
+		void add( const Path &source )
+		{
+			const auto target = path / std::to_string( moves.size() );
+			moves.emplace_back( source, target );
+			std::error_code error;
+			std::filesystem::rename( source, target, error );
+			if ( error )
+			{
+				moves.pop_back();
+				throw std::system_error( error, "Could not set aside " + source.u8string() );
+			}
+		}
+
+		template <typename Progress>
+		void finish( Progress progress )
+		{
+			committed = true;
+			std::size_t done = 0;
+			for ( const auto &move : moves )
+			{
+				std::filesystem::remove( move.second );
+				progress( ++done, moves.size() );
+			}
+			std::filesystem::remove( path );
+		}
+
+		~RemovalStash()
+		{
+			if ( committed ) return;
+			for ( auto it = moves.rbegin(); it != moves.rend(); ++it )
+			{
+				std::error_code error;
+				if ( std::filesystem::exists( it->first, error ) || error )
+				{
+					FeLog() << "Could not roll back Wizzard removal; kept " << it->second.u8string() << std::endl;
+					continue;
+				}
+				std::filesystem::rename( it->second, it->first, error );
+				if ( error )
+					FeLog() << "Could not roll back Wizzard removal; kept " << it->second.u8string() << std::endl;
+			}
+			std::error_code error;
+			std::filesystem::remove( path, error );
+		}
+	};
+
+	template <typename Progress>
+	static std::vector<std::filesystem::path> system_rom_files( FeSettings &settings, const std::string &id,
+		const rapidjson::Value &record, Progress progress )
+	{
+		namespace fs = std::filesystem;
+		const auto parent = fs::canonical( fs::u8path( settings.get_user_dir() ) ) / "roms";
+		const auto root = parent / id;
+		if ( !fs::exists( fs::symlink_status( root ) ) ) return {};
+		if ( !FeUtil::plain_directory( parent ) || !FeUtil::plain_directory( root ) )
+			throw std::runtime_error( "Cannot remove ROMs through a linked folder" );
+		const auto rows = record.FindMember( "rows" );
+		if ( rows == record.MemberEnd() || !rows->value.IsArray() )
+			throw std::runtime_error( "Cannot identify this system's ROMs" );
+
+		std::set<std::string> names;
+		for ( const auto &row : rows->value.GetArray() )
+		{
+			const auto name = wizzard_field( row, "name" );
+			if ( FeUtil::safe_relative_path( name ) ) names.insert( name );
+		}
+		std::set<std::string> extensions{ ".zip", ".7z" };
+		if ( const auto *emu = settings.get_emulator( id ) )
+			for ( const auto &ext : emu->get_extensions() )
+				if ( ext.size() > 1 && ext.front() == '.' && ext.find( '/' ) == std::string::npos
+					&& FeUtil::safe_relative_path( ext ) )
+					extensions.insert( lowercase( ext ) );
+
+		// If a second emulator points at this system's dedicated ROM tree,
+		// conservatively leave it intact instead of deleting files it can use.
+		std::vector<std::string> emulators;
+		settings.get_list_of_emulators( emulators );
+		for ( const auto &other : emulators )
+		{
+			if ( other == id ) continue;
+			const auto *emu = settings.get_emulator( other );
+			if ( !emu ) continue;
+			for ( const auto &path : emu->get_paths() )
+			{
+				const auto base = FeUtil::emulator_rom_root( *emu, path, "" );
+				if ( base.empty() ) continue;
+				std::error_code error;
+				const auto other_root = fs::weakly_canonical( base, error );
+				if ( error ) continue;
+				const auto prefix = other_root.lexically_relative( root );
+				const auto reverse = root.lexically_relative( other_root );
+				if ( ( !prefix.empty() && *prefix.begin() != ".." )
+					|| ( !reverse.empty() && *reverse.begin() != ".." ) )
+					throw std::runtime_error( "Another emulator shares this ROM folder; no files were removed" );
+			}
+		}
+
+		std::vector<fs::path> result;
+		std::size_t checked = 0;
+		for ( auto it = fs::recursive_directory_iterator( root ); it != fs::recursive_directory_iterator(); ++it )
+		{
+			if ( ++checked % 64 == 0 ) progress( checked );
+			const auto path = it->path();
+			const auto relative = path.lexically_relative( root );
+			if ( FeUtil::plain_directory( path ) ) continue;
+			it.disable_recursion_pending();
+			if ( !FeUtil::plain_file( path ) ) continue;
+			const auto extension = path.extension().u8string();
+			if ( !extensions.count( lowercase( extension ) ) ) continue;
+			auto no_extension = relative;
+			no_extension.replace_extension();
+			if ( names.count( no_extension.generic_u8string() ) )
+				result.push_back( path );
+		}
+		return result;
+	}
+
 	static SQInteger remove_system( HSQUIRRELVM vm )
 	{
 		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
 		const SQChar *id = nullptr;
-		if ( !self.m_running_action || self.m_cancelled || sq_gettop( vm ) != 2
-			|| SQ_FAILED( sq_getstring( vm, 2, &id ) ) || !wizzard_id( id ) )
+		SQBool remove_files = SQFalse;
+		const auto argc = sq_gettop( vm );
+		if ( !self.m_running_action || self.m_cancelled || ( argc != 2 && argc != 3 )
+			|| SQ_FAILED( sq_getstring( vm, 2, &id ) ) || !wizzard_id( id )
+			|| ( argc == 3 && SQ_FAILED( sq_getbool( vm, 3, &remove_files ) ) ) )
 			return sq_throwerror( vm, "Invalid Wizzard removal" );
 
 		rapidjson::Document index;
@@ -604,25 +1169,133 @@ class FeWizzard final : public FeWizzardMenu
 			return sq_throwerror( vm, "Invalid existing Wizzard system" );
 
 		const int selection = self.m_overlay.common_list_dialog( "Remove " + title + "?",
-			{ "Cancel", "Remove display and romlist (keep ROMs and artwork)" }, 0, 0 );
+			{ remove_files ? "Delete system, ROMs and emulator config"
+				: "Remove display and romlist (keep ROMs and artwork)", "Cancel" }, 1, 1 );
 		self.m_overlay.clear_menu_command();
 		if ( selection == FeOverlay::ExitToDesktop ) self.m_window.close();
-		if ( selection != 1 )
+		if ( selection != 0 )
 		{
 			sq_pushbool( vm, SQFalse );
 			return 1;
 		}
 
-		index.EraseMember( record );
-		rapidjson::StringBuffer buffer;
-		rapidjson::Writer<rapidjson::StringBuffer> writer( buffer );
-		index.Accept( writer );
-		std::string error;
-		if ( !self.m_settings.remove_wizzard_system( id, title, buffer.GetString(), error ) )
-			return sq_throwerror( vm, error.c_str() );
-		self.m_settings_changed = true;
-		sq_pushbool( vm, SQTrue );
-		return 1;
+		const std::string heading = "Removing " + title;
+		std::chrono::steady_clock::time_point next_frame{};
+		const auto progress = [&]( const std::string &detail, bool force = false )
+		{
+			const auto now = std::chrono::steady_clock::now();
+			if ( !self.m_window.isOpen() || ( !force && now < next_frame ) ) return;
+			next_frame = now + std::chrono::milliseconds( 100 );
+			// Keep the window responding without dispatching input into the
+			// menu until this confirmed transaction has finished.
+			SDL_PumpEvents();
+			self.m_overlay.splash_message( heading, detail, false );
+		};
+		const auto file_progress = [&]( const char *stage, std::size_t done, std::size_t total )
+		{
+			progress( std::string( stage ) + " " + std::to_string( done ) + " / "
+				+ std::to_string( total ) + " files", done == 0 || done == total );
+		};
+
+		try
+		{
+			progress( "Checking system files...", true );
+			std::unique_ptr<RemovalStash> stash;
+			if ( remove_files )
+			{
+				const auto &user_dir = self.m_settings.get_user_dir();
+				const auto roms = system_rom_files( self.m_settings, id, record->value,
+					[&]( std::size_t checked ) { progress( "Checking files... " + std::to_string( checked ) + " checked" ); } );
+				const auto profile = std::filesystem::canonical( std::filesystem::u8path( user_dir ) );
+				const auto emu = profile / "emulators" / ( std::string( id ) + ".cfg" );
+				const bool has_config = std::filesystem::exists( std::filesystem::symlink_status( emu ) );
+				if ( has_config )
+				{
+					const auto lists = profile / "romlists";
+					if ( !FeUtil::plain_directory( lists ) )
+						throw std::runtime_error( "Cannot check shared emulator configurations through a linked folder" );
+					for ( const auto &entry : std::filesystem::directory_iterator( lists ) )
+					{
+						const auto file = entry.path();
+						if ( file.extension() != ".txt" || lowercase( file.stem().u8string() ) == id
+							|| !FeUtil::plain_file( file ) )
+							continue;
+						nowide::ifstream input( file.u8string(), std::ios::binary );
+						for ( std::string line; std::getline( input, line ); )
+						{
+							if ( line.empty() || line.front() == '#' ) continue;
+							const auto first = line.find( ';' );
+							if ( first == std::string::npos ) continue;
+							const auto second = line.find( ';', first + 1 );
+							if ( second == std::string::npos ) continue;
+							const auto third = line.find( ';', second + 1 );
+							if ( lowercase( line.substr( second + 1, third - second - 1 ) ) == id )
+								throw std::runtime_error( "Another romlist uses this emulator; no files were removed" );
+						}
+						if ( !input.eof() || input.bad() )
+							throw std::runtime_error( "Could not check whether another romlist uses this emulator" );
+					}
+				}
+				if ( has_config && ( !FeUtil::plain_directory( emu.parent_path() ) || !FeUtil::plain_file( emu ) ) )
+					throw std::runtime_error( "Emulator config is not a regular file in this profile" );
+				stash = std::make_unique<RemovalStash>( profile );
+				const std::size_t count = roms.size() + has_config;
+				file_progress( "Preparing", 0, count );
+				std::size_t done = 0;
+				for ( const auto &rom : roms )
+				{
+					stash->add( rom );
+					if ( ++done % 32 == 0 || done == count ) file_progress( "Preparing", done, count );
+				}
+				if ( has_config )
+				{
+					stash->add( emu );
+					file_progress( "Preparing", ++done, count );
+				}
+			}
+			progress( "Removing the display and romlist...", true );
+			index.EraseMember( record );
+			rapidjson::StringBuffer buffer;
+			rapidjson::Writer<rapidjson::StringBuffer> writer( buffer );
+			index.Accept( writer );
+			std::string error;
+			if ( !self.m_settings.remove_wizzard_system( id, title, buffer.GetString(), error ) )
+				return sq_throwerror( vm, error.c_str() );
+
+			self.m_settings_changed = true;
+			if ( stash )
+			{
+				file_progress( "Deleting", 0, stash->moves.size() );
+				stash->finish( [&]( std::size_t done, std::size_t count )
+				{
+					if ( done % 32 == 0 || done == count ) file_progress( "Deleting", done, count );
+				} );
+				progress( "Tidying empty folders...", true );
+				// Remove empty ROM directories, but leave unregistered files and other systems alone.
+				namespace fs = std::filesystem;
+				const auto root = fs::u8path( self.m_settings.get_user_dir() ) / "roms" / id;
+				if ( FeUtil::plain_directory( root ) )
+				{
+					std::vector<fs::path> empty_candidates;
+					for ( auto it = fs::recursive_directory_iterator( root, fs::directory_options::skip_permission_denied );
+						it != fs::recursive_directory_iterator(); ++it )
+					{
+						if ( FeUtil::plain_directory( it->path() ) ) empty_candidates.push_back( it->path() );
+						else it.disable_recursion_pending();
+					}
+					std::error_code ignored;
+					for ( auto it = empty_candidates.rbegin(); it != empty_candidates.rend(); ++it )
+						fs::remove( *it, ignored );
+					fs::remove( root, ignored );
+				}
+			}
+			sq_pushbool( vm, SQTrue );
+			return 1;
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
 	}
 
 	static SQInteger list_dialog( HSQUIRRELVM vm )
@@ -690,9 +1363,9 @@ class FeWizzard final : public FeWizzardMenu
 	}
 
 public:
-	FeWizzard( FeOverlay &overlay, FeWindow &window, FeSettings &settings, const std::string &name, bool local_source )
+	FeWizzard( FeOverlay &overlay, FeWindow &window, FeSettings &settings, const std::string &name )
 		: m_overlay( overlay ), m_window( window ), m_settings( settings ), m_name( name ),
-			m_local_source( local_source ), m_menu( *this, name ) {}
+			m_menu( *this, name ) {}
 
 	const std::string &name() const override { return m_name; }
 	bool take_settings_changed() override { return std::exchange( m_settings_changed, false ); }
@@ -719,12 +1392,34 @@ public:
 		fe.Bind( "overlay", overlay );
 		Sqrat::Table wizzard( vm );
 		wizzard.SquirrelFunc( "progress", &progress );
+		wizzard.SquirrelFunc( "run_progress", &run_progress );
 		wizzard.SquirrelFunc( "get_text", &get_text );
 		wizzard.SquirrelFunc( "get_imports", &get_imports );
+		wizzard.SquirrelFunc( "get_import_summary", &get_import_summary );
+		wizzard.SquirrelFunc( "get_import_rows", &get_import_rows );
 		wizzard.SquirrelFunc( "save_system", &save_system );
 		wizzard.SquirrelFunc( "remove_system", &remove_system );
+		wizzard.SetValue( "full_system_removal", true );
 		wizzard.SquirrelFunc( "configure_emulator", &configure_emulator );
+		wizzard.SquirrelFunc( "emulator_path", &emulator_path );
+		wizzard.SquirrelFunc( "emulator_components", &emulator_components );
+		wizzard.SquirrelFunc( "has_emulator_config", &has_emulator_config );
+		wizzard.SetValue( "platform",
+#ifdef SDL_PLATFORM_WINDOWS
+			"windows"
+#elif defined(SDL_PLATFORM_MACOS)
+			"macos"
+#else
+			"linux"
+#endif
+		);
+		wizzard.SquirrelFunc( "get_selection", &get_selection );
+		Sqrat::Table torrent( vm );
+		m_torrent.bind( torrent );
+		wizzard.Bind( "torrent", torrent );
 		fe.Bind( "wizzard", wizzard );
+		fe.SquirrelFunc( "add_signal_handler", &add_signal_handler );
+		fe.SquirrelFunc( "remove_signal_handler", &remove_signal_handler );
 		fe.Func( "log", &FeVM::print_to_console );
 		fe.Func( "plugin_command_bg", &FeVM::cb_plugin_command_bg );
 		root.Bind( "fe", fe );
@@ -751,9 +1446,35 @@ public:
 		return true;
 	}
 
+	bool handle_signal( FeInputMap::Command command ) override
+	{
+		if ( m_allow_dialog || m_signal_handlers.empty() ) return false;
+
+		// A handler may register or remove callbacks during dispatch.
+		const auto handlers = m_signal_handlers;
+		for ( const auto &handler : handlers )
+		{
+			if ( std::find( m_signal_handlers.begin(), m_signal_handlers.end(), handler ) == m_signal_handlers.end() )
+				continue;
+			try
+			{
+				Sqrat::Function function( handler->environment, handler->name.c_str() );
+				if ( !function.IsNull() && function.Evaluate<bool>( FeInputMap::commandStrings[command] ) )
+					return true;
+			}
+			catch ( const Sqrat::Exception &e )
+			{
+				FeLog() << "Wizzard signal handler error in " << m_name << ": " << handler->name
+					<< " - " << e.Message() << std::endl;
+			}
+		}
+		return false;
+	}
+
 	void tick() override
 	{
-		if ( m_allow_dialog || !m_tick ) return;
+		m_torrent.tick();
+		if ( m_allow_dialog || m_progress_active || !m_tick ) return;
 		try
 		{
 			m_tick->Execute( static_cast<SQInteger>( m_clock.getElapsedTime().asMilliseconds() ) );
@@ -782,12 +1503,11 @@ void FeVM::start_wizzard( const std::string &source )
 {
 	if ( source.empty() ) return;
 	std::string filename, name, script;
-	bool local_source = false;
 	try
 	{
-		if ( read_wizzard( *m_feSettings, source, filename, name, script, local_source ) )
+		if ( read_wizzard( *m_feSettings, source, filename, name, script ) )
 		{
-			auto wizzard = std::make_unique<FeWizzard>( *m_overlay, m_window, *m_feSettings, name, local_source );
+			auto wizzard = std::make_unique<FeWizzard>( *m_overlay, m_window, *m_feSettings, name );
 			if ( wizzard->start( *m_feSettings, filename, script ) )
 			{
 				m_wizzard = std::move( wizzard );
@@ -809,6 +1529,33 @@ void FeVM::start_wizzard( const std::string &source )
 FeWizzardMenu *FeVM::wizzard_menu()
 {
 	return m_wizzard.get();
+}
+
+bool FeSettings::selection_opens_clone_group()
+{
+	if ( !m_group_clones || m_clone_index >= 0 )
+		return false;
+
+	const int filter = get_current_filter_index();
+	int index = get_rom_index( filter, 0 );
+	if ( !m_current_search.empty() )
+	{
+		const FeRomInfo *rom = get_rom_absolute( filter, index );
+		if ( !rom ) return false;
+		for ( int i = 0; i < m_rl.filter_size( filter ); ++i )
+		{
+			if ( m_rl.lookup( filter, i ) == *rom )
+			{
+				index = i;
+				break;
+			}
+		}
+	}
+
+	if ( index < 0 ) return false;
+	std::vector<FeRomInfo *> group;
+	m_rl.get_clone_group( filter, index, group );
+	return group.size() > 1;
 }
 
 bool FeSettings::wizzard_system_exists( const std::string &id ) const
@@ -961,6 +1708,11 @@ bool FeSettings::save_wizzard_system( const std::string &id, const std::string &
 		return false;
 	}
 
+	if ( !updating && m_displays.size() == 1 )
+	{
+		m_current_display = m_selected_display = m_actual_display_index = 0;
+		construct_display_maps();
+	}
 	invalidate_display_sizes();
 	return true;
 }
@@ -1172,6 +1924,10 @@ bool FeSettings::remove_wizzard_system( const std::string &id, const std::string
 	rebase( m_actual_display_index );
 	rebase( m_last_launch_display );
 	m_display_stack.clear();
+	// The configuration dialog still ticks the old layout until it closes.
+	// Rebuild display indexes now, rather than waiting for the next layout.
+	construct_display_maps();
+	m_rl.clear_emulators();
 	return true;
 }
 

@@ -1,0 +1,16 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -997,3 +997,12 @@ if(build_tests)
+ endif()
+ 
+ feature_summary(DEFAULT_DESCRIPTION WHAT ALL)
++
++# MinGW GCC can assume an inline std::mersenne_twister helper preserves
++# registers that another translation unit's chosen COMDAT copy clobbers.
++# Cover random.cpp and every consumer of aux::random_shuffle().
++if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
++    set_property(SOURCE src/random.cpp src/http_connection.cpp src/piece_picker.cpp
++        src/torrent.cpp src/torrent_info.cpp
++        APPEND PROPERTY COMPILE_OPTIONS "-fno-ipa-ra")
++endif()

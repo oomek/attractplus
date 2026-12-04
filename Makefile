@@ -527,6 +527,26 @@ endif
 LIBS := $(LIBS) $(shell $(PKG_CONFIG) --libs $(PKG_CONFIG_LIBS))
 CFLAGS := $(CFLAGS) $(shell $(PKG_CONFIG) --cflags $(PKG_CONFIG_LIBS))
 
+# The torrent API always uses the pinned, static archive built with this toolchain.
+LIBTORRENT_SRC := $(ROOT_DIR)/$(EXTLIBS_DIR)/libtorrent
+LIBTORRENT_OBJ := $(OBJ_DIR)/libtorrent
+LIBTORRENT_PREFIX := $(LIBTORRENT_OBJ)/install
+LIBTORRENT_ARCHIVE := $(LIBTORRENT_PREFIX)/lib/libtorrent-rasterbar.a
+LIBTORRENT_TOKEN := $(LIBTORRENT_PREFIX)/.installed
+LIBTORRENT_PC := $(LIBTORRENT_PREFIX)/lib/pkgconfig/libtorrent-rasterbar.pc
+LIBTORRENT_PATCH := $(ROOT_DIR)/util/win/libtorrent-mingw-random.patch
+LIBTORRENT_LIBS = "$(LIBTORRENT_ARCHIVE)" $(filter-out -ltorrent-rasterbar,$(shell $(PKG_CONFIG) --libs "$(LIBTORRENT_PC)" zlib))
+_OBJ += fe_torrent.o
+$(OBJ_DIR)/fe_torrent.o: TARGET_CFLAGS = $$($(PKG_CONFIG) --cflags "$(LIBTORRENT_PC)")
+$(OBJ_DIR)/fe_wizzard.o $(OBJ_DIR)/fe_torrent.o: $(SRC_DIR)/fe_torrent.hpp
+$(OBJ_DIR)/fe_torrent.o: $(LIBTORRENT_TOKEN)
+
+ifneq ($(DEB_HOST_GNU_TYPE),)
+ ifneq ($(DEB_BUILD_GNU_TYPE),$(DEB_HOST_GNU_TYPE))
+  LIBTORRENT_CMAKE_FLAGS += -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_C_COMPILER="$(CC)" -DCMAKE_CXX_COMPILER="$(CXX)"
+ endif
+endif
+
 EXE = $(EXE_BASE)$(EXE_EXT)
 
 .PHONY: all
@@ -585,7 +605,7 @@ $(OBJ_DIR)/%.res: $(SRC_DIR)/%.rc | $(OBJ_DIR)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(DEP) $(RES) $(RES_LANGUAGE_FILE) | $(OBJ_DIR)
 	$(CC_MSG)
-	$(SILENT)$(CXX) -c -o $@ $< $(CFLAGS) $(FE_FLAGS)
+	$(SILENT)$(CXX) -c -o $@ $< $(TARGET_CFLAGS) $(CFLAGS) $(FE_FLAGS)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.mm $(DEP) | $(OBJ_DIR)
 	$(CC_MSG)
@@ -601,7 +621,7 @@ $(OBJ_DIR)/%.h: % | $(RES_FONTS_DIR) $(RES_IMGS_DIR)
 
 $(EXE): $(OBJ) $(EXPAT) $(SQUIRREL)
 	$(EXE_MSG)
-	$(SILENT)$(CXX) -o $@ $^ $(CFLAGS) $(FE_FLAGS) $(LIBS)
+	$(SILENT)$(CXX) -o $@ $^ $(CFLAGS) $(FE_FLAGS) $(LIBS) $(LIBTORRENT_LIBS)
 ifneq ($(FE_DEBUG),1)
 	$(SILENT)$(STRIP) $@
 endif
@@ -609,6 +629,32 @@ endif
 ifneq ($(HAS_SDL3),1)
 $(EXE): $(SDL3_TOKEN)
 endif
+
+.PHONY: wizzard-torrent-smoke
+wizzard-torrent-smoke: $(OBJ_DIR)/wizzard-torrent-smoke$(EXE_EXT)
+	$(SILENT)python3 util/tests/wizzard_torrent_smoke.py "$<"
+
+$(OBJ_DIR)/wizzard-torrent-smoke.o: util/tests/wizzard_torrent_smoke.cpp $(DEP) | $(OBJ_DIR) $(EXE)
+	$(CC_MSG)
+	$(SILENT)$(CXX) -c -o $@ $< -I$(SRC_DIR) $(CFLAGS) $(FE_FLAGS)
+
+$(OBJ_DIR)/wizzard-torrent-smoke$(EXE_EXT): $(OBJ_DIR)/wizzard-torrent-smoke.o $(filter-out $(OBJ_DIR)/main.o,$(OBJ)) $(EXPAT) $(SQUIRREL)
+	$(EXE_MSG)
+	$(SILENT)$(CXX) -o $@ $^ $(CFLAGS) $(FE_FLAGS) $(LIBS) $(LIBTORRENT_LIBS)
+
+$(LIBTORRENT_TOKEN): $(wildcard $(LIBTORRENT_SRC)/CMakeLists.txt $(LIBTORRENT_SRC)/deps/try_signal/CMakeLists.txt) $(LIBTORRENT_PATCH) $(ROOT_DIR)/Makefile
+	$(SILENT)test -f "$(LIBTORRENT_SRC)/deps/try_signal/CMakeLists.txt" || { echo "Initialize extlibs/libtorrent and its submodules: git submodule update --init --recursive extlibs/libtorrent" >&2; exit 1; }
+	$(SILENT)$(MD) "$(LIBTORRENT_OBJ)"
+	$(SILENT)$(CMAKE) -DSOURCE="$(LIBTORRENT_SRC)" -DDEST="$(LIBTORRENT_OBJ)/source" -P "$(ROOT_DIR)/$(EXTLIBS_DIR)/prepare-sdl3.cmake"
+	$(SILENT)patch -d "$(LIBTORRENT_OBJ)/source" -p1 < "$(LIBTORRENT_PATCH)"
+	$(SILENT)$(CMAKE) -S "$(LIBTORRENT_OBJ)/source" -B "$(LIBTORRENT_OBJ)/build" \
+		-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$(LIBTORRENT_PREFIX)" -DCMAKE_INSTALL_LIBDIR=lib \
+		-DBUILD_SHARED_LIBS=OFF -DOPENSSL_USE_STATIC_LIBS=ON \
+		-Dbuild_examples=OFF -Dbuild_tests=OFF -Dbuild_tools=OFF -Dpython-bindings=OFF $(LIBTORRENT_CMAKE_FLAGS)
+	+$(SILENT)$(CMAKE) --build "$(LIBTORRENT_OBJ)/build" --config Release --target install
+	$(SILENT)test -s "$(LIBTORRENT_ARCHIVE)" && test -s "$(LIBTORRENT_PC)"
+	$(SILENT)$(PKG_CONFIG) --exists "$(LIBTORRENT_PC)" zlib
+	$(SILENT)touch "$@"
 
 .PHONY: headerinfo
 .PHONY: clean

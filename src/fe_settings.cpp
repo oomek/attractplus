@@ -1085,6 +1085,9 @@ void FeSettings::save_state()
 
 	if ( display_idx < 0 )
 		display_idx = m_selected_display;
+	display_idx = std::clamp( display_idx, 0, static_cast<int>( m_displays.size() ) - 1 );
+	const int last_launch = m_last_launch_display >= 0
+		&& m_last_launch_display < static_cast<int>( m_displays.size() ) ? m_last_launch_display : display_idx;
 
 	if ( m_rl.save_state() )
 		m_display_sizes.clear();
@@ -1096,7 +1099,7 @@ void FeSettings::save_state()
 	if ( outfile.is_open() )
 	{
 		outfile << m_displays[display_idx].get_info( FeDisplayInfo::Name ) << ";"
-			<< m_displays[m_last_launch_display].get_info( FeDisplayInfo::Name ) << "," << m_last_launch_filter
+			<< m_displays[last_launch].get_info( FeDisplayInfo::Name ) << "," << m_last_launch_filter
 			<< "," << m_last_launch_rom;
 
 		if ( m_last_launch_clone >= 0 )
@@ -1924,8 +1927,14 @@ std::string FeSettings::get_config_read_path( const char *name ) const
 
 bool FeSettings::set_display( int index, bool stack_previous )
 {
-	if ( m_displays.size() == 0 )
-		return false;
+	if ( m_displays.empty() )
+	{
+		m_current_display = m_selected_display = m_actual_display_index = -1;
+		m_display_stack.clear();
+		construct_display_maps();
+		init_display();
+		return true;
+	}
 
 	std::string old_path, old_file;
 
@@ -2450,8 +2459,9 @@ bool FeSettings::select_last_launch( bool initial_load )
 
 	// On initial_load m_current_display is set *before* the display is actually loaded
 	// - switch_to_clone_group requires the romlist, which is loaded by set_display
-	if (( initial_load || ( m_current_display != m_last_launch_display )) &&
-		( m_last_launch_display < (int)m_displays.size() ))
+	if ( m_last_launch_display < 0 || m_last_launch_display >= static_cast<int>( m_displays.size() ) )
+		return false;
+	if ( initial_load || m_current_display != m_last_launch_display )
 	{
 		set_display( m_last_launch_display );
 		retval = true;
@@ -4062,11 +4072,10 @@ void FeSettings::delete_display( int index )
 	std::vector<FeDisplayInfo>::iterator itr=m_displays.begin() + index;
 	m_displays.erase( itr );
 
-	if ( m_current_display >= index )
-		m_current_display--;
-
-	if ( m_current_display < 0 )
-		m_current_display=0;
+	if ( m_displays.empty() )
+		m_current_display = -1;
+	else if ( m_current_display >= index )
+		m_current_display = std::max( 0, m_current_display - 1 );
 }
 
 bool FeSettings::check_duplicate_display_name( const std::string &name, int exclude_index ) const

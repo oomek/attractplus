@@ -14,7 +14,8 @@ Build-Depends: debhelper (>= 10), pkgconf, git, python3,
  libjack-dev, libsndio-dev, libx11-dev, libxext-dev, libxfixes-dev,
  libxss-dev, libxtst-dev, libxkbcommon-dev, libgles2-mesa-dev, libegl1-mesa-dev,
  libdbus-1-dev, libibus-1.0-dev, libthai-dev, libpipewire-0.3-dev,
- libwayland-dev, libdecor-0-dev, liburing-dev, libvulkan-dev, libxxf86vm-dev
+ libwayland-dev, libdecor-0-dev, liburing-dev, libvulkan-dev, libxxf86vm-dev,
+ libboost-dev, libssl-dev, zlib1g-dev
 Standards-Version: 3.9.5
 Homepage: http://attractmode.org
 

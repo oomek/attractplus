@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #include <string>
 #include <set>
@@ -42,8 +43,15 @@
 extern const char *FE_WHITESPACE;
 
 
+class FeEmulatorInfo;
+
 namespace FeUtil
 {
+	std::filesystem::path extended_path( const std::filesystem::path &path );
+	bool plain_file( const std::filesystem::path &path );
+	bool plain_directory( const std::filesystem::path &path );
+	bool safe_relative_path( const std::string &name );
+	std::filesystem::path emulator_rom_root( const FeEmulatorInfo &emu, const std::string &path, const std::string &name );
     std::string narrow( const std::wstring& s );
     std::wstring widen( const std::string& s );
 }

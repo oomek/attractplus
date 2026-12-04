@@ -396,7 +396,7 @@ void FeOverlay::style_init( Color theme_color )
 // - Drawn once - displayed for a single frame
 // - `fe.overlay.splash_menu`
 //
-void FeOverlay::splash_message( const std::string &msg, const std::string &aux )
+void FeOverlay::splash_message( const std::string &msg, const std::string &aux, bool tick_layout )
 {
 	FeRectangle bg = layout_background();
 	FeTextPrimitive message = layout_message( LayoutStyle::Middle );
@@ -408,7 +408,7 @@ void FeOverlay::splash_message( const std::string &msg, const std::string &aux )
 	const FeTransform &t = m_fePresent.get_ui_transform();
 
 	// Process tick only when Layout is fully loaded
-	if ( m_fePresent.is_layout_loaded() )
+	if ( tick_layout && m_fePresent.is_layout_loaded() )
 		m_fePresent.tick();
 
 	m_soundSystem.tick();

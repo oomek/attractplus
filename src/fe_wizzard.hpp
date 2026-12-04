@@ -24,6 +24,7 @@
 #define FE_WIZZARD_HPP
 
 #include "fe_config.hpp"
+#include "fe_input.hpp"
 
 struct FeWizzardEmulatorRecipe
 {
@@ -33,9 +34,11 @@ struct FeWizzardEmulatorRecipe
 class FeWizzardMenu : public FeBaseConfigMenu
 {
 public:
+	virtual ~FeWizzardMenu() = default;
 	virtual const std::string &name() const = 0;
 	virtual void prepare() = 0;
 	virtual void tick() = 0;
+	virtual bool handle_signal( FeInputMap::Command command ) = 0;
 	virtual bool take_settings_changed() = 0;
 };
 

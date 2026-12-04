@@ -25,7 +25,7 @@ jobs:
       uses: actions/checkout@v6
       with:
         path: am
-        submodules: 'true'
+        submodules: recursive
         fetch-depth: 0
 
     - name: Prepare
@@ -61,7 +61,9 @@ jobs:
           mxe-x86-64-w64-mingw32.static-libarchive \
           mxe-x86-64-w64-mingw32.static-curl \
           mxe-x86-64-w64-mingw32.static-openjpeg \
-          mxe-x86-64-w64-mingw32.static-pcre2
+          mxe-x86-64-w64-mingw32.static-pcre2 \
+          mxe-x86-64-w64-mingw32.static-boost \
+          mxe-x86-64-w64-mingw32.static-openssl
         sudo apt-get install -y ./am/extlibs/mxe/mxe-x86-64-w64-mingw32.static-gcc_14.3.0-jammy.deb
         sudo apt-get install -y ./am/extlibs/mxe/mxe-x86-64-w64-mingw32.static-brotli_1.1.0.deb
         sudo apt-get install -y ./am/extlibs/mxe/mxe-x86-64-w64-mingw32.static-libaom_3.12.1-jammy.deb
