@@ -117,6 +117,9 @@ layout(set = 3, binding = 2, std140) uniform fe_coverage_Uniforms
 } fe_coverage;
 float fe_coverage_slice(float p, float first, float last, float src_first, float src_last)
 {
+	// A collapsed border has no coverage outside the quad.
+	if (p < 0.0 && first == 0.0 && src_first > 0.0) return -1.0;
+	if (p >= 1.0 && last == 0.0 && src_last > 0.0) return 2.0;
 	if (p < first && first > 0.0) return p * src_first / first;
 	if (p > 1.0 - last && last > 0.0) return 1.0 - (1.0 - p) * src_last / last;
 	return first + last < 1.0 ? src_first + (p - first) * (1.0 - src_first - src_last) / (1.0 - first - last) : src_first;
