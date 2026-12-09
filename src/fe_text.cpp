@@ -360,7 +360,13 @@ void FeText::update_outline()
 {
 	const float unit = style_grid_scale( m_scale_style ).y;
 	if ( m_scale_style != ScaleNone )
-		m_draw_text.setOutlineThickness( m_outline_ratio * m_raster_size, true );
+	{
+		// Reuse 32 outline widths per power-of-two range when char_size changes.
+		int exponent = 0;
+		const float fraction = std::frexp( m_outline_ratio * m_raster_size, &exponent );
+		const float outline = std::ldexp( std::round( fraction * 64.f ), exponent - 6 );
+		m_draw_text.setOutlineThickness( outline, true );
+	}
 	else
 		m_draw_text.setOutlineThickness( m_outline * unit );
 	m_draw_text.setBgOutlineThickness( m_bg_outline * unit );
