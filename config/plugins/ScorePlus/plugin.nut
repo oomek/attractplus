@@ -2,7 +2,7 @@
  * ScorePlus Plugin
  *
  * @summary A five-star post-game rating system.
- * @version 1.0.3 2025-12-22
+ * @version 1.0.4 2026-12-22
  * @author Chadnaut
  * @url https://github.com/Chadnaut
  */
@@ -11,7 +11,7 @@ fe.do_nut("input.nut")
 
 // #region Config ------------------------------------------------------------------------------------------------------
 
-class UserConfig </ help="ScorePlus v1.0.3 by Chadnaut\nA five-star post-game rating system" /> {
+class UserConfig </ help="ScorePlus v1.0.4 by Chadnaut\nA five-star post-game rating system" /> {
     </ label="—————— Show ——————", help="Show Settings", is_info=true, order=0 /> show_section = "————————————————"
     </ label="When Votes Below", help="Display the voting screen when the total number of votes is below this value", options="0,1,3,5,10,100,1000,1000000", order=1 /> show_votes = "10"
     </ label="When PlayedCount Below", help="Display the voting screen when the total number of plays is below this value", options="0,1,3,5,10,100,1000", order=2 /> show_plays = "0"
@@ -114,8 +114,10 @@ class ScorePlus {
     show_from = 0
     show_to = 0
     show_dur = 0
+    show_anim = true
     select_time = 0
     change_time = 0
+    fromgame_time = 0
 
     // #endregion
     // #region Constructor ---------------------------------------------------------------------------------------------
@@ -254,8 +256,7 @@ class ScorePlus {
         bot_txt.align = Align.TopCentre
         bot_txt.margin = 0
 
-        if (cfg.vote_timer)
-            create_timer(flw * 0.5, bot_txt.y + bot_txt.height + m + flm * 0.025, flm * 0.025)
+        if (cfg.vote_timer) create_timer(flw * 0.5, bot_txt.y + bot_txt.height + m + flm * 0.025, flm * 0.025)
     }
 
     /** Resize the master surface to match the layout */
@@ -352,7 +353,9 @@ class ScorePlus {
         local t = fe.layout.time
 
         // fade in/out the entire surface
-        master_surf.alpha = ease_out(t - toggle_time, show_from, show_to - show_from, show_dur)
+        local a = ease_out(t - toggle_time, show_from, show_to - show_from, show_dur)
+        master_surf.alpha = show_anim ? a : show_to
+        master_surf.set_rgb(a, a, a)
 
         // Count-down the timer
         local timeout = max(0, cfg.vote_timeout - (t - focus_time))
@@ -395,9 +398,7 @@ class ScorePlus {
         }
 
         // fade out footer, then fade in again
-        bot_txt.alpha =
-            ease_out(t - select_time - user_dur, 255, -255, fade_dur) +
-            ease_in(th, 0, 255, fade_dur)
+        bot_txt.alpha = ease_out(t - select_time - user_dur, 255, -255, fade_dur) + ease_in(th, 0, 255, fade_dur)
 
         // change the total after user score has faded out
         if (th > 0 && !score_updated) {
@@ -526,6 +527,7 @@ class ScorePlus {
         toggle_time = fe.layout.time
         show_from = master_surf.alpha
         show_to = next_focus ? 255 : 0
+        show_anim = true
         if (next_focus) {
             focus_time = fe.layout.time
             change_time = 0
@@ -574,13 +576,7 @@ class ScorePlus {
         if (launch_last) {
             local lastOffset = time() - launch_last
             if (lastOffset > cfg.show_last) {
-                print_log(
-                    format(
-                        "Show - Played Last offset %d exceeds limit %d",
-                        lastOffset,
-                        cfg.show_last
-                    )
-                )
+                print_log(format("Show - Played Last offset %d exceeds limit %d", lastOffset, cfg.show_last))
                 return true
             }
         }
@@ -604,55 +600,49 @@ class ScorePlus {
     function on_transition(ttype, var, ttime) {
         switch (ttype) {
             case Transition.ToGame:
-                launch_last = to_float(fe.game_info(Info.PlayedLast))
+                launch_last = to_float(fe.get_game_info(Info.PlayedLast))
                 launch_time = fe.layout.time
                 break
             case Transition.FromGame:
-                if (ttime == 0 && show_voting(fe.layout.time - launch_time)) set_focus(true)
+                if (ttime == 0 && show_voting(fe.layout.time - launch_time)) {
+                    set_focus(true)
+                    show_anim = false // show instantly to hide layout
+                }
                 input.on_tick(ttime) // process inputs
                 refresh_dialog() // redraw the screen
-                if (get_visible()) return true // blocking until hidden
+                fromgame_time = get_visible() ? null : ttime
+                if (fromgame_time == null) return true // blocking until hidden
                 break
         }
-
-        return call_transition_callbacks(ttype, var, ttime)
     }
 
     // #endregion
     // #region Override ------------------------------------------------------------------------------------------------
 
     /**
-     * Trigger a layout reload
-     * - Used when manually voting or resetting
-     */
-    function trigger_reload() {
-        fe.signal("reload_layout")
-    }
-
-    /**
      * Override the `fe.add_transition_callback` method with our own
-     * - This allow us to fire the FromGame transition *after* the voting screen has completed
+     * - This allow us wrap each callback to ensure the FromGame transition is fired *after* the voting screen has completed
      */
     function override_transition_callback() {
-        ::fe_transition_callbacks <- []
-        fe.add_transition_callback = @(...) ::fe_transition_callbacks.push(vargv)
-    }
-
-    /**
-     * Run all registered transition callbacks
-     * - This MUST be done since we're handling the transitions now
-     */
-    function call_transition_callbacks(ttype, var, ttime) {
-        foreach (args in ::fe_transition_callbacks) {
-            local name = args.top()
-            local env = args.len() == 2 ? args[0] : getroottable()
-            local func = env[name].bindenv(env)
-            if (func(ttype, var, ttime)) return true
+        local fe_add_transition_callback = fe.add_transition_callback
+        local self = this
+        fe.add_transition_callback = function (...) {
+            local name = vargv.top()
+            local env = vargv.len() == 2 ? vargv[0] : getroottable()
+            local temp = {
+                on_transition = function (ttype, var, ttime) {
+                    if (ttype == Transition.FromGame) {
+                        if (self.fromgame_time == null) return true
+                        ttime -= self.fromgame_time
+                    }
+                    return name in env && typeof env[name] == "function"
+                        ? env[name].call(env, ttype, var, ttime)
+                        : false
+                }
+            }
+            fe_add_transition_callback.call(fe, temp, "on_transition")
         }
-        return false
     }
-
-    // #endregion
 }
 
 fe.plugin["ScorePlus"] <- ScorePlus()
