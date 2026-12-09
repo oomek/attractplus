@@ -626,7 +626,7 @@ namespace
 	}
 }
 
-void FeTextPrimitive::append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z ) const
+void FeTextPrimitive::append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z, bool rgba ) const
 {
 	if ( m_needs_pos_set )
 		set_positions();
@@ -707,7 +707,7 @@ void FeTextPrimitive::append_render_geometry( std::vector<FeRenderGeometry> &geo
 
 	for ( const FeJustifyText &text : m_texts )
 	{
-		const FeFont::TexturePageId *texture = text.getTexturePageId();
+		const FeFont::TexturePageId *texture = text.getTexturePageId( rgba );
 		const Vec2u texture_size = text.getTextureSize();
 		const bool texture_smooth = text.getFont().isSmooth();
 		const std::uint64_t texture_version = text.getTextureVersion();

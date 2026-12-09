@@ -28,6 +28,7 @@ public:
 	{
 		const FeFont *font;
 		unsigned int character_size;
+		bool rgba;
 	};
 
 	FeFont();
@@ -45,11 +46,11 @@ public:
 	float getUnderlinePosition( unsigned int characterSize ) const;
 	float getUnderlineThickness( unsigned int characterSize ) const;
 
-	const TexturePageId *getTexturePageId( unsigned int characterSize ) const;
+	const TexturePageId *getTexturePageId( unsigned int characterSize, bool rgba = false ) const;
 	std::uint64_t getTextureVersion( unsigned int characterSize ) const;
 	bool getTextureSize( unsigned int characterSize, unsigned int &width, unsigned int &height ) const;
 	bool copyTexturePixels( unsigned int characterSize, std::vector<unsigned char> &pixels, unsigned int &width, unsigned int &height ) const;
-	bool copyTexturePixelsTo( unsigned int characterSize, void *pixels, std::size_t pixel_count, unsigned int &width, unsigned int &height ) const;
+	bool copyTexturePixelsTo( unsigned int characterSize, void *pixels, std::size_t byte_count, unsigned int &width, unsigned int &height, bool rgba = true ) const;
 
 	void setSmooth( bool smooth );
 	bool isSmooth() const;
@@ -76,6 +77,7 @@ private:
 
 		GlyphTable glyphs;
 		TexturePageId texture_id;
+		TexturePageId rgba_texture_id;
 		unsigned int width;
 		unsigned int height;
 		unsigned int nextRow;
