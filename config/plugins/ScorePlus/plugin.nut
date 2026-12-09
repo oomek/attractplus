@@ -2,7 +2,7 @@
  * ScorePlus Plugin
  *
  * @summary A five-star post-game rating system.
- * @version 1.0.3 2025-12-22
+ * @version 1.0.4 2026-12-09
  * @author Chadnaut
  * @url https://github.com/Chadnaut
  */
@@ -11,7 +11,7 @@ fe.do_nut("input.nut")
 
 // #region Config ------------------------------------------------------------------------------------------------------
 
-class UserConfig </ help="ScorePlus v1.0.3 by Chadnaut\nA five-star post-game rating system" /> {
+class UserConfig </ help="ScorePlus v1.0.4 by Chadnaut\nA five-star post-game rating system" /> {
     </ label="—————— Show ——————", help="Show Settings", is_info=true, order=0 /> show_section = "————————————————"
     </ label="When Votes Below", help="Display the voting screen when the total number of votes is below this value", options="0,1,3,5,10,100,1000,1000000", order=1 /> show_votes = "10"
     </ label="When PlayedCount Below", help="Display the voting screen when the total number of plays is below this value", options="0,1,3,5,10,100,1000", order=2 /> show_plays = "0"
@@ -254,8 +254,7 @@ class ScorePlus {
         bot_txt.align = Align.TopCentre
         bot_txt.margin = 0
 
-        if (cfg.vote_timer)
-            create_timer(flw * 0.5, bot_txt.y + bot_txt.height + m + flm * 0.025, flm * 0.025)
+        if (cfg.vote_timer) create_timer(flw * 0.5, bot_txt.y + bot_txt.height + m + flm * 0.025, flm * 0.025)
     }
 
     /** Resize the master surface to match the layout */
@@ -395,9 +394,7 @@ class ScorePlus {
         }
 
         // fade out footer, then fade in again
-        bot_txt.alpha =
-            ease_out(t - select_time - user_dur, 255, -255, fade_dur) +
-            ease_in(th, 0, 255, fade_dur)
+        bot_txt.alpha = ease_out(t - select_time - user_dur, 255, -255, fade_dur) + ease_in(th, 0, 255, fade_dur)
 
         // change the total after user score has faded out
         if (th > 0 && !score_updated) {
@@ -574,13 +571,7 @@ class ScorePlus {
         if (launch_last) {
             local lastOffset = time() - launch_last
             if (lastOffset > cfg.show_last) {
-                print_log(
-                    format(
-                        "Show - Played Last offset %d exceeds limit %d",
-                        lastOffset,
-                        cfg.show_last
-                    )
-                )
+                print_log(format("Show - Played Last offset %d exceeds limit %d", lastOffset, cfg.show_last))
                 return true
             }
         }
@@ -635,7 +626,13 @@ class ScorePlus {
      */
     function override_transition_callback() {
         ::fe_transition_callbacks <- []
-        fe.add_transition_callback = @(...) ::fe_transition_callbacks.push(vargv)
+        fe.add_transition_callback = function (...) {
+            local name = vargv.top()
+            local env = vargv.len() == 2 ? vargv[0] : getroottable()
+            if (name in env && typeof env[name] == "function") {
+                ::fe_transition_callbacks.push(env[name].bindenv(env))
+            }
+        }
     }
 
     /**
@@ -643,10 +640,7 @@ class ScorePlus {
      * - This MUST be done since we're handling the transitions now
      */
     function call_transition_callbacks(ttype, var, ttime) {
-        foreach (args in ::fe_transition_callbacks) {
-            local name = args.top()
-            local env = args.len() == 2 ? args[0] : getroottable()
-            local func = env[name].bindenv(env)
+        foreach (func in ::fe_transition_callbacks) {
             if (func(ttype, var, ttime)) return true
         }
         return false
