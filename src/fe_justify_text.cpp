@@ -505,10 +505,10 @@ const std::vector<FeRenderVertex> &FeJustifyText::getOutlineGeometry() const
 
 
 ////////////////////////////////////////////////////////////
-const FeFont::TexturePageId* FeJustifyText::getTexturePageId() const
+const FeFont::TexturePageId* FeJustifyText::getTexturePageId( bool rgba ) const
 {
     ensureGeometryUpdate();
-    return m_font->getTexturePageId(m_characterSize);
+    return m_font->getTexturePageId(m_characterSize, rgba);
 }
 
 

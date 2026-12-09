@@ -447,7 +447,7 @@ void FeText::build_render_geometry( std::vector<FeRenderGeometry> &geometry ) co
 {
 	layout_text();
 	const std::size_t begin = geometry.size();
-	m_draw_text.append_render_geometry( geometry, get_z() );
+	m_draw_text.append_render_geometry( geometry, get_z(), get_shader() != nullptr );
 	if ( get_shader() )
 	{
 		for ( std::size_t i = begin; i < geometry.size(); ++i )
