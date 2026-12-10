@@ -723,6 +723,22 @@ class FeWizzard final : public FeWizzardMenu
 			game.set_info( FeRomInfo::Title, game_title );
 			game.set_info( FeRomInfo::Emulator, id );
 			game.set_info( FeRomInfo::Cloneof, clone );
+			const auto metadata = row.FindMember( "metadata" );
+			if ( metadata != row.MemberEnd() && metadata->value.IsObject() )
+			{
+				static constexpr std::pair<const char *, FeRomInfo::Index> fields[] = {
+					{ "year", FeRomInfo::Year },
+					{ "manufacturer", FeRomInfo::Manufacturer },
+					{ "category", FeRomInfo::Category },
+					{ "players", FeRomInfo::Players },
+				};
+				for ( const auto &[key, field] : fields )
+				{
+					const auto value = wizzard_field( metadata->value, key );
+					if ( !value.empty() && wizzard_line( value ) )
+						game.set_info( field, value );
+				}
+			}
 			romlist.push_back( std::move( game ) );
 			record["rows"].PushBack( row, alloc );
 		}
