@@ -4602,7 +4602,7 @@ bool FeSettings::internal_get_best_artwork_file(
 	bool image_only,
 	bool ignore_emu )
 {
-	std::vector < std::string > art_paths;
+	std::vector < std::string > art_paths, menu_art_paths;
 
 	// map boxart->flyer and banner->marquee so that artworks with those labels get
 	// scraped artworks
@@ -4635,8 +4635,9 @@ bool FeSettings::internal_get_best_artwork_file(
 		for ( const auto &root : m_core.content_roots() )
 		{
 			const std::string path = root + FE_MENU_ART_SUBDIR + art_name + "/";
-			if ( m_path_cache.directory_exists( path ) ) art_paths.push_back( path );
+			if ( m_path_cache.directory_exists( path ) ) menu_art_paths.push_back( path );
 		}
+		art_paths = menu_art_paths;
 	}
 
 	std::string layout_path;
@@ -4725,6 +4726,17 @@ bool FeSettings::internal_get_best_artwork_file(
 		{
 			image_list.swap( cloneof_image_list );
 			return true;
+		}
+
+		// Reuse the base display's menu image if no exact artwork exists.
+		if ( !menu_art_paths.empty() && rom.get_info( FeRomInfo::Emulator ) == "@" )
+		{
+			const std::string base = name_with_brackets_stripped( romname );
+			std::vector<std::string> unused_videos;
+			if ( base != romname && !base.empty() && romname.find_first_of( "([" ) < romname.find( '/' )
+				&& gather_artwork_filenames( menu_art_paths, base, unused_videos, image_list, true, &m_path_cache )
+				&& !image_list.empty() )
+				return true;
 		}
 
 		// then "emulator"
