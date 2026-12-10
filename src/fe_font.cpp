@@ -1,4 +1,5 @@
 #include "fe_font.hpp"
+#include "fe_font_stroke.hpp"
 #include "fe_file.hpp"
 #include "fe_base.hpp"
 
@@ -423,15 +424,17 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 
 	const FT_Pos weight = m_hinted ? 1 << 6 : static_cast<FT_Pos>( characterSize * 64.f / 30.f );
 	const bool outline = ( glyph_desc->format == FT_GLYPH_FORMAT_OUTLINE );
+	StrokeMask mask;
 	if ( outline )
 	{
+		auto *outline_glyph = reinterpret_cast<FT_OutlineGlyph>( glyph_desc );
 		if ( bold )
-		{
-			FT_OutlineGlyph outline_glyph = reinterpret_cast<FT_OutlineGlyph>( glyph_desc );
 			FT_Outline_Embolden( &outline_glyph->outline, weight );
-		}
 
-		if ( outlineThickness != 0 )
+		if ( outlineThickness > 1.5f )
+			mask = make_stroke_mask( glyph_desc->library, outline_glyph->outline, outlineThickness );
+
+		if ( outlineThickness != 0 && mask.pixels.empty() )
 		{
 			FT_Stroker stroker = m_fontHandles->stroker;
 			FT_Stroker_Set(
@@ -444,9 +447,26 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 		}
 	}
 
-	FT_Glyph_To_Bitmap( &glyph_desc, FT_RENDER_MODE_NORMAL, nullptr, 1 );
-	FT_BitmapGlyph bitmap_glyph = reinterpret_cast<FT_BitmapGlyph>( glyph_desc );
-	FT_Bitmap &bitmap = bitmap_glyph->bitmap;
+	FT_Bitmap mask_bitmap{};
+	FT_BitmapGlyph bitmap_glyph = nullptr;
+	if ( mask.pixels.empty() )
+	{
+		if ( FT_Glyph_To_Bitmap( &glyph_desc, FT_RENDER_MODE_NORMAL, nullptr, 1 ) )
+		{
+			FT_Done_Glyph( glyph_desc );
+			return glyph;
+		}
+		bitmap_glyph = reinterpret_cast<FT_BitmapGlyph>( glyph_desc );
+	}
+	else
+	{
+		mask_bitmap.width = mask_bitmap.pitch = mask.width;
+		mask_bitmap.rows = mask.height;
+		mask_bitmap.buffer = mask.pixels.data();
+		mask_bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+		mask_bitmap.num_grays = 256;
+	}
+	FT_Bitmap &bitmap = bitmap_glyph ? bitmap_glyph->bitmap : mask_bitmap;
 
 	if ( !outline )
 	{
@@ -457,7 +477,7 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 			FeLog() << "Failed to outline glyph (no fallback available)" << std::endl;
 	}
 
-	glyph.advance = static_cast<float>( bitmap_glyph->root.advance.x >> 16 );
+	glyph.advance = static_cast<float>( glyph_desc->advance.x >> 16 );
 	if ( !m_hinted )
 		glyph.advance = static_cast<float>( face->glyph->linearHoriAdvance ) / 65536.f;
 	if ( bold )
@@ -474,6 +494,11 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 
 		Page &page = loadPage( characterSize );
 		const IntRect glyph_rect = findGlyphRect( page, size );
+		if ( glyph_rect.size.x <= 0 || glyph_rect.size.y <= 0 )
+		{
+			FT_Done_Glyph( glyph_desc );
+			return glyph;
+		}
 		glyph.textureRect.position = {
 			glyph_rect.position.x + static_cast<int>( padding ),
 			glyph_rect.position.y + static_cast<int>( padding )
@@ -484,8 +509,8 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 		};
 
 		glyph.bounds.position = {
-			static_cast<float>( bitmap_glyph->left ),
-			static_cast<float>( -bitmap_glyph->top )
+			static_cast<float>( bitmap_glyph ? bitmap_glyph->left : mask.left ),
+			-static_cast<float>( bitmap_glyph ? bitmap_glyph->top : mask.top )
 		};
 		glyph.bounds.size = {
 			static_cast<float>( bitmap.width ),
@@ -572,13 +597,13 @@ IntRect FeFont::findGlyphRect( Page &page, Vec2u size ) const
 				if ( !resizePage( page, page.width * 2, page.height * 2 ) )
 				{
 					FeLog() << "Failed to create new page texture" << std::endl;
-					return IntRect( 0, 0, 2, 2 );
+					return {};
 				}
 			}
 			else
 			{
 				FeLog() << "Failed to add a new character to the font: the maximum texture size has been reached" << std::endl;
-				return IntRect( 0, 0, 2, 2 );
+				return {};
 			}
 		}
 
