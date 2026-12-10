@@ -361,10 +361,12 @@ void FeText::update_outline()
 	const float unit = style_grid_scale( m_scale_style ).y;
 	if ( m_scale_style != ScaleNone )
 	{
-		// Reuse 32 outline widths per power-of-two range when char_size changes.
+		// Very wide masks dominate the atlas. Use fewer cached widths and
+		// restore the requested width when emitting the outline geometry.
+		const int bits = m_outline_ratio >= 1.f ? 4 : 6;
 		int exponent = 0;
 		const float fraction = std::frexp( m_outline_ratio * m_raster_size, &exponent );
-		const float outline = std::ldexp( std::round( fraction * 64.f ), exponent - 6 );
+		const float outline = std::ldexp( std::round( std::ldexp( fraction, bits ) ), exponent - bits );
 		m_draw_text.setOutlineThickness( outline, true );
 	}
 	else
@@ -447,7 +449,8 @@ void FeText::build_render_geometry( std::vector<FeRenderGeometry> &geometry ) co
 {
 	layout_text();
 	const std::size_t begin = geometry.size();
-	m_draw_text.append_render_geometry( geometry, get_z(), get_shader() != nullptr );
+	const float outline = m_scale_style == ScaleNone ? 0.f : m_outline * style_grid_scale( m_scale_style ).y;
+	m_draw_text.append_render_geometry( geometry, get_z(), get_shader() != nullptr, outline );
 	if ( get_shader() )
 	{
 		for ( std::size_t i = begin; i < geometry.size(); ++i )
