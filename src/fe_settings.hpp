@@ -342,6 +342,7 @@ private:
 	bool general_mame_scraper( FeImporterContext & );
 	bool thegamesdb_scraper( FeImporterContext & );
 	bool screenscraper_scraper( FeImporterContext & );
+	std::string screenscraper_artwork_url( const std::string &reference, const std::string &label ) const;
 	bool apply_xml_import( FeImporterContext & );
 
 	bool load_game_extras(
@@ -537,6 +538,7 @@ public:
 	FeLayoutInfo &get_layout_config( const std::string &layout_name );
 	FeScriptConfigurable &get_display_menu_per_display_params() { return m_display_menu_per_display_params; };
 
+	void invalidate_artwork_paths() { m_path_cache.clear(); }
 	void get_best_artwork_file(
 		const FeRomInfo &rom,
 		const std::string &art_name,
@@ -688,6 +690,7 @@ public:
 	bool build_romlist( const std::vector < std::string > &emu_name, const std::string &out_filename,
 		UiUpdate, void *, std::string &, bool use_net=true );
 	bool scrape_artwork( const std::string &emu_name, UiUpdate uiu, void *uid, std::string &msg );
+	std::string artwork_source_url( const std::string &provider, const std::string &reference, const std::string &label ) const;
 
 	FeEmulatorInfo *get_emulator( const std::string & );
 	FeEmulatorInfo *create_emulator( const std::string &, const std::string & );

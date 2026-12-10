@@ -31,6 +31,7 @@
 
 #ifdef USE_LIBCURL
 #include "fe_net.hpp"
+#include "stb_image.h"
 #include <curl/curl.h>
 #endif
 
@@ -50,6 +51,7 @@
 #include <cstring>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -517,6 +519,223 @@ class FeWizzard final : public FeWizzardMenu
 		std::string text;
 		task.grab_result( id, text );
 		sq_pushstring( vm, text.data(), text.size() );
+		return 1;
+#else
+		return sq_throwerror( vm, "Wizzard requests require libcurl" );
+#endif
+	}
+
+#ifdef USE_LIBCURL
+	struct ArtworkTarget
+	{
+		std::string system;
+		std::filesystem::path directory;
+	};
+	struct ArtworkRequest
+	{
+		std::string url;
+		std::vector<ArtworkTarget> targets;
+	};
+	std::deque<ArtworkRequest> m_artwork_queue;
+	std::optional<ArtworkRequest> m_artwork_current;
+	std::shared_ptr<std::atomic<bool>> m_artwork_cancel = std::make_shared<std::atomic<bool>>( false );
+	std::future<std::string> m_artwork_fetch;
+	std::string m_artwork_image;
+	std::string m_artwork_extension;
+	std::size_t m_artwork_done = 0, m_artwork_total = 0;
+	bool m_artwork_redraw = false;
+
+	static bool artwork_name( const std::string &name )
+	{
+		if ( name.empty() || name.size() > 1024 || !wizzard_line( name )
+			|| name.find_first_of( "\\:<>\"|?*" ) != std::string::npos )
+			return false;
+		const auto path = std::filesystem::u8path( name );
+		if ( path.has_root_path() || path.lexically_normal() != path ) return false;
+		for ( const auto &part : path )
+		{
+			const auto text = part.u8string();
+			if ( text.empty() || text == "." || text == ".." || text.back() == '.' || text.back() == ' '
+				|| std::any_of( text.begin(), text.end(), []( unsigned char c ) { return c < 32; } ) )
+				return false;
+			const auto stem = lowercase( text.substr( 0, text.find( '.' ) ) );
+			if ( stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+				|| ( stem.size() == 4 && ( stem.compare( 0, 3, "com" ) == 0 || stem.compare( 0, 3, "lpt" ) == 0 )
+					&& stem[3] >= '0' && stem[3] <= '9' ) )
+				return false;
+		}
+		return true;
+	}
+
+	bool artwork_missing( const ArtworkTarget &target )
+	{
+		namespace fs = std::filesystem;
+		if ( !m_settings.wizzard_system_exists( target.system ) ) return false;
+		const auto user = fs::u8path( m_settings.get_user_dir() );
+		const auto directory = user / target.directory;
+		std::error_code ec;
+		auto path = user;
+		for ( const auto &part : target.directory )
+		{
+			path /= part;
+			const auto status = fs::symlink_status( path, ec );
+			if ( ec == std::errc::no_such_file_or_directory ) break;
+			if ( ec || !fs::is_directory( status ) || fs::is_symlink( status ) ) return false;
+		}
+		if ( !m_settings.core().write_allowed( directory.u8string() ) ) return false;
+		const auto parent = directory.parent_path();
+		ec.clear();
+		if ( !fs::is_directory( parent, ec ) ) return ec == std::errc::no_such_file_or_directory || !ec;
+		const auto base = lowercase( directory.filename().u8string() );
+		for ( fs::directory_iterator it( parent, ec ), end; !ec && it != end; it.increment( ec ) )
+		{
+			const auto entry = lowercase( it->path().filename().u8string() );
+			// Keep both flat artwork and existing per-game artwork directories.
+			if ( entry == base || entry.compare( 0, base.size() + 1, base + "." ) == 0 ) return false;
+		}
+		return !ec;
+	}
+
+	bool install_artwork( const ArtworkTarget &target )
+	{
+		namespace fs = std::filesystem;
+		if ( !artwork_missing( target ) ) return false;
+		const auto directory = fs::u8path( m_settings.get_user_dir() ) / target.directory;
+		const auto temporary = directory / ".artwork-tmp";
+		std::error_code ec;
+		fs::create_directories( directory, ec );
+		if ( ec || !fs::create_directory( temporary, ec ) ) return false;
+		const auto staging = temporary / "image";
+		bool installed = false;
+		{
+			nowide::ofstream file( staging.u8string(), std::ios::binary );
+			file.write( m_artwork_image.data(), m_artwork_image.size() );
+			file.close();
+			if ( file ) installed = fs::copy_file( staging, directory / ( "artwork" + m_artwork_extension ), ec );
+		}
+		fs::remove( staging, ec );
+		fs::remove( temporary, ec );
+		if ( !installed ) fs::remove( directory, ec ); // Only removes an empty directory.
+		return installed;
+	}
+
+	bool tick_artwork()
+	{
+		if ( !m_artwork_current )
+		{
+			if ( m_artwork_queue.empty() ) return std::exchange( m_artwork_redraw, false );
+			m_artwork_current.emplace( std::move( m_artwork_queue.front() ) );
+			m_artwork_queue.pop_front();
+			auto &targets = m_artwork_current->targets;
+			targets.erase( std::remove_if( targets.begin(), targets.end(),
+				[this]( const ArtworkTarget &target ) { return !artwork_missing( target ); } ), targets.end() );
+			if ( !targets.empty() )
+				m_artwork_fetch = std::async( std::launch::async, [url = m_artwork_current->url, cancel = m_artwork_cancel] {
+					FeNetTask task( url, 0 );
+					std::string bytes;
+					int id;
+					if ( task.do_task( nullptr, 15, 8 * 1024 * 1024, cancel.get() ) ) task.grab_result( id, bytes );
+					return bytes;
+				} );
+			return true;
+		}
+
+		if ( m_artwork_fetch.valid() )
+		{
+			if ( m_artwork_fetch.wait_for( std::chrono::milliseconds( 0 ) ) != std::future_status::ready )
+				return false;
+			m_artwork_image = m_artwork_fetch.get();
+			const auto *bytes = reinterpret_cast<const unsigned char *>( m_artwork_image.data() );
+			int w = 0, h = 0, channels = 0;
+			if ( m_artwork_image.size() >= 8 && !std::memcmp( bytes, "\x89PNG\r\n\x1a\n", 8 ) )
+				m_artwork_extension = ".png";
+			else if ( m_artwork_image.size() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff )
+				m_artwork_extension = ".jpg";
+			else
+				m_artwork_extension.clear();
+			if ( m_artwork_extension.empty()
+				|| !stbi_info_from_memory( bytes, static_cast<int>( m_artwork_image.size() ), &w, &h, &channels )
+				|| w <= 0 || h <= 0 || w > 4096 || h > 4096 )
+				m_artwork_current->targets.clear();
+		}
+
+		auto &targets = m_artwork_current->targets;
+		bool changed = false;
+		for ( unsigned int i = 0; i < 4 && !targets.empty(); ++i )
+		{
+			changed = install_artwork( targets.back() ) || changed;
+			targets.pop_back();
+		}
+		if ( changed ) m_settings.invalidate_artwork_paths();
+		if ( !targets.empty() ) return changed;
+		m_artwork_current.reset();
+		m_artwork_image.clear();
+		++m_artwork_done;
+		return true;
+	}
+#endif
+
+	static SQInteger queue_artwork( HSQUIRRELVM vm )
+	{
+#ifdef USE_LIBCURL
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *system = nullptr;
+		HSQOBJECT argument;
+		if ( !self.m_allow_dialog || self.m_cancelled || sq_gettop( vm ) != 3
+			|| SQ_FAILED( sq_getstring( vm, 2, &system ) ) || !wizzard_id( system )
+			|| sq_gettype( vm, 3 ) != OT_ARRAY || sq_getsize( vm, 3 ) > 30000
+			|| !self.m_settings.wizzard_system_exists( system ) )
+			return sq_throwerror( vm, "Invalid Wizzard artwork queue" );
+
+		rapidjson::Document index, jobs;
+		if ( !read_wizzard_index( self.m_settings, index ) )
+			return sq_throwerror( vm, "Could not read Wizzard imports" );
+		const auto entry = index.FindMember( system );
+		if ( entry == index.MemberEnd() || !entry->value.IsObject() ||
+			!entry->value.HasMember( "rows" ) || !entry->value["rows"].IsArray() )
+			return sq_throwerror( vm, "Unknown Wizzard artwork system" );
+		std::set<std::string> names;
+		for ( const auto &row : entry->value["rows"].GetArray() )
+			names.insert( wizzard_field( row, "name" ) );
+
+		sq_getstackobj( vm, 3, &argument );
+		if ( !read_wizzard_json( Sqrat::Object( argument, vm ), jobs, jobs.GetAllocator() ) )
+			return sq_throwerror( vm, "Invalid Wizzard artwork jobs" );
+		std::map<std::string, std::vector<ArtworkTarget>> grouped;
+		std::set<std::string> destinations;
+		unsigned int provider_jobs = 0;
+		for ( const auto &job : jobs.GetArray() )
+		{
+			const auto name = wizzard_field( job, "name" );
+			const auto label = wizzard_field( job, "label" );
+			if ( !job.IsObject() ) return sq_throwerror( vm, "Invalid Wizzard artwork job" );
+			auto url = wizzard_field( job, "url" );
+			if ( job.HasMember( "provider" ) )
+			{
+				const auto provider = wizzard_field( job, "provider" );
+				const auto reference = wizzard_field( job, "reference" );
+				if ( !url.empty() || provider.empty() || reference.empty()
+					|| reference.size() > 256 || ++provider_jobs > 500 )
+					return sq_throwerror( vm, "Invalid Wizzard artwork source" );
+				url = self.m_settings.artwork_source_url( provider, reference, label );
+			}
+			if ( names.count( name ) == 0 || !artwork_name( name ) || !wizzard_id( label ) || label == "overview"
+				|| !wizzard_line( url ) || url.size() > 4096
+				|| ( url.compare( 0, 8, "https://" ) != 0 && url.compare( 0, 7, "http://" ) != 0 ) )
+				return sq_throwerror( vm, "Invalid Wizzard artwork job" );
+			const auto directory = std::string( FE_SCRAPER_SUBDIR ) + system + "/" + label + "/" + name;
+			if ( destinations.insert( lowercase( directory ) ).second )
+				grouped[url].push_back( { system, std::filesystem::u8path( directory ) } );
+		}
+		if ( !self.m_artwork_current && self.m_artwork_queue.empty() )
+			self.m_artwork_done = self.m_artwork_total = 0;
+		if ( self.m_artwork_queue.size() + grouped.size() > 30000 )
+			return sq_throwerror( vm, "Wizzard artwork queue is full" );
+		for ( auto &[url, targets] : grouped )
+			self.m_artwork_queue.push_back( { url, std::move( targets ) } );
+		self.m_artwork_total += grouped.size();
+		self.m_artwork_redraw = !grouped.empty();
+		sq_pushinteger( vm, grouped.size() );
 		return 1;
 #else
 		return sq_throwerror( vm, "Wizzard requests require libcurl" );
@@ -1384,6 +1603,22 @@ public:
 			m_menu( *this, name ) {}
 
 	const std::string &name() const override { return m_name; }
+	~FeWizzard() override
+	{
+#ifdef USE_LIBCURL
+		m_artwork_cancel->store( true );
+#endif
+	}
+
+	std::string artwork_progress() const override
+	{
+#ifdef USE_LIBCURL
+		if ( m_artwork_done < m_artwork_total )
+			return "Artwork: " + std::to_string( m_artwork_done ) + "/" + std::to_string( m_artwork_total );
+#endif
+		return {};
+	}
+
 	bool take_settings_changed() override { return std::exchange( m_settings_changed, false ); }
 
 	bool start( const FeSettings &settings, const std::string &filename, std::string &script )
@@ -1410,6 +1645,7 @@ public:
 		wizzard.SquirrelFunc( "progress", &progress );
 		wizzard.SquirrelFunc( "run_progress", &run_progress );
 		wizzard.SquirrelFunc( "get_text", &get_text );
+		wizzard.SquirrelFunc( "queue_artwork", &queue_artwork );
 		wizzard.SquirrelFunc( "get_imports", &get_imports );
 		wizzard.SquirrelFunc( "get_import_summary", &get_import_summary );
 		wizzard.SquirrelFunc( "get_import_rows", &get_import_rows );
@@ -1487,10 +1723,14 @@ public:
 		return false;
 	}
 
-	void tick() override
+	bool tick() override
 	{
 		m_torrent.tick();
-		if ( m_allow_dialog || m_progress_active || !m_tick ) return;
+		bool redraw = false;
+#ifdef USE_LIBCURL
+		if ( !m_allow_dialog ) redraw = tick_artwork();
+#endif
+		if ( m_allow_dialog || m_progress_active || !m_tick ) return redraw;
 		try
 		{
 			m_tick->Execute( static_cast<SQInteger>( m_clock.getElapsedTime().asMilliseconds() ) );
@@ -1500,6 +1740,7 @@ public:
 			FeLog() << "Wizzard tick error in " << m_name << ": " << e.Message() << std::endl;
 			m_tick.reset();
 		}
+		return redraw;
 	}
 
 	void prepare() override

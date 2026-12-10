@@ -27,6 +27,7 @@
 #include "fe_settings.hpp"
 #include "fe_present.hpp"
 #include "fe_overlay.hpp"
+#include "fe_wizzard.hpp"
 #include "fe_shader.hpp"
 #include "fe_util.hpp"
 #include "fe_image.hpp"
@@ -1373,6 +1374,8 @@ int main(int argc, char *argv[])
 
 			// begin drawing
 			window.clear();
+			if ( const auto *wizzard = feVM.wizzard_menu() )
+				feOverlay.draw_status_text( wizzard->artwork_progress() );
 			window.display();
 			redraw=false;
 		}

@@ -2471,7 +2471,7 @@ void FeVM::advance_navigation()
 bool FeVM::on_tick()
 {
 	using namespace Sqrat;
-	if ( m_wizzard ) m_wizzard->tick();
+	if ( m_wizzard && m_wizzard->tick() ) m_redraw_triggered = true;
 	const bool navigating = navigation_busy();
 	advance_navigation();
 	bool redraw = process_console_input() || navigating || m_redraw_triggered;

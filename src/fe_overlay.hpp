@@ -223,6 +223,7 @@ public:
 
 	void init();
 	void style_init();
+	void draw_status_text( const std::string &message );
 	void style_init( Color theme_color );
 
 };

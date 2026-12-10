@@ -846,6 +846,13 @@ bool FeSettings::build_romlist( const std::vector<std::string> &emu_list, const 
 	return !cancelled;
 }
 
+std::string FeSettings::artwork_source_url( const std::string &provider, const std::string &reference,
+	const std::string &label ) const
+{
+	if ( provider == "screenscraper" ) return screenscraper_artwork_url( reference, label );
+	return {};
+}
+
 bool FeSettings::scrape_artwork( const std::string &emu_name, UiUpdate uiu, void *uid, std::string &msg )
 {
 	FeEmulatorInfo *emu = m_rl.get_emulator( emu_name );

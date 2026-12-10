@@ -1342,6 +1342,20 @@ FloatRect FeOverlay::layout_logo_bounds( const Vec2u &logo_size, int style )
 	return FloatRect( m_screen_pos + Vec2f( x, y ), Vec2f( width, height ) );
 }
 
+void FeOverlay::draw_status_text( const std::string &message )
+{
+	if ( message.empty() || !m_font ) return;
+	FeTextPrimitive text = layout_header( LayoutStyle::Centre );
+	text.setCharacterSize( m_list_char_size );
+	text.setMargin( m_text_margin );
+	text.setColor( Color::White );
+	text.setAlignment( FeAlign::Top | FeAlign::Right );
+	text.setOutlineColor( Color::Black );
+	text.setOutlineThickness( 1 );
+	text.setString( message );
+	m_wnd.draw( text, m_fePresent.get_ui_transform() );
+}
+
 void FeOverlay::draw_native_logo_if_needed()
 {
 	if ( !m_wnd.owns_sdl_window() || !m_native_logo_image )

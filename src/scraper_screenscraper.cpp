@@ -28,6 +28,7 @@
 #include "nowide/cstdio.hpp"
 
 #include <cstdlib>
+#include <charconv>
 
 #include <cstring>
 #include <iostream>
@@ -507,21 +508,12 @@ int get_screenscraper_sysid( const std::string &emulator_name )
 	return 75; // Default to generic arcade if unknown
 }
 
-std::string get_ss_game_search_url( const std::string &game_name,
-	const std::string &username,
-	const std::string &password,
-	int systemeid )
+std::string get_ss_request_url( const std::string &endpoint,
+	const std::string &username, const std::string &password )
 {
 	std::string url = SSHOSTNAME;
-	url += "/jeuInfos.php?devid=" + SS_DEV_ID + "&devpassword=" + SS_DEV_PASSWORD;
+	url += endpoint + "?devid=" + SS_DEV_ID + "&devpassword=" + SS_DEV_PASSWORD;
 	url += "&softname=attractplus";
-	url += "&output=xml";
-	url += "&systemeid=";
-	url += std::to_string( systemeid );
-	url += "&romnom=";
-	url += url_encode( game_name );
-	url += "&langue=en";  // Force English
-
 	if ( !username.empty() && !password.empty() )
 	{
 		url += "&ssid=";
@@ -529,6 +521,22 @@ std::string get_ss_game_search_url( const std::string &game_name,
 		url += "&sspassword=";
 		url += url_encode( password );
 	}
+
+	return url;
+}
+
+std::string get_ss_game_search_url( const std::string &game_name,
+	const std::string &username,
+	const std::string &password,
+	int systemeid )
+{
+	std::string url = get_ss_request_url( "/jeuInfos.php", username, password );
+	url += "&output=xml";
+	url += "&systemeid=";
+	url += std::to_string( systemeid );
+	url += "&romnom=";
+	url += url_encode( game_name );
+	url += "&langue=en";  // Force English
 
 	return url;
 }
@@ -760,6 +768,42 @@ void download_media( FeNetQueue &q, const std::string &url,
 }
 
 } // namespace
+
+std::string FeSettings::screenscraper_artwork_url( const std::string &reference, const std::string &label ) const
+{
+	const auto separator = reference.find( ':' );
+	if ( separator == std::string::npos ) return {};
+	const char *split = reference.data() + separator;
+	const char *end = reference.data() + reference.size();
+	int system_id = 0, game_id = 0;
+	const auto platform = std::from_chars( reference.data(), split, system_id );
+	const auto region_separator = reference.find( ':', separator + 1 );
+	const char *game_end = region_separator == std::string::npos ? end : reference.data() + region_separator;
+	const auto game = std::from_chars( split + 1, game_end, game_id );
+	const std::string region = game_end == end ? "wor" : std::string( game_end + 1, end );
+	if ( region.empty() || region.size() > 8 || region.find_first_not_of( "abcdefghijklmnopqrstuvwxyz0123456789" ) != std::string::npos )
+		return {};
+	if ( platform.ec != std::errc() || platform.ptr != split || game.ec != std::errc()
+		|| game.ptr != game_end || system_id <= 0 || game_id <= 0 ) return {};
+	const char *media = nullptr;
+	if ( label == "snap" ) media = "ss";
+	else if ( label == "wheel" ) media = "wheel";
+	else if ( label == "flyer" ) media = "box-2D";
+	else if ( label == "marquee" ) media = "marquee";
+	else if ( label == "fanart" ) media = "fanart";
+	else return {};
+	std::string url = get_ss_request_url( "/mediaJeu.php",
+		get_info( FeSettings::ScreenScraperUser ), get_info( FeSettings::ScreenScraperPass ) );
+	url += "&systemeid=" + std::to_string( system_id );
+	url += "&jeuid=" + std::to_string( game_id );
+	std::string selector = media;
+	if ( label == "wheel" || label == "snap" )
+		selector += "(wor)";
+	else if ( label == "flyer" )
+		selector += "(" + region + ")";
+	url += "&media=" + url_encode( selector );
+	return url;
+}
 
 bool FeSettings::screenscraper_scraper( FeImporterContext &c )
 {
@@ -1019,6 +1063,11 @@ bool FeSettings::screenscraper_scraper( FeImporterContext &c )
 }
 
 #else
+
+std::string FeSettings::screenscraper_artwork_url( const std::string &, const std::string & ) const
+{
+	return {};
+}
 
 bool FeSettings::screenscraper_scraper( FeImporterContext &c )
 {
