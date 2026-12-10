@@ -324,7 +324,9 @@ void FeText::update_font_size()
 		const unsigned int base = 1u << static_cast<unsigned int>( std::clamp(
 			std::floor( std::log2( m_pixel_charsize * m_scale_factor )), 0.f, 10.f ));
 		m_raster_size = std::max( 1u, base / 4 );
-		while ( m_raster_size < base * 4 && desired > m_raster_size )
+		// Use a fixed raster limit so the initial text size doesn't cap later growth.
+		constexpr unsigned int max_raster_size = 4096;
+		while ( m_raster_size < max_raster_size && desired > m_raster_size )
 			m_raster_size *= 2;
 		scale *= desired / m_raster_size;
 	}
