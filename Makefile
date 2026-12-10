@@ -216,6 +216,9 @@ _OBJ =\
 	fe_resource_cache.o \
 	fe_shader.o \
 	fe_font.o \
+	fe_font_stroke.o \
+	clipper.engine.o \
+	clipper.offset.o \
 	fe_overlay.o \
 	fe_window.o \
 	tp.o \
@@ -582,6 +585,15 @@ $(OBJ_DIR)/%.res: $(SRC_DIR)/%.rc | $(OBJ_DIR)
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp $(DEP) $(RES) $(RES_LANGUAGE_FILE) | $(OBJ_DIR)
 	$(CC_MSG)
 	$(SILENT)$(CXX) -c -o $@ $< $(CFLAGS) $(FE_FLAGS)
+
+CLIPPER_DIR = $(EXTLIBS_DIR)/clipper2
+CLIPPER_HEADERS = $(wildcard $(CLIPPER_DIR)/include/clipper2/*.h)
+$(OBJ_DIR)/fe_font.o $(OBJ_DIR)/fe_font_stroke.o: $(SRC_DIR)/fe_font_stroke.hpp
+$(OBJ_DIR)/fe_font_stroke.o: $(CLIPPER_HEADERS)
+$(OBJ_DIR)/fe_font_stroke.o: private CFLAGS += -I$(CLIPPER_DIR)/include
+$(OBJ_DIR)/clipper.%.o: $(CLIPPER_DIR)/src/clipper.%.cpp $(CLIPPER_HEADERS) | $(OBJ_DIR)
+	$(CC_MSG)
+	$(SILENT)$(CXX) -c -o $@ $< $(CFLAGS) -I$(CLIPPER_DIR)/include
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.mm $(DEP) | $(OBJ_DIR)
 	$(CC_MSG)
