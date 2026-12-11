@@ -4110,6 +4110,7 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 	if ( entry.gpu_texture &&
 		( entry.texture_info.width != texture_info.width ||
 			entry.texture_info.height != texture_info.height ||
+			entry.texture_info.format != texture_info.format ||
 			entry.texture_info.type != texture_info.type ||
 			entry.texture_info.usage != texture_info.usage ||
 			entry.texture_info.num_levels != texture_info.num_levels ) )
@@ -4121,6 +4122,7 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 		{
 			if ( it->last_seen_frame + 2 >= m_frame.frame_number ||
 				it->texture_info.width != texture_info.width || it->texture_info.height != texture_info.height ||
+				it->texture_info.format != texture_info.format ||
 				it->texture_info.type != texture_info.type || it->texture_info.usage != texture_info.usage ||
 				it->texture_info.num_levels != texture_info.num_levels )
 				continue;
