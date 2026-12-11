@@ -95,6 +95,8 @@ void addGlyphQuad(
 	const FeGlyph &glyph,
 	float italicShear )
 {
+	if ( glyph.textureRect.size.x <= 0 || glyph.textureRect.size.y <= 0 ) return;
+
 	const Vec2f padding( 1.f, 1.f );
 
 	const Vec2f p1( glyph.bounds.position.x - padding.x, glyph.bounds.position.y - padding.y );
@@ -505,10 +507,10 @@ const std::vector<FeRenderVertex> &FeJustifyText::getOutlineGeometry() const
 
 
 ////////////////////////////////////////////////////////////
-const FeFont::TexturePageId* FeJustifyText::getTexturePageId() const
+const FeFont::TexturePageId* FeJustifyText::getTexturePageId( bool rgba ) const
 {
     ensureGeometryUpdate();
-    return m_font->getTexturePageId(m_characterSize);
+    return m_font->getTexturePageId(m_characterSize, rgba);
 }
 
 

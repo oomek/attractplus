@@ -1,4 +1,5 @@
 #include "fe_font.hpp"
+#include "fe_font_stroke.hpp"
 #include "fe_file.hpp"
 #include "fe_base.hpp"
 
@@ -72,32 +73,17 @@ FeFont::Row::Row( unsigned int row_top, unsigned int row_height )
 }
 
 FeFont::Page::Page( bool smooth, const FeFont *owner, unsigned int size )
-	: width( 128 ),
+	: texture_id{ owner, size, false },
+	  rgba_texture_id{ owner, size, true },
+	  width( 128 ),
 	  height( 128 ),
 	  nextRow( 3 ),
 	  version( 1 )
 {
-	texture_id.font = owner;
-	texture_id.character_size = size;
-
-	pixels.resize( static_cast<std::size_t>( width ) * static_cast<std::size_t>( height ) * 4, 0 );
-	for ( std::size_t i = 0; i < pixels.size(); i += 4 )
-	{
-		pixels[ i + 0 ] = 255;
-		pixels[ i + 1 ] = 255;
-		pixels[ i + 2 ] = 255;
-		pixels[ i + 3 ] = 0;
-	}
-
+	pixels.resize( static_cast<std::size_t>( width ) * height, 0 );
 	for ( unsigned int y = 0; y < 2; ++y )
 		for ( unsigned int x = 0; x < 2; ++x )
-		{
-			const std::size_t index = static_cast<std::size_t>( x + y * width ) * 4;
-			pixels[ index + 0 ] = 255;
-			pixels[ index + 1 ] = 255;
-			pixels[ index + 2 ] = 255;
-			pixels[ index + 3 ] = 255;
-		}
+			pixels[ x + y * width ] = 255;
 }
 
 FeFont::FeFont()
@@ -322,9 +308,10 @@ float FeFont::getUnderlineThickness( unsigned int characterSize ) const
 	return 0.0f;
 }
 
-const FeFont::TexturePageId *FeFont::getTexturePageId( unsigned int characterSize ) const
+const FeFont::TexturePageId *FeFont::getTexturePageId( unsigned int characterSize, bool rgba ) const
 {
-	return &loadPage( characterSize ).texture_id;
+	const Page &page = loadPage( characterSize );
+	return rgba ? &page.rgba_texture_id : &page.texture_id;
 }
 
 std::uint64_t FeFont::getTextureVersion( unsigned int characterSize ) const
@@ -343,25 +330,35 @@ bool FeFont::getTextureSize( unsigned int characterSize, unsigned int &width, un
 bool FeFont::copyTexturePixels( unsigned int characterSize, std::vector<unsigned char> &pixels, unsigned int &width, unsigned int &height ) const
 {
 	const Page &page = loadPage( characterSize );
-	width = page.width;
-	height = page.height;
-	pixels = page.pixels;
-	return true;
+	pixels.resize( page.pixels.size() * 4 );
+	return copyTexturePixelsTo( characterSize, pixels.data(), pixels.size(), width, height );
 }
 
-bool FeFont::copyTexturePixelsTo( unsigned int characterSize, void *pixels, std::size_t pixel_count, unsigned int &width, unsigned int &height ) const
+bool FeFont::copyTexturePixelsTo( unsigned int characterSize, void *pixels, std::size_t byte_count, unsigned int &width, unsigned int &height, bool rgba ) const
 {
 	const Page &page = loadPage( characterSize );
 	width = page.width;
 	height = page.height;
 
-	const std::size_t required = static_cast<std::size_t>( width ) * static_cast<std::size_t>( height ) * 4;
+	const std::size_t count = page.pixels.size();
+	const std::size_t required = count * ( rgba ? 4 : 1 );
 	if ( !pixels )
 		return true;
-	if ( pixel_count < required )
+	if ( byte_count < required )
 		return false;
 
-	std::memcpy( pixels, page.pixels.data(), required );
+	if ( rgba )
+	{
+		// Script shaders sample white RGB with glyph coverage in alpha.
+		auto *output = static_cast<std::uint8_t *>( pixels );
+		for ( std::size_t i = 0; i < count; ++i, output += 4 )
+		{
+			output[0] = output[1] = output[2] = 255;
+			output[3] = page.pixels[i];
+		}
+	}
+	else
+		std::memcpy( pixels, page.pixels.data(), required );
 	return true;
 }
 
@@ -427,15 +424,17 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 
 	const FT_Pos weight = m_hinted ? 1 << 6 : static_cast<FT_Pos>( characterSize * 64.f / 30.f );
 	const bool outline = ( glyph_desc->format == FT_GLYPH_FORMAT_OUTLINE );
+	StrokeMask mask;
 	if ( outline )
 	{
+		auto *outline_glyph = reinterpret_cast<FT_OutlineGlyph>( glyph_desc );
 		if ( bold )
-		{
-			FT_OutlineGlyph outline_glyph = reinterpret_cast<FT_OutlineGlyph>( glyph_desc );
 			FT_Outline_Embolden( &outline_glyph->outline, weight );
-		}
 
-		if ( outlineThickness != 0 )
+		if ( outlineThickness > 1.5f )
+			mask = make_stroke_mask( glyph_desc->library, outline_glyph->outline, outlineThickness );
+
+		if ( outlineThickness != 0 && mask.pixels.empty() )
 		{
 			FT_Stroker stroker = m_fontHandles->stroker;
 			FT_Stroker_Set(
@@ -448,9 +447,26 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 		}
 	}
 
-	FT_Glyph_To_Bitmap( &glyph_desc, FT_RENDER_MODE_NORMAL, nullptr, 1 );
-	FT_BitmapGlyph bitmap_glyph = reinterpret_cast<FT_BitmapGlyph>( glyph_desc );
-	FT_Bitmap &bitmap = bitmap_glyph->bitmap;
+	FT_Bitmap mask_bitmap{};
+	FT_BitmapGlyph bitmap_glyph = nullptr;
+	if ( mask.pixels.empty() )
+	{
+		if ( FT_Glyph_To_Bitmap( &glyph_desc, FT_RENDER_MODE_NORMAL, nullptr, 1 ) )
+		{
+			FT_Done_Glyph( glyph_desc );
+			return glyph;
+		}
+		bitmap_glyph = reinterpret_cast<FT_BitmapGlyph>( glyph_desc );
+	}
+	else
+	{
+		mask_bitmap.width = mask_bitmap.pitch = mask.width;
+		mask_bitmap.rows = mask.height;
+		mask_bitmap.buffer = mask.pixels.data();
+		mask_bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+		mask_bitmap.num_grays = 256;
+	}
+	FT_Bitmap &bitmap = bitmap_glyph ? bitmap_glyph->bitmap : mask_bitmap;
 
 	if ( !outline )
 	{
@@ -461,7 +477,7 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 			FeLog() << "Failed to outline glyph (no fallback available)" << std::endl;
 	}
 
-	glyph.advance = static_cast<float>( bitmap_glyph->root.advance.x >> 16 );
+	glyph.advance = static_cast<float>( glyph_desc->advance.x >> 16 );
 	if ( !m_hinted )
 		glyph.advance = static_cast<float>( face->glyph->linearHoriAdvance ) / 65536.f;
 	if ( bold )
@@ -478,6 +494,11 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 
 		Page &page = loadPage( characterSize );
 		const IntRect glyph_rect = findGlyphRect( page, size );
+		if ( glyph_rect.size.x <= 0 || glyph_rect.size.y <= 0 )
+		{
+			FT_Done_Glyph( glyph_desc );
+			return glyph;
+		}
 		glyph.textureRect.position = {
 			glyph_rect.position.x + static_cast<int>( padding ),
 			glyph_rect.position.y + static_cast<int>( padding )
@@ -488,22 +509,15 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 		};
 
 		glyph.bounds.position = {
-			static_cast<float>( bitmap_glyph->left ),
-			static_cast<float>( -bitmap_glyph->top )
+			static_cast<float>( bitmap_glyph ? bitmap_glyph->left : mask.left ),
+			-static_cast<float>( bitmap_glyph ? bitmap_glyph->top : mask.top )
 		};
 		glyph.bounds.size = {
 			static_cast<float>( bitmap.width ),
 			static_cast<float>( bitmap.rows )
 		};
 
-		m_pixelBuffer.resize( static_cast<std::size_t>( size.x ) * static_cast<std::size_t>( size.y ) * 4 );
-		for ( std::size_t i = 0; i < m_pixelBuffer.size(); i += 4 )
-		{
-			m_pixelBuffer[ i + 0 ] = 255;
-			m_pixelBuffer[ i + 1 ] = 255;
-			m_pixelBuffer[ i + 2 ] = 255;
-			m_pixelBuffer[ i + 3 ] = 0;
-		}
+		m_pixelBuffer.assign( static_cast<std::size_t>( size.x ) * size.y, 0 );
 
 		const std::uint8_t *src = bitmap.buffer;
 		if ( bitmap.pixel_mode == FT_PIXEL_MODE_MONO )
@@ -513,7 +527,7 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 				for ( unsigned int x = padding; x < size.x - padding; ++x )
 				{
 					const std::size_t index = static_cast<std::size_t>( x + y * size.x );
-					m_pixelBuffer[ index * 4 + 3 ] =
+					m_pixelBuffer[ index ] =
 						( ( src[ ( x - padding ) / 8 ] ) & ( 1 << ( 7 - ( ( x - padding ) % 8 ) ) ) ) ? 255 : 0;
 				}
 				src += bitmap.pitch;
@@ -526,7 +540,7 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 				for ( unsigned int x = padding; x < size.x - padding; ++x )
 				{
 					const std::size_t index = static_cast<std::size_t>( x + y * size.x );
-					m_pixelBuffer[ index * 4 + 3 ] = src[ x - padding ];
+					m_pixelBuffer[ index ] = src[ x - padding ];
 				}
 				src += bitmap.pitch;
 			}
@@ -540,9 +554,9 @@ FeGlyph FeFont::loadGlyph( char32_t codePoint, unsigned int characterSize, bool 
 			static_cast<unsigned int>( glyph.textureRect.size.y + static_cast<int>( padding * 2 ) ) );
 		for ( unsigned int row = 0; row < update_size.y; ++row )
 		{
-			const std::size_t src_offset = static_cast<std::size_t>( row ) * update_size.x * 4;
-			const std::size_t dst_offset = ( static_cast<std::size_t>( dest.y + row ) * page.width + dest.x ) * 4;
-			std::memcpy( &page.pixels[ dst_offset ], &m_pixelBuffer[ src_offset ], static_cast<std::size_t>( update_size.x ) * 4 );
+			const std::size_t src_offset = static_cast<std::size_t>( row ) * update_size.x;
+			const std::size_t dst_offset = static_cast<std::size_t>( dest.y + row ) * page.width + dest.x;
+			std::memcpy( &page.pixels[ dst_offset ], &m_pixelBuffer[ src_offset ], update_size.x );
 		}
 		markPageDirty( page );
 	}
@@ -583,13 +597,13 @@ IntRect FeFont::findGlyphRect( Page &page, Vec2u size ) const
 				if ( !resizePage( page, page.width * 2, page.height * 2 ) )
 				{
 					FeLog() << "Failed to create new page texture" << std::endl;
-					return IntRect( 0, 0, 2, 2 );
+					return {};
 				}
 			}
 			else
 			{
 				FeLog() << "Failed to add a new character to the font: the maximum texture size has been reached" << std::endl;
-				return IntRect( 0, 0, 2, 2 );
+				return {};
 			}
 		}
 
@@ -645,20 +659,13 @@ bool FeFont::setCurrentSize( unsigned int characterSize ) const
 
 bool FeFont::resizePage( Page &page, unsigned int width, unsigned int height ) const
 {
-	std::vector<std::uint8_t> new_pixels( static_cast<std::size_t>( width ) * static_cast<std::size_t>( height ) * 4, 0 );
-	for ( std::size_t i = 0; i < new_pixels.size(); i += 4 )
-	{
-		new_pixels[ i + 0 ] = 255;
-		new_pixels[ i + 1 ] = 255;
-		new_pixels[ i + 2 ] = 255;
-		new_pixels[ i + 3 ] = 0;
-	}
+	std::vector<std::uint8_t> new_pixels( static_cast<std::size_t>( width ) * height, 0 );
 
 	for ( unsigned int y = 0; y < page.height; ++y )
 	{
-		const std::size_t src_offset = static_cast<std::size_t>( y ) * page.width * 4;
-		const std::size_t dst_offset = static_cast<std::size_t>( y ) * width * 4;
-		std::memcpy( &new_pixels[ dst_offset ], &page.pixels[ src_offset ], static_cast<std::size_t>( page.width ) * 4 );
+		const std::size_t src_offset = static_cast<std::size_t>( y ) * page.width;
+		const std::size_t dst_offset = static_cast<std::size_t>( y ) * width;
+		std::memcpy( &new_pixels[ dst_offset ], &page.pixels[ src_offset ], page.width );
 	}
 
 	page.width = width;

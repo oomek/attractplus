@@ -116,7 +116,7 @@ public:
 	[[nodiscard]] FloatRect getGlobalBounds() const;
 	[[nodiscard]] const std::vector<FeRenderVertex> &getFillGeometry() const;
 	[[nodiscard]] const std::vector<FeRenderVertex> &getOutlineGeometry() const;
-	[[nodiscard]] const FeFont::TexturePageId *getTexturePageId() const;
+	[[nodiscard]] const FeFont::TexturePageId *getTexturePageId( bool rgba ) const;
 	[[nodiscard]] Vec2u getTextureSize() const;
 	[[nodiscard]] std::uint64_t getTextureVersion() const;
 	[[nodiscard]] Vec2f transformPoint( const Vec2f &point ) const;

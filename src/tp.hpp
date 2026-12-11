@@ -123,7 +123,8 @@ public:
 
 	int getActualWidth(); // return the width of the actual text
 	int getActualHeight(); // return the height of the actual text
-	void append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z ) const;
+	void append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z, bool rgba = false ) const;
+	void append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z, bool rgba, float outline ) const;
 
 private:
 	Vec2f m_bg_position;

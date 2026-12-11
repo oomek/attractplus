@@ -895,7 +895,7 @@ void FeListBox::build_render_geometry( std::vector<FeRenderGeometry> &geometry )
 {
 	const std::size_t begin = geometry.size();
 	for ( const FeTextPrimitive &text : m_texts )
-		text.append_render_geometry( geometry, get_z() );
+		text.append_render_geometry( geometry, get_z(), get_shader() != nullptr );
 	if ( get_shader() )
 	{
 		for ( std::size_t i = begin; i < geometry.size(); ++i )

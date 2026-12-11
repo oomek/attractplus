@@ -905,6 +905,12 @@ float fe_mask_coverage()
 			"}\n";
 	}
 
+	bool uses_font_coverage( const FeRenderGeometry &image )
+	{
+		return image.texture_source_type == FeRenderTextureSourceFontPage && image.texture_id &&
+			!static_cast<const FeFont::TexturePageId *>( image.texture_id )->rgba;
+	}
+
 	std::string build_builtin_passthrough_fragment_shader()
 	{
 		return
@@ -1613,6 +1619,23 @@ FeSdl3GpuContext::~FeSdl3GpuContext()
 
 void FeSdl3GpuContext::submit_frame( FeRenderFrame frame )
 {
+	// Later text can grow an atlas that earlier text in this frame also uses.
+	auto update_font_pages = []( std::vector<FeRenderGeometry> &geometry )
+	{
+		for ( auto &image : geometry )
+		{
+			if ( image.texture_source_type != FeRenderTextureSourceFontPage || !image.texture_id ) continue;
+			const auto *page = static_cast<const FeFont::TexturePageId *>( image.texture_id );
+			unsigned int width, height;
+			if ( !page->font->getTextureSize( page->character_size, width, height ) ) continue;
+			image.texture_width = width;
+			image.texture_height = height;
+			image.texture_content_version = page->font->getTextureVersion( page->character_size );
+		}
+	};
+	update_font_pages( frame.images );
+	for ( auto &surface : frame.surfaces ) update_font_pages( surface.geometry );
+
 	m_frame = std::move( frame );
 	m_has_submitted_frame = true;
 	m_prepared_images.clear();
@@ -2212,7 +2235,7 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 		if ( image.letterbox && !image.mask_enabled && !ensure_white_texture() ) continue;
 		if ( !prepared.object_pbr && image.custom_shader )
 			prepared.custom_shader = get_custom_shader_entry( image );
-		if ( !prepared.object_pbr && ( image.uses_mask_shader() || !image.clips.empty() ) && !prepared.custom_shader )
+		if ( !prepared.object_pbr && ( image.uses_mask_shader() || !image.clips.empty() || uses_font_coverage( image ) ) && !prepared.custom_shader )
 			prepared.custom_shader = get_mask_shader_entry( image );
 		else if ( !prepared.object_pbr && !image.custom_shader && image.cutout_mode != 0 )
 			prepared.custom_shader = get_builtin_blend_shader_entry( image.blend_mode, image );
@@ -2226,7 +2249,8 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 				image.blend_mode == FeBlend::InvertRGB ) )
 			prepared.builtin_shader = get_fast_builtin_shader_entry( image.blend_mode );
 
-		if ( !image.clips.empty() && !( prepared.object_pbr ? prepared.pbr_custom_shader != nullptr : prepared.custom_shader != nullptr ) ) continue;
+		if ( ( !image.clips.empty() || uses_font_coverage( image ) ) &&
+			!( prepared.object_pbr ? prepared.pbr_custom_shader != nullptr : prepared.custom_shader != nullptr ) ) continue;
 		if ( image.geometry_kind == FeRenderGeometryObjectPbr && image.has_external_vertices() )
 		{
 			prepared.external_vertices = image.external_vertices;
@@ -4044,7 +4068,8 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 	else
 		return false;
 
-	const std::uint64_t byte_count = static_cast<std::uint64_t>( source_width ) * source_height * 4;
+	const bool font_coverage = direct_font_page && !direct_font_page->rgba;
+	const std::uint64_t byte_count = static_cast<std::uint64_t>( source_width ) * source_height * ( font_coverage ? 1 : 4 );
 	if ( byte_count == 0 || byte_count > std::numeric_limits<Uint32>::max() )
 		return false;
 	const Uint32 upload_size = static_cast<Uint32>( byte_count );
@@ -4069,7 +4094,7 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 
 	SDL_GPUTextureCreateInfo texture_info = {};
 	texture_info.type = entry.cube_map ? SDL_GPU_TEXTURETYPE_CUBE : SDL_GPU_TEXTURETYPE_2D;
-	texture_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+	texture_info.format = font_coverage ? SDL_GPU_TEXTUREFORMAT_R8_UNORM : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 	texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
 	if ( entry.mipmapped )
 		texture_info.usage |= SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
@@ -4085,6 +4110,7 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 	if ( entry.gpu_texture &&
 		( entry.texture_info.width != texture_info.width ||
 			entry.texture_info.height != texture_info.height ||
+			entry.texture_info.format != texture_info.format ||
 			entry.texture_info.type != texture_info.type ||
 			entry.texture_info.usage != texture_info.usage ||
 			entry.texture_info.num_levels != texture_info.num_levels ) )
@@ -4096,6 +4122,7 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 		{
 			if ( it->last_seen_frame + 2 >= m_frame.frame_number ||
 				it->texture_info.width != texture_info.width || it->texture_info.height != texture_info.height ||
+				it->texture_info.format != texture_info.format ||
 				it->texture_info.type != texture_info.type || it->texture_info.usage != texture_info.usage ||
 				it->texture_info.num_levels != texture_info.num_levels )
 				continue;
@@ -4225,7 +4252,8 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 	{
 		unsigned int copied_width = 0;
 		unsigned int copied_height = 0;
-		if ( !direct_font_page->font->copyTexturePixelsTo( direct_font_page->character_size, mapped, upload_size, copied_width, copied_height ) ||
+		if ( !direct_font_page->font->copyTexturePixelsTo( direct_font_page->character_size, mapped, upload_size,
+			copied_width, copied_height, direct_font_page->rgba ) ||
 			( copied_width != source_width ) ||
 			( copied_height != source_height ) )
 		{
@@ -5158,6 +5186,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_mask_shader_entry( co
 	if ( !m_device || !m_mask_vertex_shader ) return nullptr;
 	const std::string key = "__mask_builtin_" + std::to_string( clamp_blend_mode( image.blend_mode ) )
 		+ ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
+		+ ( uses_font_coverage( image ) ? "|font" : "" )
 		+ "|clip" + std::to_string( image.clips.size() );
 	auto &entry = m_custom_shaders[key];
 	if ( !entry.fragment_shader && !entry.compile_failed )
@@ -5603,7 +5632,7 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 		}
 	}
 
-	if ( !image.shader && ( image.uses_mask_shader() || !image.clips.empty() ) && image.cutout_mode == 0 &&
+	if ( !image.shader && ( image.uses_mask_shader() || !image.clips.empty() || uses_font_coverage( image ) ) && image.cutout_mode == 0 &&
 		( image.blend_mode == FeBlend::Alpha || image.blend_mode == FeBlend::Premultiplied ) )
 	{
 		if ( !image.uses_mask_shader() )
@@ -6091,8 +6120,16 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	shader << "layout(set = 3, binding = 0, std140) uniform CustomFragmentUniforms\n";
 	shader << "{\n\tvec4 values[" << FE_MAX_CUSTOM_SHADER_UNIFORMS << "];\n";
 	shader << "\tvec4 supplied[" << FE_MAX_CUSTOM_SHADER_UNIFORMS / 4 << "];\n} custom_ubo;\n\n";
-	shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv )\n{\n\treturn texture( sampler_value, uv );\n}\n\n";
-	shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv, float bias )\n{\n\treturn texture( sampler_value, uv, bias );\n}\n\n";
+	if ( uses_font_coverage( image ) )
+	{
+		shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv )\n{\n\treturn vec4( 1.0, 1.0, 1.0, texture( sampler_value, uv ).r );\n}\n\n";
+		shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv, float bias )\n{\n\treturn vec4( 1.0, 1.0, 1.0, texture( sampler_value, uv, bias ).r );\n}\n\n";
+	}
+	else
+	{
+		shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv )\n{\n\treturn texture( sampler_value, uv );\n}\n\n";
+		shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv, float bias )\n{\n\treturn texture( sampler_value, uv, bias );\n}\n\n";
+	}
 
 	for ( const CustomSamplerBinding &sampler : samplers )
 	{
@@ -6165,7 +6202,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader(
 
 	if ( !image.shader )
 	{
-		if ( !image.uses_mask_shader() && image.cutout_mode == 0 && image.clips.empty() ) return false;
+		if ( !image.uses_mask_shader() && image.cutout_mode == 0 && image.clips.empty() && !uses_font_coverage( image ) ) return false;
 		const char *raw_source = FeBlend::get_default_shader_source( image.blend_mode );
 		if ( !raw_source ) raw_source = FeBlend::get_default_shader_source( FeBlend::Alpha );
 		return build_custom_fragment_shader_from_source( image, "image-mask", raw_source, source_code, uniforms, samplers );
@@ -7025,7 +7062,8 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 			samplers[0].texture = image.gpu_texture;
 			samplers[0].sampler = get_image_sampler( image.texture_smooth, image.texture_repeated, image.texture_mipmap, image.geometry->texture_aniso,
 				image.geometry->texture_source_type == FeRenderTextureSourceFontPage );
-			SDL_GPUGraphicsPipeline *prepass = m_alpha_prepass_pipeline;
+			SDL_GPUGraphicsPipeline *prepass = uses_font_coverage( *image.geometry )
+				? image.custom_shader->mask_prepass_pipeline : m_alpha_prepass_pipeline;
 			if ( image.geometry->uses_mask_shader() )
 			{
 				if ( !image.custom_shader || !image.custom_shader->mask_prepass_pipeline ) continue;

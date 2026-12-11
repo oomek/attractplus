@@ -367,7 +367,6 @@ Vec2f FeTextPrimitive::setString(
 	// Calculate the number of lines we can fit in our RectShape
 	//
 	const FeFont *font = getFont();
-	const FeGlyph *glyph = &font->getGlyph( L'X', m_texts[0].getCharacterSize(), m_texts[0].getStyle() & FeJustifyText::Bold );
 	float glyphSize = getGlyphSize();
 	FloatRect rectSize( m_bg_position.x, m_bg_position.y, m_bg_size.x, m_bg_size.y );
 	float spacing = getLineSpacingFactored( font, m_texts[0].getCharacterSize() * m_texts[0].getScale().y );
@@ -585,7 +584,7 @@ namespace
 		const Vec2u texture_size,
 		bool texture_smooth,
 		std::uint64_t texture_version,
-		float z )
+		float z, float outline_adjustment = 0.f )
 	{
 		if ( vertices.empty() )
 			return;
@@ -606,9 +605,18 @@ namespace
 		drawable.texture_content_version = texture_version;
 		drawable.vertices.reserve( vertices.size() );
 
-		for ( const FeRenderVertex &source : vertices )
+		for ( std::size_t i = 0; i < vertices.size(); ++i )
 		{
-			const Vec2f position = text.transformPoint( Vec2f( source.x, source.y ) );
+			const FeRenderVertex &source = vertices[i];
+			Vec2f point( source.x, source.y );
+			if ( outline_adjustment != 0.f )
+			{
+				// The glyph and decoration quads are TL, TR, BL, BL, TR, BR.
+				const std::size_t corner = i % 6;
+				point.x += ( corner == 0 || corner == 2 || corner == 3 ) ? -outline_adjustment : outline_adjustment;
+				point.y += ( corner == 0 || corner == 1 || corner == 4 ) ? -outline_adjustment : outline_adjustment;
+			}
+			const Vec2f position = text.transformPoint( point );
 
 			FeRenderVertex vertex = {};
 			vertex.x = position.x;
@@ -627,7 +635,12 @@ namespace
 	}
 }
 
-void FeTextPrimitive::append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z ) const
+void FeTextPrimitive::append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z, bool rgba ) const
+{
+	append_render_geometry( geometry, z, rgba, 0.f );
+}
+
+void FeTextPrimitive::append_render_geometry( std::vector<FeRenderGeometry> &geometry, float z, bool rgba, float outline ) const
 {
 	if ( m_needs_pos_set )
 		set_positions();
@@ -708,11 +721,12 @@ void FeTextPrimitive::append_render_geometry( std::vector<FeRenderGeometry> &geo
 
 	for ( const FeJustifyText &text : m_texts )
 	{
-		const FeFont::TexturePageId *texture = text.getTexturePageId();
+		const FeFont::TexturePageId *texture = text.getTexturePageId( rgba );
 		const Vec2u texture_size = text.getTextureSize();
 		const bool texture_smooth = text.getFont().isSmooth();
 		const std::uint64_t texture_version = text.getTextureVersion();
-		append_render_vertices( geometry, text.getOutlineGeometry(), text, texture, texture_size, texture_smooth, texture_version, z );
+		const float adjustment = ( outline > 0.f && m_outline > 0.f ) ? ( outline - m_outline ) / text.getScale().x : 0.f;
+		append_render_vertices( geometry, text.getOutlineGeometry(), text, texture, texture_size, texture_smooth, texture_version, z, adjustment );
 		append_render_vertices( geometry, text.getFillGeometry(), text, texture, texture_size, texture_smooth, texture_version, z );
 	}
 }
