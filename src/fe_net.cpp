@@ -90,7 +90,8 @@ const FeNetTask &FeNetTask::operator=( const FeNetTask &o )
 	return *this;
 }
 
-bool FeNetTask::do_task( long *code, long timeout, std::size_t max_http_bytes, const std::atomic<bool> *cancelled )
+bool FeNetTask::do_task( long *code, long timeout, std::size_t max_http_bytes,
+	const std::atomic<bool> *cancelled, TransferProgress *progress )
 {
 	const char *UA_VALUE = "Attract-Mode-Plus/3.x";
 
@@ -123,14 +124,25 @@ bool FeNetTask::do_task( long *code, long timeout, std::size_t max_http_bytes, c
 	curl_easy_setopt( curl_handle, CURLOPT_FAILONERROR, 1L );
 
 	curl_easy_setopt( curl_handle, CURLOPT_URL, m_url.c_str() );
-	if ( cancelled )
+	struct TransferControl
+	{
+		const std::atomic<bool> *cancelled;
+		TransferProgress *progress;
+	} transfer{ cancelled, progress };
+	if ( cancelled || progress )
 	{
 		curl_easy_setopt( curl_handle, CURLOPT_NOSIGNAL, 1L );
 		curl_easy_setopt( curl_handle, CURLOPT_NOPROGRESS, 0L );
-		curl_easy_setopt( curl_handle, CURLOPT_XFERINFODATA, cancelled );
+		curl_easy_setopt( curl_handle, CURLOPT_XFERINFODATA, &transfer );
 		curl_easy_setopt( curl_handle, CURLOPT_XFERINFOFUNCTION,
-			+[]( void *data, curl_off_t, curl_off_t, curl_off_t, curl_off_t ) -> int {
-				return static_cast<const std::atomic<bool> *>( data )->load() ? 1 : 0;
+			+[]( void *data, curl_off_t total, curl_off_t received, curl_off_t, curl_off_t ) -> int {
+				const auto &control = *static_cast<const TransferControl *>( data );
+				if ( control.progress )
+				{
+					control.progress->total.store( total > 0 ? total : 0 );
+					control.progress->received.store( received > 0 ? received : 0 );
+				}
+				return control.cancelled && control.cancelled->load() ? 1 : 0;
 			} );
 	}
 

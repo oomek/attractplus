@@ -25,6 +25,7 @@
 
 #include <mutex>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 #include <deque>
 #include <queue>
@@ -60,8 +61,13 @@ public:
 
 	FeNetTask();
 
+	struct TransferProgress
+	{
+		std::atomic<std::uint64_t> received{ 0 }, total{ 0 };
+	};
+
 	bool do_task( long *code = NULL, long timeout = 0, std::size_t max_http_bytes = 0,
-		const std::atomic<bool> *cancelled = nullptr );
+		const std::atomic<bool> *cancelled = nullptr, TransferProgress *progress = nullptr );
 
 	// this function consumes the task's result, so it will no longer be
 	// available for future calls to this function...

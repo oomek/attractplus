@@ -534,6 +534,15 @@ void FeListBox::update_text_metrics()
 	}
 }
 
+Color FeListBox::custom_row_color( Color color, int row ) const
+{
+	const int index = row + m_list_start_offset;
+	if ( m_has_custom_list && index >= 0 && index < static_cast<int>( m_custom_dimmed.size() )
+		&& m_custom_dimmed[index] )
+		color.a = color.a * m_custom_dim_alpha / 255;
+	return color;
+}
+
 void FeListBox::update_styles()
 {
 	Color color = m_base_text.getColor();
@@ -547,7 +556,7 @@ void FeListBox::update_styles()
 	{
 		if ( i == m_selected_row )
 		{
-			m_texts[i].setColor( m_selColour );
+			m_texts[i].setColor( custom_row_color( m_selColour, i ) );
 			m_texts[i].setBgColor( m_selBg );
 			m_texts[i].setOutlineColor( m_selOutlineColour );
 			m_texts[i].setOutlineThickness( selOutlineThickness );
@@ -555,7 +564,7 @@ void FeListBox::update_styles()
 			continue;
 		}
 
-		m_texts[i].setColor( color );
+		m_texts[i].setColor( custom_row_color( color, i ) );
 		m_texts[i].setBgColor( bgColor );
 		m_texts[i].setOutlineColor( outlineColour );
 		m_texts[i].setOutlineThickness( outlineThickness );
@@ -572,7 +581,7 @@ void FeListBox::setColor( Color c )
 
 	for ( int i=0; i < getRowCount(); i++ )
 		if ( i != m_selected_row )
-			m_texts[i].setColor( c );
+			m_texts[i].setColor( custom_row_color( c, i ) );
 
 	if ( m_scripted )
 		FePresent::script_flag_redraw();
@@ -585,7 +594,7 @@ void FeListBox::setSelColor( Color c )
 
 	m_selColour = c;
 	FeTextPrimitive *sel;
-	if ( getSelectedText( sel ) ) sel->setColor( m_selColour );
+	if ( getSelectedText( sel ) ) sel->setColor( custom_row_color( m_selColour, m_selected_row ) );
 
 	if ( m_scripted )
 		FePresent::script_flag_redraw();
@@ -653,10 +662,13 @@ void FeListBox::setCustomSelection( const int index )
 // Set a custom list
 // - List may be empty if user provides empty list, or no display filters
 //
-void FeListBox::setCustomText( const int index, const std::vector<std::string> &list )
+void FeListBox::setCustomText( const int index, const std::vector<std::string> &list,
+	const std::vector<bool> &dimmed, int dim_alpha )
 {
 	m_has_custom_list = true;
 	m_custom_list = list;
+	m_custom_dimmed = dimmed;
+	m_custom_dim_alpha = dim_alpha;
 	m_custom_sel = list.empty() ? -1 : index;
 	refresh_list();
 }
@@ -669,6 +681,7 @@ void FeListBox::removeCustomText()
 {
 	m_has_custom_list = false;
 	m_custom_list = std::vector<std::string>();
+	m_custom_dimmed.clear();
 	m_custom_sel = -1;
 }
 

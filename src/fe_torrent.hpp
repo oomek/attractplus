@@ -23,7 +23,9 @@
 #ifndef FE_TORRENT_HPP
 #define FE_TORRENT_HPP
 
+#include <functional>
 #include <memory>
+#include <string>
 
 class FeSettings;
 
@@ -38,10 +40,12 @@ class FeTorrent
 	std::unique_ptr<Impl> m_impl;
 
 public:
-	explicit FeTorrent( FeSettings &settings );
+	explicit FeTorrent( FeSettings &settings, std::function<bool( const std::string & )> confirm_install = {} );
+	explicit FeTorrent( const std::string &user_dir, std::function<bool( const std::string & )> confirm_install );
 	~FeTorrent();
+	void refresh_emulators();
 
-	void bind( Sqrat::Table &torrent );
+	void bind( Sqrat::Table &torrent, bool local = false );
 	void tick();
 };
 

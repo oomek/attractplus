@@ -23,6 +23,7 @@
 #ifndef FE_ZIP_HPP
 #define FE_ZIP_HPP
 
+#include <limits>
 #include <string>
 #include <vector>
 #include "fe_input_stream.hpp"
@@ -31,7 +32,8 @@ typedef void *(*FE_ZIP_ALLOC_CALLBACK) ( size_t );
 bool fe_zip_open_to_buff(
 	const char *archive,
 	const char *filename,
-	std::vector< char > &buff );
+	std::vector< char > &buff,
+	size_t max_size = std::numeric_limits<size_t>::max() );
 
 bool fe_zip_get_dir(
 	const char *archive,

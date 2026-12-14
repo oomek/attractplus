@@ -355,6 +355,8 @@ int main(int argc, char *argv[])
 			int old_mode = feSettings.get_window_mode();
 			int old_aa = feSettings.get_antialiasing();
 			int old_multimon = feSettings.get_multimon();
+			const bool in_displays_menu = feSettings.get_current_display_index() == -1
+				&& feSettings.has_custom_displays_menu();
 
 			if ( feOverlay.config_dialog( -1, FeInputMap::Configure, feVM.wizzard_menu() ) )
 			{
@@ -374,9 +376,10 @@ int main(int argc, char *argv[])
 					feVM.init_monitors();
 				}
 
-				// Settings have changed, reload the display
+				// Creating a display can change the current index while Configure is open.
+				const int display_index = in_displays_menu ? -1 : feSettings.get_current_display_index();
 				feSettings.set_display( feSettings.has_custom_displays_menu()
-					? feSettings.get_current_display_index()
+					? display_index
 					: feSettings.get_selected_display_index() // in case config has removed custom display
 				);
 				feVM.load_layout();
@@ -1375,7 +1378,7 @@ int main(int argc, char *argv[])
 			// begin drawing
 			window.clear();
 			if ( const auto *wizzard = feVM.wizzard_menu() )
-				feOverlay.draw_status_text( wizzard->artwork_progress() );
+				feOverlay.draw_status_text( wizzard->status_text() );
 			window.display();
 			redraw=false;
 		}

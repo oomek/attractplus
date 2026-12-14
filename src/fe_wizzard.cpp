@@ -49,6 +49,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <filesystem>
 #include <future>
 #include <map>
@@ -67,9 +70,8 @@ namespace
 {
 	constexpr std::size_t wizzard_max_bytes = 1024 * 1024;
 
-	bool read_wizzard_index( const FeSettings &settings, rapidjson::Document &index )
+	bool read_wizzard_index( const std::string &path, rapidjson::Document &index )
 	{
-		const auto path = settings.get_user_dir() + FE_CFG_SUBDIR + "wizzard.json";
 		std::error_code error;
 		if ( !std::filesystem::exists( std::filesystem::u8path( path ), error ) )
 		{
@@ -83,7 +85,12 @@ namespace
 		return !input.bad() && !index.HasParseError() && index.IsObject();
 	}
 
-	void push_wizzard_json( HSQUIRRELVM vm, const rapidjson::Value &value, int depth = 0 )
+	bool read_wizzard_index( const FeSettings &settings, rapidjson::Document &index )
+	{
+		return read_wizzard_index( settings.get_user_dir() + FE_CFG_SUBDIR + "wizzard.json", index );
+	}
+
+	void push_wizzard_json( HSQUIRRELVM vm, const rapidjson::Value &value, int depth = 0, bool scalars = false )
 	{
 		if ( depth < 16 && value.IsObject() )
 		{
@@ -91,7 +98,7 @@ namespace
 			for ( auto member = value.MemberBegin(); member != value.MemberEnd(); ++member )
 			{
 				sq_pushstring( vm, member->name.GetString(), member->name.GetStringLength() );
-				push_wizzard_json( vm, member->value, depth + 1 );
+				push_wizzard_json( vm, member->value, depth + 1, scalars );
 				sq_newslot( vm, -3, SQFalse );
 			}
 		}
@@ -100,18 +107,24 @@ namespace
 			sq_newarray( vm, 0 );
 			for ( const auto &entry : value.GetArray() )
 			{
-				push_wizzard_json( vm, entry, depth + 1 );
+				push_wizzard_json( vm, entry, depth + 1, scalars );
 				sq_arrayappend( vm, -2 );
 			}
 		}
 		else if ( value.IsString() )
 			sq_pushstring( vm, value.GetString(), value.GetStringLength() );
+		else if ( scalars && value.IsBool() )
+			sq_pushbool( vm, value.GetBool() );
+		else if ( scalars && value.IsInt64() )
+			sq_pushinteger( vm, static_cast<SQInteger>( value.GetInt64() ) );
+		else if ( scalars && value.IsDouble() )
+			sq_pushfloat( vm, static_cast<SQFloat>( value.GetDouble() ) );
 		else
 			sq_pushnull( vm );
 	}
 
 	bool read_wizzard_json( const Sqrat::Object &object, rapidjson::Value &value,
-		rapidjson::Document::AllocatorType &allocator, int depth = 0 )
+		rapidjson::Document::AllocatorType &allocator, int depth = 0, bool scalars = false )
 	{
 		if ( depth >= 16 ) return false;
 		if ( object.GetType() == OT_STRING )
@@ -119,6 +132,17 @@ namespace
 			const auto text = object.Cast<std::string>();
 			value.SetString( text.data(), text.size(), allocator );
 			return true;
+		}
+		if ( scalars )
+		{
+			switch ( object.GetType() )
+			{
+			case OT_NULL: value.SetNull(); return true;
+			case OT_BOOL: value.SetBool( object.Cast<bool>() ); return true;
+			case OT_INTEGER: value.SetInt64( object.Cast<SQInteger>() ); return true;
+			case OT_FLOAT: value.SetDouble( object.Cast<SQFloat>() ); return true;
+			default: break;
+			}
 		}
 		if ( object.GetType() != OT_TABLE && object.GetType() != OT_ARRAY ) return false;
 		if ( object.GetType() == OT_TABLE ) value.SetObject();
@@ -128,7 +152,7 @@ namespace
 		{
 			rapidjson::Value child;
 			const auto vm = object.GetVM();
-			if ( !read_wizzard_json( Sqrat::Object( entry.getValue(), vm ), child, allocator, depth + 1 ) )
+			if ( !read_wizzard_json( Sqrat::Object( entry.getValue(), vm ), child, allocator, depth + 1, scalars ) )
 				return false;
 			if ( value.IsArray() )
 				value.PushBack( child, allocator );
@@ -228,6 +252,8 @@ namespace
 
 class FeWizzard final : public FeWizzardMenu
 {
+	enum class MenuAction { Default, Root, Stay };
+
 	class Menu : public FeBaseConfigMenu
 	{
 		struct Item
@@ -242,6 +268,7 @@ class FeWizzard final : public FeWizzardMenu
 		std::string m_title;
 		std::vector<Item> m_items;
 		Sqrat::Object m_source;
+		Sqrat::Object m_on_back;
 		int m_depth;
 
 	public:
@@ -261,6 +288,9 @@ class FeWizzard final : public FeWizzardMenu
 				const auto action = entry.GetSlot( "action" );
 				const auto children = entry.GetSlot( "items" );
 				const auto selected = entry.GetSlot( "selected" );
+				const auto on_back = entry.GetSlot( "on_back" );
+				if ( !on_back.IsNull() && ( children.IsNull() ||
+					( on_back.GetType() != OT_CLOSURE && on_back.GetType() != OT_NATIVECLOSURE ) ) ) return false;
 				if ( label.GetType() != OT_STRING || ( !action.IsNull() && !children.IsNull() ) ) return false;
 
 				Item item;
@@ -279,6 +309,7 @@ class FeWizzard final : public FeWizzardMenu
 						&& children.GetType() != OT_NATIVECLOSURE ) return false;
 					item.submenu = std::make_unique<Menu>( m_wizzard, item.label, m_depth + 1 );
 					item.submenu->set_source( children );
+					item.submenu->m_on_back = on_back;
 				}
 				m_items.push_back( std::move( item ) );
 			}
@@ -301,19 +332,28 @@ class FeWizzard final : public FeWizzardMenu
 				[]( const Item &item ) { return item.selected.has_value(); } );
 			ctx.set_style( has_pills ? FeConfigContext::EditList : FeConfigContext::SelectionList, m_title );
 			for ( const auto &item : m_items )
-				ctx.add_opt( item.submenu || !item.action.IsNull() ? Opt::MENU : Opt::INFO, item.label, item.selected
-					? std::string( *item.selected ? FE_YES_ICON : FE_NO_ICON ) : std::string() );
+			{
+				auto *option = ctx.add_opt( item.submenu || !item.action.IsNull() ? Opt::MENU : Opt::INFO, item.label,
+					item.selected ? std::string( *item.selected ? FE_YES_ICON : FE_NO_ICON ) : std::string() );
+				option->value_read_only = item.submenu && item.selected.has_value();
+			}
 			FeBaseConfigMenu::get_options( ctx );
 		}
 
 		bool on_option_select( FeConfigContext &ctx, FeBaseConfigMenu *&submenu ) override
 		{
+			if ( ctx.curr_opt().type == Opt::DEFAULTEXIT && !m_on_back.IsNull() )
+			{
+				const auto result = m_wizzard.run_action( m_on_back, std::nullopt );
+				ctx.return_to_wizzard = result == MenuAction::Root;
+				return result != MenuAction::Stay;
+			}
 			if ( ctx.curr_opt().type != Opt::MENU ) return true;
 			auto &item = m_items[ctx.curr_sel];
 			if ( item.submenu ) submenu = item.submenu.get();
 			else
 			{
-				ctx.return_to_wizzard = m_wizzard.run_action( item.action, item.selected );
+				ctx.return_to_wizzard = m_wizzard.run_action( item.action, item.selected ) == MenuAction::Root;
 				ctx.update_req = item.selected.has_value();
 			}
 			return true;
@@ -326,6 +366,7 @@ class FeWizzard final : public FeWizzardMenu
 	FeWindow &m_window;
 	FeSettings &m_settings;
 	const std::string m_name;
+	const bool m_local;
 	struct SignalHandler
 	{
 		Sqrat::Object environment;
@@ -341,12 +382,262 @@ class FeWizzard final : public FeWizzardMenu
 	bool m_cancelled = false;
 	bool m_progress_active = false;
 	std::string m_progress_title, m_progress_detail;
+	std::string m_status_text;
+	bool m_status_changed = false;
 	int m_progress_percent = 0;
 	Menu m_menu;
 
-	FeTorrent m_torrent{ m_settings };
+	bool confirm_firmware( const std::string &destination )
+	{
+		if ( !m_local || m_progress_active || !m_window.isOpen() ) return false;
+		const int selection = m_overlay.common_list_dialog(
+			"Install verified firmware?\nRequested by: " + m_name + "\n" + destination,
+			{ "Install", "Cancel" }, 1, 1 );
+		m_overlay.clear_menu_command();
+		if ( selection == FeOverlay::ExitToDesktop ) m_window.close();
+		return selection == 0;
+	}
 
-	bool show_progress()
+	FeTorrent m_torrent{ m_settings, [this]( const std::string &destination ) {
+		return confirm_firmware( destination );
+	} };
+
+	struct WorkerMessage
+	{
+		SQInteger id = 0;
+		std::string name;
+		rapidjson::Document data;
+	};
+	std::mutex m_worker_mutex;
+	std::condition_variable m_worker_wake;
+	std::deque<WorkerMessage> m_worker_messages;
+	std::map<std::string, std::string> m_worker_status;
+	std::thread m_worker;
+	std::atomic<bool> m_worker_stop{ false };
+	bool m_worker_failed = false;
+	SQInteger m_worker_next = 1;
+	SQInteger m_worker_active = 0;
+	std::atomic<SQInteger> m_worker_cancel{ 0 };
+	std::optional<bool> m_worker_approval;
+	std::string m_worker_confirmation;
+
+	static SQInteger worker_post( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *name = nullptr;
+		HSQOBJECT data;
+		if ( sq_gettop( vm ) != 3 || SQ_FAILED( sq_getstring( vm, 2, &name ) )
+			|| SQ_FAILED( sq_getstackobj( vm, 3, &data ) ) )
+			return sq_throwerror( vm, "worker_post requires a command and its arguments" );
+		try
+		{
+			WorkerMessage message;
+			message.name = name;
+			if ( message.name.size() > 64 || !read_wizzard_json( Sqrat::Object( data, vm ),
+				message.data, message.data.GetAllocator(), 0, true ) )
+				return sq_throwerror( vm, "Invalid Wizzard worker message" );
+			SQInteger id;
+			{
+				std::lock_guard<std::mutex> lock( self.m_worker_mutex );
+				if ( self.m_worker_failed || !self.m_worker.joinable() )
+					return sq_throwerror( vm, "Wizzard worker is unavailable" );
+				if ( self.m_worker_messages.size() >= 8 ) return sq_throwerror( vm, "Wizzard worker mailbox is full" );
+				id = message.id = self.m_worker_next++;
+				self.m_worker_messages.push_back( std::move( message ) );
+			}
+			self.m_worker_wake.notify_one();
+			sq_pushinteger( vm, id );
+			return 1;
+		}
+		catch ( const std::exception &e ) { return sq_throwerror( vm, e.what() ); }
+	}
+
+	static SQInteger worker_status( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *key = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &key ) ) )
+			return sq_throwerror( vm, "worker_status requires a status name" );
+		std::string status;
+		{
+			std::lock_guard<std::mutex> lock( self.m_worker_mutex );
+			if ( std::strcmp( key, "error" ) == 0 && self.m_worker_failed ) status = "Background task failed (see AM+ log)";
+			else if ( std::strcmp( key, "confirmation" ) == 0 ) status = self.m_worker_confirmation;
+			else if ( std::strcmp( key, "pending" ) == 0 ) status = ( self.m_worker_active || !self.m_worker_messages.empty() ) ? "1" : "";
+			else
+			{
+				const auto entry = self.m_worker_status.find( key );
+				if ( entry != self.m_worker_status.end() ) status = entry->second;
+			}
+		}
+		sq_pushstring( vm, status.data(), status.size() );
+		return 1;
+	}
+
+	static SQInteger worker_update( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *key = nullptr, *value = nullptr;
+		if ( sq_gettop( vm ) != 3 || SQ_FAILED( sq_getstring( vm, 2, &key ) )
+			|| SQ_FAILED( sq_getstring( vm, 3, &value ) ) || sq_getsize( vm, 2 ) > 64 || sq_getsize( vm, 3 ) > 1024 )
+			return sq_throwerror( vm, "worker_update requires a short name and text" );
+		std::lock_guard<std::mutex> lock( self.m_worker_mutex );
+		if ( self.m_worker_status.size() >= 32 && !self.m_worker_status.count( key ) )
+			return sq_throwerror( vm, "Wizzard worker status is full" );
+		self.m_worker_status[key] = value;
+		return 0;
+	}
+
+	static SQInteger worker_cancel( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		SQInteger id;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) || id <= 0 )
+			return sq_throwerror( vm, "worker_cancel requires a request ID" );
+		{
+			std::lock_guard<std::mutex> lock( self.m_worker_mutex );
+			self.m_worker_cancel.store( id );
+		}
+		self.m_worker_wake.notify_one();
+		return 0;
+	}
+
+	static SQInteger worker_cancelled( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		SQInteger id;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) || id <= 0 )
+			return sq_throwerror( vm, "worker_cancelled requires a request ID" );
+		sq_pushbool( vm, self.m_worker_stop.load() || self.m_worker_cancel.load() == id );
+		return 1;
+	}
+
+	static SQInteger worker_confirm( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		std::string destination;
+		{
+			std::lock_guard<std::mutex> lock( self.m_worker_mutex );
+			destination = self.m_worker_confirmation;
+		}
+		if ( destination.empty() ) return 0;
+		const bool approved = self.confirm_firmware( destination );
+		{
+			std::lock_guard<std::mutex> lock( self.m_worker_mutex );
+			if ( !self.m_worker_confirmation.empty() ) self.m_worker_approval = approved;
+		}
+		self.m_worker_wake.notify_one();
+		return 0;
+	}
+
+	static SQInteger worker_wait( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		std::unique_lock<std::mutex> lock( self.m_worker_mutex );
+		if ( !self.m_worker_stop.load() )
+			self.m_worker_wake.wait_for( lock, std::chrono::milliseconds( 20 ) );
+		sq_pushinteger( vm, static_cast<SQInteger>( self.m_clock.getElapsedTime().asMilliseconds() ) );
+		return 1;
+	}
+
+	void run_worker( const std::string &script, const std::string &filename,
+		const std::string &user_dir )
+	{
+		try
+		{
+			std::unique_ptr<SQVM, decltype( &sq_close )> owner( sq_open( 1024 ), sq_close );
+			const auto vm = owner.get();
+			if ( !vm ) throw std::runtime_error( "Could not create Wizzard worker VM" );
+			sq_setforeignptr( vm, this );
+			sq_setprintfunc( vm, fe_sq_print, fe_sq_print );
+			sqstd_seterrorhandlers( vm );
+			sq_pushroottable( vm );
+			sqstd_register_bloblib( vm );
+			sqstd_register_mathlib( vm );
+			sqstd_register_stringlib( vm );
+			sq_pop( vm, 1 );
+			FeTorrent torrent_backend( user_dir, [this]( const std::string &destination ) {
+				std::unique_lock<std::mutex> lock( m_worker_mutex );
+				m_worker_confirmation = destination;
+				m_worker_approval.reset();
+				m_worker_wake.wait( lock, [this] {
+					return m_worker_stop.load() || m_worker_approval.has_value() ||
+						m_worker_cancel.load() == m_worker_active;
+				} );
+				m_worker_confirmation.clear();
+				return !m_worker_stop.load() && m_worker_cancel.load() != m_worker_active &&
+					m_worker_approval.value_or( false );
+			} );
+
+			Sqrat::RootTable root( vm );
+			Sqrat::Table fe( vm ), wizzard( vm ), torrent( vm );
+			wizzard.SetValue( "worker_context", true );
+			wizzard.SquirrelFunc( "worker_update", &worker_update );
+			wizzard.SquirrelFunc( "worker_cancelled", &worker_cancelled );
+			wizzard.SquirrelFunc( "worker_wait", &worker_wait );
+			wizzard.SquirrelFunc( "open_import_scan", &open_import_scan );
+			wizzard.SquirrelFunc( "take_import_scan", &take_import_scan );
+			wizzard.SquirrelFunc( "close_import_scan", &close_import_scan );
+			torrent_backend.bind( torrent, m_local );
+			wizzard.Bind( "torrent", torrent );
+			fe.Bind( "wizzard", wizzard );
+			fe.Func( "log", &FeVM::print_to_console );
+			root.Bind( "fe", fe );
+			if ( SQ_FAILED( sq_compilebuffer( vm, script.data(), script.size(), filename.c_str(), SQTrue ) ) )
+				throw std::runtime_error( "Could not compile Wizzard worker" );
+			sq_pushroottable( vm );
+			if ( SQ_FAILED( sq_call( vm, 1, SQFalse, SQTrue ) ) )
+				throw std::runtime_error( "Could not initialize Wizzard worker" );
+			sq_pop( vm, 1 );
+
+			const auto handler = root.GetSlot( "wizzard_worker" );
+			while ( !m_worker_stop.load() )
+			{
+				WorkerMessage message;
+				{
+					std::unique_lock<std::mutex> lock( m_worker_mutex );
+					m_worker_wake.wait_for( lock, std::chrono::milliseconds( 8 ), [this] {
+						return m_worker_stop.load() || !m_worker_messages.empty();
+					} );
+					if ( m_worker_stop.load() ) break;
+					if ( !m_worker_messages.empty() )
+					{
+						message = std::move( m_worker_messages.front() );
+						m_worker_messages.pop_front();
+						m_worker_active = message.id;
+					}
+				}
+				if ( message.id ) torrent_backend.refresh_emulators();
+				torrent_backend.tick();
+				sq_pushobject( vm, handler.GetObject() );
+				sq_pushroottable( vm );
+				sq_pushinteger( vm, static_cast<SQInteger>( m_clock.getElapsedTime().asMilliseconds() ) );
+				sq_pushinteger( vm, message.id );
+				sq_pushstring( vm, message.name.data(), message.name.size() );
+				push_wizzard_json( vm, message.data, 0, true );
+				if ( SQ_FAILED( sq_call( vm, 5, SQFalse, SQTrue ) ) )
+					throw std::runtime_error( "Wizzard worker callback failed" );
+				sq_pop( vm, 1 );
+				if ( message.id )
+				{
+					std::lock_guard<std::mutex> lock( m_worker_mutex );
+					m_worker_active = 0;
+				}
+			}
+		}
+		catch ( const std::exception &e )
+		{
+			FeLog() << "Wizzard worker error in " << m_name << ": " << e.what() << std::endl;
+			std::lock_guard<std::mutex> lock( m_worker_mutex );
+			m_worker_failed = true;
+			m_worker_active = 0;
+			m_worker_messages.clear();
+			m_worker_status.clear();
+			m_worker_confirmation.clear();
+		}
+	}
+
+	bool show_progress( const std::string &status = {} )
 	{
 		while ( const auto event = m_window.pollEvent() )
 		{
@@ -373,7 +664,7 @@ class FeWizzard final : public FeWizzardMenu
 				title += "\n";
 			title += std::to_string( m_progress_percent ) + "%";
 		}
-		m_overlay.splash_message( title, m_progress_detail );
+		m_overlay.splash_message( title, status.empty() ? m_progress_detail : m_progress_detail + "  " + status );
 		return true;
 	}
 
@@ -435,6 +726,20 @@ class FeWizzard final : public FeWizzardMenu
 			self.m_progress_active ? -1 : 0, 100 ) );
 		sq_pushbool( vm, self.m_progress_active ? !self.m_cancelled : self.show_progress() );
 		return 1;
+	}
+
+	static SQInteger set_status_text( HSQUIRRELVM vm )
+	{
+		FeWizzard &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *text = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &text ) ) )
+			return sq_throwerror( vm, "set_status_text requires a string" );
+		if ( self.m_status_text != text )
+		{
+			self.m_status_text = text;
+			self.m_status_changed = true;
+		}
+		return 0;
 	}
 
 	static SQInteger run_progress( HSQUIRRELVM vm )
@@ -506,18 +811,43 @@ class FeWizzard final : public FeWizzardMenu
 		if ( self.m_cancelled ) return sq_throwerror( vm, "Cancelled" );
 
 		std::atomic<bool> cancelled{ false };
+		FeNetTask::TransferProgress progress;
 		FeNetTask task( url, 0 );
-		auto pending = std::async( std::launch::async, [&task, &cancelled] {
-			return task.do_task( nullptr, 60, 64 * 1024 * 1024, &cancelled );
+		const auto started = std::chrono::steady_clock::now();
+		long http_code = 0;
+		auto pending = std::async( std::launch::async, [&task, &cancelled, &progress, &http_code] {
+			return task.do_task( &http_code, 180, 64 * 1024 * 1024, &cancelled, &progress );
 		} );
 		while ( pending.wait_for( std::chrono::milliseconds( 60 ) ) != std::future_status::ready )
-			if ( !self.show_progress() ) cancelled = true;
+		{
+			const auto received = progress.received.load();
+			const auto total = progress.total.load();
+			std::string status;
+			if ( !received )
+			{
+				const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::steady_clock::now() - started ).count();
+				status = "Waiting for response (" + std::to_string( elapsed ) + " s)";
+			}
+			else if ( total && received <= total )
+				status = std::to_string( received * 100 / total ) + "% received";
+			else
+				status = std::to_string( received / 1024 ) + " KiB received";
+
+			if ( !self.show_progress( status ) ) cancelled = true;
+		}
 		const bool success = pending.get();
 		if ( self.m_cancelled ) return sq_throwerror( vm, "Cancelled" );
-		if ( !success ) return sq_throwerror( vm, "Could not read the listing" );
 		int id;
 		std::string text;
 		task.grab_result( id, text );
+		if ( !success )
+		{
+			std::string error = "Could not read the listing";
+			if ( http_code ) error += " (HTTP " + std::to_string( http_code ) + ")";
+			else if ( !text.empty() ) error += ": " + text;
+			return sq_throwerror( vm, error.c_str() );
+		}
 		sq_pushstring( vm, text.data(), text.size() );
 		return 1;
 #else
@@ -745,6 +1075,9 @@ class FeWizzard final : public FeWizzardMenu
 	static SQInteger get_selection( HSQUIRRELVM vm )
 	{
 		FeWizzard &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		SQBool launch_details = SQFalse;
+		if ( sq_gettop( vm ) == 2 ) sq_getbool( vm, 2, &launch_details );
+		const bool include_launch = self.m_local && launch_details;
 		FeSettings &settings = self.m_settings;
 		const FeRomInfo *rom = settings.get_current_display_index() >= 0
 			&& settings.get_present_state() == FeSettings::Layout_Showing
@@ -767,6 +1100,14 @@ class FeWizzard final : public FeWizzardMenu
 		result.SetValue( "opens_clone_group", settings.selection_opens_clone_group() );
 
 		const FeEmulatorInfo *emu = emulator.empty() ? nullptr : settings.get_emulator( emulator );
+		if ( emu && include_launch )
+		{
+			const auto &executable = settings.get_game_extra( FeSettings::Executable );
+			const auto &args = settings.get_game_extra( FeSettings::Arguments );
+			result.SetValue( "executable", clean_path( executable.empty() ? emu->get_info( FeEmulatorInfo::Executable ) : executable ) );
+			result.SetValue( "args", args.empty() ? emu->get_info( FeEmulatorInfo::Command ) : args );
+			result.SetValue( "workdir", clean_path( emu->get_info( FeEmulatorInfo::Working_dir ) ) );
+		}
 		if ( emu && !name.empty() && !emu->get_paths().empty() && !emu->get_extensions().empty() )
 		{
 			bool available = false;
@@ -778,7 +1119,11 @@ class FeWizzard final : public FeWizzardMenu
 				for ( const std::string &extension : emu->get_extensions() )
 				{
 					available = extension == FE_DIR_TOKEN ? directory_exists( base ) : file_exists( base + extension );
-					if ( available ) break;
+					if ( available )
+					{
+						if ( include_launch ) result.SetValue( "rom_path", extension == FE_DIR_TOKEN ? base : base + extension );
+						break;
+					}
 				}
 				if ( available ) break;
 			}
@@ -787,6 +1132,44 @@ class FeWizzard final : public FeWizzardMenu
 
 		sq_pushobject( vm, result.GetObject() );
 		return 1;
+	}
+
+	static SQInteger read_config( HSQUIRRELVM vm )
+	{
+		namespace fs = std::filesystem;
+		const SQChar *filename = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &filename ) )
+			|| !wizzard_line( std::string( filename, sq_getsize( vm, 2 ) ) ) )
+			return sq_throwerror( vm, "read_config requires a configuration filename" );
+		try
+		{
+			const auto path = fs::u8path( filename );
+			const auto extension = lowercase( path.extension().u8string() );
+			if ( !path.is_absolute() || ( extension != ".cfg" && extension != ".opt" ) )
+				throw std::runtime_error( "Expected an absolute .cfg or .opt configuration filename" );
+			const auto file = FeUtil::extended_path( path );
+			std::error_code error;
+			const auto status = fs::symlink_status( file, error );
+			if ( status.type() == fs::file_type::not_found && ( !error || error == std::errc::no_such_file_or_directory ) )
+			{
+				sq_pushnull( vm );
+				return 1;
+			}
+			if ( !FeUtil::plain_file( file ) ) throw std::runtime_error( "Invalid configuration file: " + path.u8string() );
+			constexpr int limit = 1024 * 1024;
+			nowide::ifstream input( file.u8string(), std::ios::binary );
+			std::string text( limit + 1, '\0' );
+			input.read( text.data(), text.size() );
+			text.resize( input.gcount() );
+			if ( !input.eof() || input.bad() || text.size() > limit || text.find( '\0' ) != std::string::npos )
+				throw std::runtime_error( "Could not read configuration file: " + path.u8string() );
+			sq_pushstring( vm, text.data(), text.size() );
+			return 1;
+		}
+		catch ( const std::exception &error )
+		{
+			return sq_throwerror( vm, error.what() );
+		}
 	}
 
 	static SQInteger get_imports( HSQUIRRELVM vm )
@@ -876,6 +1259,112 @@ class FeWizzard final : public FeWizzardMenu
 		if ( name ) sq_pushnull( vm );
 		else sq_newarray( vm, 0 );
 		return 1;
+	}
+
+	struct ImportScan
+	{
+		rapidjson::Document index;
+		const rapidjson::Value *rows = nullptr;
+		rapidjson::SizeType offset = 0;
+	};
+
+	struct ImportReader
+	{
+		std::future<std::unique_ptr<ImportScan>> load;
+		std::unique_ptr<ImportScan> scan;
+	};
+	ImportReader m_frontend_reader, m_worker_reader;
+	std::string m_index_path;
+
+	ImportReader &import_reader( HSQUIRRELVM vm )
+	{
+		return vm == m_vm.get() ? m_frontend_reader : m_worker_reader;
+	}
+
+	static SQInteger open_import_scan( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		auto &reader = self.import_reader( vm );
+		const SQChar *id = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &id ) ) || !wizzard_id( id ) )
+			return sq_throwerror( vm, "open_import_scan requires a system ID" );
+		try
+		{
+			if ( reader.load.valid() )
+			{
+				if ( reader.load.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready )
+					return sq_throwerror( vm, "The previous import scan is still closing" );
+				reader.load = {};
+			}
+			reader.scan.reset();
+			const std::string path = self.m_index_path;
+			reader.load = std::async( std::launch::async, [path, system = std::string( id )] {
+				auto scan = std::make_unique<ImportScan>();
+				if ( !read_wizzard_index( path, scan->index ) )
+					throw std::runtime_error( "Could not read user/config/wizzard.json" );
+				const auto entry = scan->index.FindMember( system.c_str() );
+				if ( entry != scan->index.MemberEnd() && entry->value.IsObject() )
+				{
+					const auto rows = entry->value.FindMember( "rows" );
+					if ( rows != entry->value.MemberEnd() && rows->value.IsArray() ) scan->rows = &rows->value;
+				}
+				return scan;
+			} );
+			return 0;
+		}
+		catch ( const std::exception &e ) { return sq_throwerror( vm, e.what() ); }
+	}
+
+	static SQInteger take_import_scan( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		auto &reader = self.import_reader( vm );
+		SQInteger limit;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &limit ) ) || limit < 1 || limit > 64 )
+			return sq_throwerror( vm, "take_import_scan requires a page size from 1 to 64" );
+		try
+		{
+			if ( reader.load.valid() )
+			{
+				if ( reader.load.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready )
+				{
+					sq_pushnull( vm );
+					return 1;
+				}
+				reader.scan = reader.load.get();
+			}
+			if ( !reader.scan ) return sq_throwerror( vm, "No import scan is open" );
+
+			auto &scan = *reader.scan;
+			const auto total = scan.rows ? scan.rows->Size() : 0;
+			const auto end = std::min( total, scan.offset + static_cast<rapidjson::SizeType>( limit ) );
+			sq_newtable( vm );
+			sq_pushstring( vm, "total", -1 );
+			sq_pushinteger( vm, total );
+			sq_newslot( vm, -3, SQFalse );
+			sq_pushstring( vm, "rows", -1 );
+			sq_newarray( vm, 0 );
+			for ( ; scan.offset < end; ++scan.offset )
+			{
+				push_wizzard_json( vm, ( *scan.rows )[scan.offset], 3 );
+				sq_arrayappend( vm, -2 );
+			}
+			sq_newslot( vm, -3, SQFalse );
+			return 1;
+		}
+		catch ( const std::exception &e ) { return sq_throwerror( vm, e.what() ); }
+	}
+
+	static SQInteger close_import_scan( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		auto &reader = self.import_reader( vm );
+		reader.scan.reset();
+		// Do not destroy an unfinished std::async future on the frame thread.
+		if ( reader.load.valid() &&
+			reader.load.wait_for( std::chrono::seconds( 0 ) ) == std::future_status::ready )
+			reader.load = {};
+		return 0;
 	}
 
 	static SQInteger save_system( HSQUIRRELVM vm )
@@ -1571,7 +2060,7 @@ class FeWizzard final : public FeWizzardMenu
 		return items;
 	}
 
-	bool run_action( const Sqrat::Object &action, std::optional<bool> selected )
+	MenuAction run_action( const Sqrat::Object &action, std::optional<bool> selected )
 	{
 		HSQUIRRELVM vm = m_vm.get();
 		const auto top = sq_gettop( vm );
@@ -1582,36 +2071,46 @@ class FeWizzard final : public FeWizzardMenu
 		sq_pushobject( vm, action.GetObject() );
 		sq_pushroottable( vm );
 		if ( selected ) sq_pushbool( vm, !*selected );
-		bool root = false;
+		MenuAction result = MenuAction::Default;
 		if ( SQ_FAILED( sq_call( vm, selected ? 2 : 1, SQTrue, SQTrue ) ) )
 			FeLog() << "Wizzard action error in " << m_name << ": " << Sqrat::LastErrorString( vm ) << std::endl;
 		else
 		{
-			const SQChar *result = nullptr;
-			root = sq_gettype( vm, -1 ) == OT_STRING && SQ_SUCCEEDED( sq_getstring( vm, -1, &result ) )
-				&& std::strcmp( result, "root" ) == 0;
+			const SQChar *value = nullptr;
+			if ( sq_gettype( vm, -1 ) == OT_STRING && SQ_SUCCEEDED( sq_getstring( vm, -1, &value ) ) )
+			{
+				if ( std::strcmp( value, "root" ) == 0 ) result = MenuAction::Root;
+				else if ( std::strcmp( value, "stay" ) == 0 ) result = MenuAction::Stay;
+			}
 		}
 		sq_settop( vm, top );
 		m_allow_dialog = false;
 		m_running_action = false;
-		return root;
+		return result;
 	}
 
 public:
-	FeWizzard( FeOverlay &overlay, FeWindow &window, FeSettings &settings, const std::string &name )
-		: m_overlay( overlay ), m_window( window ), m_settings( settings ), m_name( name ),
+	FeWizzard( FeOverlay &overlay, FeWindow &window, FeSettings &settings, const std::string &name, bool local )
+		: m_overlay( overlay ), m_window( window ), m_settings( settings ), m_name( name ), m_local( local ),
 			m_menu( *this, name ) {}
 
 	const std::string &name() const override { return m_name; }
 	~FeWizzard() override
 	{
+		{
+			std::lock_guard<std::mutex> lock( m_worker_mutex );
+			m_worker_stop.store( true );
+		}
+		m_worker_wake.notify_one();
+		if ( m_worker.joinable() ) m_worker.join();
 #ifdef USE_LIBCURL
 		m_artwork_cancel->store( true );
 #endif
 	}
 
-	std::string artwork_progress() const override
+	std::string status_text() const override
 	{
+		if ( !m_status_text.empty() ) return m_status_text;
 #ifdef USE_LIBCURL
 		if ( m_artwork_done < m_artwork_total )
 			return "Artwork: " + std::to_string( m_artwork_done ) + "/" + std::to_string( m_artwork_total );
@@ -1642,13 +2141,22 @@ public:
 		overlay.SquirrelFunc( "list_dialog", &list_dialog );
 		fe.Bind( "overlay", overlay );
 		Sqrat::Table wizzard( vm );
+		wizzard.SquirrelFunc( "worker_post", &worker_post );
+		wizzard.SquirrelFunc( "worker_status", &worker_status );
+		wizzard.SquirrelFunc( "worker_cancel", &worker_cancel );
+		wizzard.SquirrelFunc( "worker_confirm", &worker_confirm );
+		m_index_path = settings.get_user_dir() + FE_CFG_SUBDIR + "wizzard.json";
 		wizzard.SquirrelFunc( "progress", &progress );
+		wizzard.SquirrelFunc( "set_status_text", &set_status_text );
 		wizzard.SquirrelFunc( "run_progress", &run_progress );
 		wizzard.SquirrelFunc( "get_text", &get_text );
 		wizzard.SquirrelFunc( "queue_artwork", &queue_artwork );
 		wizzard.SquirrelFunc( "get_imports", &get_imports );
 		wizzard.SquirrelFunc( "get_import_summary", &get_import_summary );
 		wizzard.SquirrelFunc( "get_import_rows", &get_import_rows );
+		wizzard.SquirrelFunc( "open_import_scan", &open_import_scan );
+		wizzard.SquirrelFunc( "take_import_scan", &take_import_scan );
+		wizzard.SquirrelFunc( "close_import_scan", &close_import_scan );
 		wizzard.SquirrelFunc( "save_system", &save_system );
 		wizzard.SquirrelFunc( "remove_system", &remove_system );
 		wizzard.SetValue( "full_system_removal", true );
@@ -1666,8 +2174,9 @@ public:
 #endif
 		);
 		wizzard.SquirrelFunc( "get_selection", &get_selection );
+		if ( m_local ) wizzard.SquirrelFunc( "read_config", &read_config );
 		Sqrat::Table torrent( vm );
-		m_torrent.bind( torrent );
+		m_torrent.bind( torrent, m_local );
 		wizzard.Bind( "torrent", torrent );
 		fe.Bind( "wizzard", wizzard );
 		fe.SquirrelFunc( "add_signal_handler", &add_signal_handler );
@@ -1695,6 +2204,20 @@ public:
 			m_tick.emplace( root, "wizzard_tick" );
 		else if ( !tick.IsNull() )
 			FeLog() << "Wizzard wizzard_tick must be a function: " << m_name << std::endl;
+		if ( root.GetSlot( "wizzard_worker" ).GetType() == OT_CLOSURE )
+		{
+			try
+			{
+				m_worker = std::thread( [this, script, filename, user_dir = settings.get_user_dir()] {
+					run_worker( script, filename, user_dir );
+				} );
+			}
+			catch ( const std::exception &e )
+			{
+				m_worker_failed = true;
+				FeLog() << "Could not start Wizzard worker: " << e.what() << std::endl;
+			}
+		}
 		return true;
 	}
 
@@ -1730,7 +2253,8 @@ public:
 #ifdef USE_LIBCURL
 		if ( !m_allow_dialog ) redraw = tick_artwork();
 #endif
-		if ( m_allow_dialog || m_progress_active || !m_tick ) return redraw;
+		if ( m_allow_dialog || m_progress_active || !m_tick )
+			return std::exchange( m_status_changed, false ) || redraw;
 		try
 		{
 			m_tick->Execute( static_cast<SQInteger>( m_clock.getElapsedTime().asMilliseconds() ) );
@@ -1740,7 +2264,7 @@ public:
 			FeLog() << "Wizzard tick error in " << m_name << ": " << e.Message() << std::endl;
 			m_tick.reset();
 		}
-		return redraw;
+		return std::exchange( m_status_changed, false ) || redraw;
 	}
 
 	void prepare() override
@@ -1764,7 +2288,9 @@ void FeVM::start_wizzard( const std::string &source )
 	{
 		if ( read_wizzard( *m_feSettings, source, filename, name, script ) )
 		{
-			auto wizzard = std::make_unique<FeWizzard>( *m_overlay, m_window, *m_feSettings, name );
+			const auto scheme = source.find( "://" );
+			const bool local = scheme == std::string::npos || scheme <= 1;
+			auto wizzard = std::make_unique<FeWizzard>( *m_overlay, m_window, *m_feSettings, name, local );
 			if ( wizzard->start( *m_feSettings, filename, script ) )
 			{
 				m_wizzard = std::move( wizzard );
@@ -2032,7 +2558,7 @@ bool FeSettings::configure_wizzard_emulator( const std::string &id, const std::s
 	bool replace, std::string &error )
 {
 	const std::string target = get_user_dir() + FE_EMULATOR_SUBDIR + id + FE_EMULATOR_FILE_EXTENSION;
-	const std::string roms = get_user_dir() + "roms/" + id + "/";
+	const std::string roms = ( fs::u8path( get_user_dir() ) / "roms" / id ).generic_u8string() + "/";
 	const auto workdir = fs::u8path( executable ).parent_path().u8string();
 	std::error_code ec;
 	const auto user_dir = fs::weakly_canonical( fs::u8path( get_user_dir() ), ec );

@@ -31,6 +31,7 @@
 #include "fe_text.hpp"
 #include "fe_listbox.hpp"
 #include "fe_rectangle.hpp"
+#include <optional>
 
 class FeSettings;
 class FeInputMapEntry;
@@ -80,6 +81,8 @@ private:
 	int m_enable_alpha;
 	int m_disable_alpha;
 	const FeFont *m_font;
+	std::optional<FeTextPrimitive> m_status_text;
+	std::string m_status_message;
 	FeInputMap::Command m_menu_command;
 	const SDL_Surface *m_native_logo_image;
 	int m_native_logo_style;

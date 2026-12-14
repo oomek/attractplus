@@ -797,9 +797,7 @@ std::string FeSettings::screenscraper_artwork_url( const std::string &reference,
 	url += "&systemeid=" + std::to_string( system_id );
 	url += "&jeuid=" + std::to_string( game_id );
 	std::string selector = media;
-	if ( label == "wheel" || label == "snap" )
-		selector += "(wor)";
-	else if ( label == "flyer" )
+	if ( label == "wheel" || label == "snap" || label == "flyer" )
 		selector += "(" + region + ")";
 	url += "&media=" + url_encode( selector );
 	return url;

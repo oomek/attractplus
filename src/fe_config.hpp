@@ -60,6 +60,7 @@ private:
 
 public:
 	int type;		// see Opt namespace for values
+	bool value_read_only = false;
 	bool trigger_reload = false; // this option will trigger a ui reload on change
 	bool trigger_colour = false; // special case for menu colour options
 

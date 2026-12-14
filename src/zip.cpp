@@ -24,6 +24,7 @@
 #include "fe_util.hpp"
 #include "fe_base.hpp"
 #include <iostream>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 
@@ -161,7 +162,8 @@ namespace
 bool fe_zip_open_to_buff(
 	const char *arch,
 	const char *filename,
-	std::vector< char > &buff )
+	std::vector< char > &buff,
+	size_t max_size )
 {
 	struct archive *a = my_archive_init();
 	int r = archive_read_open_filename( a, arch, 8192 );
@@ -181,12 +183,16 @@ bool fe_zip_open_to_buff(
 	{
 		if ( fn.compare( archive_entry_pathname( ae ) ) == 0 )
 		{
-			size_t total = archive_entry_size( ae );
-
-			buff.resize( total );
-			archive_read_data( a, &(buff[0]), buff.size() );
+			const auto total = archive_entry_size( ae );
+			if ( total < 0 || static_cast<std::uintmax_t>( total ) > max_size )
+			{
+				archive_read_free( a );
+				return false;
+			}
+			buff.resize( static_cast<size_t>( total ) );
+			const auto read = buff.empty() ? 0 : archive_read_data( a, buff.data(), buff.size() );
 			archive_read_free( a );
-			return true;
+			return read == total;
 		}
 	}
 
@@ -231,7 +237,8 @@ bool fe_zip_get_dir(
 bool fe_zip_open_to_buff(
 	const char *archive,
 	const char *filename,
-	std::vector< char > &buff )
+	std::vector< char > &buff,
+	size_t max_size )
 {
 	mz_zip_archive zip;
 	memset( &zip, 0, sizeof( zip ) );
@@ -260,10 +267,15 @@ bool fe_zip_open_to_buff(
 		return false;
 	}
 
-	buff.resize( file_stat.m_uncomp_size );
+	if ( file_stat.m_uncomp_size > max_size )
+	{
+		mz_zip_reader_end( &zip );
+		return false;
+	}
+	buff.resize( static_cast<size_t>( file_stat.m_uncomp_size ) );
 
 	if ( !mz_zip_reader_extract_to_mem( &zip,
-		index, &(buff[0]), buff.size(), 0 ) )
+		index, buff.data(), buff.size(), 0 ) )
 	{
 		FeLog() << "Error extracting to buffer. zip: "
 			<< archive << ", file: " << filename << std::endl;

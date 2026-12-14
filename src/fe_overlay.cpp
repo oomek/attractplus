@@ -122,6 +122,7 @@ private:
 public:
 	std::vector<std::string> left_list;
 	std::vector<std::string> right_list;
+	std::vector<bool> dimmed_values;
 	int exit_sel;
 
 	FeConfigContextImp( FeSettings &fes, FeOverlay &feo );
@@ -199,6 +200,7 @@ void FeConfigContextImp::update_to_menu(
 	opt_list.clear();
 	left_list.clear();
 	right_list.clear();
+	dimmed_values.clear();
 
 	m->get_options( *this );
 
@@ -207,6 +209,7 @@ void FeConfigContextImp::update_to_menu(
 		// `MENU` type options are forced to have an empty right_list value
 		left_list.push_back( opt_list[i].setting );
 		right_list.push_back( opt_list[i].get_value() );
+		dimmed_values.push_back( opt_list[i].value_read_only );
 
 		if ( opt_list[i].type == Opt::DEFAULTEXIT )
 			exit_sel=i;
@@ -366,6 +369,8 @@ void FeOverlay::init()
 	m_enable_alpha = 255;
 	m_disable_alpha = 80;
 	m_font = m_fePresent.get_default_font();
+	m_status_text.reset();
+	m_status_message.clear();
 
 	style_init();
 }
@@ -1345,15 +1350,25 @@ FloatRect FeOverlay::layout_logo_bounds( const Vec2u &logo_size, int style )
 void FeOverlay::draw_status_text( const std::string &message )
 {
 	if ( message.empty() || !m_font ) return;
-	FeTextPrimitive text = layout_header( LayoutStyle::Centre );
-	text.setCharacterSize( m_list_char_size );
-	text.setMargin( m_text_margin );
-	text.setColor( Color::White );
-	text.setAlignment( FeAlign::Top | FeAlign::Right );
-	text.setOutlineColor( Color::Black );
-	text.setOutlineThickness( 1 );
-	text.setString( message );
-	m_wnd.draw( text, m_fePresent.get_ui_transform() );
+	if ( !m_status_text )
+	{
+		m_status_text.emplace( layout_header( LayoutStyle::Centre ) );
+		m_status_text->setCharacterSize( m_list_char_size );
+		m_status_text->setMargin( m_text_margin );
+		m_status_text->setColor( Color::White );
+		m_status_text->setAlignment( FeAlign::Top | FeAlign::Right );
+		m_status_text->setOutlineColor( Color::Black );
+		m_status_text->setOutlineThickness( 1 );
+	}
+	if ( m_status_message != message )
+	{
+		const auto lines = 1 + std::count( message.begin(), message.end(), '\n' );
+		m_status_text->setWordWrap( lines > 1 );
+		m_status_text->setSize( Vec2f( m_screen_size.x, static_cast<float>( m_letterbox_top_height * lines ) ) );
+		m_status_text->setString( message );
+		m_status_message = message;
+	}
+	m_wnd.draw( *m_status_text, m_fePresent.get_ui_transform() );
 }
 
 void FeOverlay::draw_native_logo_if_needed()
@@ -1616,7 +1631,7 @@ int FeOverlay::display_config_dialog(
 	m->last_sel = ctx.curr_sel;
 
 	sdialog.setCustomText( ctx.curr_sel, ctx.left_list );
-	vdialog.setCustomText( ctx.curr_sel, ctx.right_list );
+	vdialog.setCustomText( ctx.curr_sel, ctx.right_list, ctx.dimmed_values, m_disable_alpha );
 
 	if ( !ctx.help_msg.empty() )
 	{
@@ -1673,7 +1688,7 @@ int FeOverlay::display_config_dialog(
 			layout_focus( sdialog, vdialog, ( ctx.curr_opt().type == Opt::INFO ) ? LayoutFocus::Disabled : LayoutFocus::Select );
 
 			sdialog.setCustomText( ctx.curr_sel, ctx.left_list );
-			vdialog.setCustomText( ctx.curr_sel, ctx.right_list );
+			vdialog.setCustomText( ctx.curr_sel, ctx.right_list, ctx.dimmed_values, m_disable_alpha );
 		}
 
 		text_index( sdialog, sindex, ctx.left_list, -1 );
@@ -1714,7 +1729,7 @@ int FeOverlay::display_config_dialog(
 			ctx.update_req = false;
 			ctx.update_to_menu( m );
 			sdialog.setCustomText( ctx.curr_sel, ctx.left_list );
-			vdialog.setCustomText( ctx.curr_sel, ctx.right_list );
+			vdialog.setCustomText( ctx.curr_sel, ctx.right_list, ctx.dimmed_values, m_disable_alpha );
 			footer.setString( ctx.curr_opt().help_msg );
 		}
 
@@ -1850,7 +1865,7 @@ int FeOverlay::display_config_dialog(
 						layout_focus( sdialog, vdialog, LayoutFocus::Edit );
 					}
 
-					vdialog.setCustomText( ctx.curr_sel, ctx.right_list );
+					vdialog.setCustomText( ctx.curr_sel, ctx.right_list, ctx.dimmed_values, m_disable_alpha );
 				}
 			}
 			else
@@ -1896,7 +1911,7 @@ int FeOverlay::display_config_dialog(
 			ctx.curr_opt().set_value( new_value );
 			ctx.right_list[ ctx.curr_sel ] = get_pill_glyph( is_truthy( ctx.curr_opt().values_list[new_value] ) );
 
-			vdialog.setCustomText( ctx.curr_sel, ctx.right_list );
+			vdialog.setCustomText( ctx.curr_sel, ctx.right_list, ctx.dimmed_values, m_disable_alpha );
 			layout_focus( sdialog, vdialog, LayoutFocus::Select );
 
 			ctx.save_req = true;

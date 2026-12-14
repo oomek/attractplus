@@ -121,7 +121,8 @@ public:
 	void setRotation( float );
 
 	// Call `removeCustomText` to reset control from "custom text" mode
-	void setCustomText( const int index, const std::vector<std::string> &list );
+	void setCustomText( const int index, const std::vector<std::string> &list,
+		const std::vector<bool> &dimmed = {}, int dim_alpha = 255 );
 	void setCustomSelection( const int index );
 	void removeCustomText();
 
@@ -235,6 +236,7 @@ public:
 	void refresh_script_geometry() override;
 	void on_group_update( bool update=true ) override;
 private:
+	Color custom_row_color( Color color, int row ) const;
 	void update_list_settings( FeSettings *s );
 	void refresh_selection();
 	void refresh_list();
@@ -246,6 +248,8 @@ private:
 
 	FeTextPrimitive m_base_text;
 	std::vector<std::string> m_custom_list;
+	std::vector<bool> m_custom_dimmed;
+	int m_custom_dim_alpha = 255;
 	std::vector<FeTextPrimitive> m_texts;
 	std::string m_font_name;
 	std::string m_format_string;

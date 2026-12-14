@@ -23,29 +23,40 @@
 #include "fe_torrent.hpp"
 #include "fe_settings.hpp"
 #include "fe_util.hpp"
+#include "nowide/fstream.hpp"
+#include "zip.hpp"
 
 #include <sqrat.h>
+#include <sqstdblob.h>
 #ifdef USE_LIBCURL
 #include "fe_net.hpp"
 #endif
 
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/hasher.hpp>
+#include <libtorrent/hex.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/settings_pack.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #ifdef _WIN32
@@ -63,12 +74,81 @@
 #include <unistd.h>
 #endif
 
+namespace
+{
+	// Only the worker runs tasks. Polling or dropping a packaged-task future
+	// never joins the worker or waits for disk or network I/O.
+	class TorrentWorker
+	{
+	private:
+		std::mutex m_mutex;
+		std::condition_variable m_wake;
+		std::deque<std::packaged_task<void()>> m_tasks;
+		bool m_stopping = false;
+		std::thread m_thread;
+
+		void run()
+		{
+			for ( ;; )
+			{
+				std::packaged_task<void()> task;
+				{
+					std::unique_lock<std::mutex> lock( m_mutex );
+					m_wake.wait( lock, [this] { return m_stopping || !m_tasks.empty(); } );
+					if ( m_stopping ) return;
+					task = std::move( m_tasks.front() );
+					m_tasks.pop_front();
+				}
+				task();
+			}
+		}
+
+	public:
+		TorrentWorker() = default;
+
+		~TorrentWorker()
+		{
+			{
+				std::lock_guard<std::mutex> lock( m_mutex );
+				m_stopping = true;
+			}
+			m_wake.notify_one();
+			if ( m_thread.joinable() ) m_thread.join();
+		}
+
+		template <typename Task>
+		auto submit( Task task )
+		{
+			using Result = decltype( task() );
+			std::packaged_task<Result()> request( std::move( task ) );
+			auto result = request.get_future();
+			{
+				std::lock_guard<std::mutex> lock( m_mutex );
+				if ( m_tasks.size() >= 64 ) throw std::runtime_error( "Torrent worker queue is full" );
+				if ( !m_thread.joinable() ) m_thread = std::thread( &TorrentWorker::run, this );
+				m_tasks.emplace_back( std::move( request ) );
+			}
+			m_wake.notify_one();
+			return result;
+		}
+	};
+}
+
 struct FeTorrent::Impl
 {
-	explicit Impl( FeSettings &settings ) : m_settings( settings ) {}
+	std::function<bool( const std::string & )> m_confirm_install;
+
+	explicit Impl( FeSettings &settings, std::function<bool( const std::string & )> confirm_install )
+		: m_confirm_install( std::move( confirm_install ) ), m_settings( &settings ) {}
+
+	Impl( const std::string &user_dir, std::function<bool( const std::string & )> confirm_install )
+		: m_confirm_install( std::move( confirm_install ) ), m_worker_user_dir( user_dir ) {}
+
+	Impl() = default;
 
 	~Impl()
 	{
+		for ( auto &entry : m_rom_scans ) entry.second.cancelled->store( true );
 #ifdef USE_LIBCURL
 		for ( auto &entry : m_torrent_fetches ) *entry.second.cancelled = true;
 		m_torrent_fetches.clear();
@@ -83,7 +163,26 @@ struct FeTorrent::Impl
 #endif
 	}
 
-	FeSettings &m_settings;
+	FeSettings *m_settings = nullptr;
+	const std::string m_worker_user_dir;
+	mutable std::optional<FeEmulatorInfo> m_worker_emulator;
+	std::optional<FeEmulatorInfo> m_command_emulator;
+
+	const FeEmulatorInfo *find_emulator( const std::string &id ) const
+	{
+		if ( m_settings ) return m_settings->get_emulator( id );
+		if ( !m_worker_user_dir.empty() )
+		{
+			if ( m_worker_emulator && m_worker_emulator->get_info( FeEmulatorInfo::Name ) == id )
+				return &*m_worker_emulator;
+			FeEmulatorInfo config( id );
+			if ( !config.load_from_file( m_worker_user_dir + FE_EMULATOR_SUBDIR + id + FE_EMULATOR_FILE_EXTENSION ) )
+				return nullptr;
+			m_worker_emulator = std::move( config );
+			return &*m_worker_emulator;
+		}
+		return m_command_emulator ? &*m_command_emulator : nullptr;
+	}
 
 	struct TorrentFile
 	{
@@ -103,8 +202,14 @@ struct FeTorrent::Impl
 		libtorrent::torrent_handle handle;
 		std::filesystem::path path;
 		std::vector<TorrentFile> files;
+		std::map<std::string, libtorrent::file_index_t> members;
 		std::map<int, std::filesystem::path> published;
-		bool flushing = false;
+		std::set<int> ready_members;
+		std::optional<int> focus;
+		std::set<int> flushing_members;
+		std::optional<std::size_t> flushing_selection;
+		std::vector<libtorrent::download_priority_t> priorities;
+		bool rolling = false;
 		bool ready = false;
 	};
 
@@ -164,11 +269,16 @@ struct FeTorrent::Impl
 			lt::settings_pack settings;
 			// Private torrents cannot use peer discovery through DHT.
 			settings.set_bool( lt::settings_pack::enable_dht, needs_dht );
+			// Explicit flushes and successful deletions always post alerts. Disable
+			// automatic storage flush alerts so they cannot acknowledge a later request.
 			settings.set_int( lt::settings_pack::alert_mask,
-				static_cast<int>( lt::alert_category::storage | lt::alert_category::status ) );
+				static_cast<int>( lt::alert_category::error | lt::alert_category::status ) );
 			settings.set_bool( lt::settings_pack::enable_upnp, false );
 			settings.set_bool( lt::settings_pack::enable_natpmp, false );
 			settings.set_bool( lt::settings_pack::enable_lsd, false );
+			// A rolling selection can briefly finish before its next files are
+			// added. Do not disconnect idle seeds during that handoff.
+			settings.set_bool( lt::settings_pack::close_redundant_connections, false );
 			// Never unchoke download peers, including peers in the LAN class.
 			settings.set_int( lt::settings_pack::unchoke_slots_limit, 0 );
 			session = std::make_unique<lt::session>( settings );
@@ -204,7 +314,16 @@ struct FeTorrent::Impl
 				{
 					TorrentJob &job = item.second;
 					if ( job.handle != flushed->handle ) continue;
-					if ( job.flushing ) job.ready = true;
+					if ( !job.flushing_members.empty() )
+					{
+						job.ready_members.merge( job.flushing_members );
+						job.flushing_members.clear();
+					}
+					else if ( job.flushing_selection )
+					{
+						job.ready = *job.flushing_selection == job.files.size();
+						job.flushing_selection.reset();
+					}
 					break;
 				}
 			}
@@ -276,8 +395,11 @@ struct FeTorrent::Impl
 	SQInteger torrent_fetch_status( HSQUIRRELVM vm )
 	{
 		SQInteger id;
-		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) )
-			return sq_throwerror( vm, "torrent.fetch_status requires an id" );
+		SQBool include_bytes = SQTrue;
+		const SQInteger argc = sq_gettop( vm );
+		if ( ( argc != 2 && argc != 3 ) || SQ_FAILED( sq_getinteger( vm, 2, &id ) )
+			|| ( argc == 3 && SQ_FAILED( sq_getbool( vm, 3, &include_bytes ) ) ) )
+			return sq_throwerror( vm, "torrent.fetch_status requires an id and optional include-bytes flag" );
 		const auto it = m_torrent_fetches.find( id );
 		if ( it == m_torrent_fetches.end() || *it->second.cancelled )
 			return sq_throwerror( vm, "Unknown metadata request id" );
@@ -298,7 +420,7 @@ struct FeTorrent::Impl
 		sq_pushstring( vm, "state", -1 );
 		sq_pushstring( vm, !fetch.result ? "loading" : fetch.result->first ? "ready" : "error", -1 );
 		sq_newslot( vm, -3, SQFalse );
-		if ( fetch.result )
+		if ( fetch.result && ( include_bytes || !fetch.result->first ) )
 		{
 			sq_pushstring( vm, fetch.result->first ? "bytes" : "error", -1 );
 			sq_pushstring( vm, fetch.result->second.data(), fetch.result->second.size() );
@@ -334,6 +456,123 @@ struct FeTorrent::Impl
 		return name.find( '/' ) == std::string::npos && FeUtil::safe_relative_path( name );
 	}
 
+	static bool rom_exists( const FeEmulatorInfo &emu, const std::string &name )
+	{
+		for ( const std::string &path : emu.get_paths() )
+		{
+			const auto base = FeUtil::emulator_rom_root( emu, path, name ) / std::filesystem::u8path( name );
+			for ( const std::string &extension : emu.get_extensions() )
+			{
+				const bool available = extension == FE_DIR_TOKEN ? directory_exists( base.u8string() )
+					: file_exists( base.u8string() + extension );
+				if ( available ) return true;
+			}
+		}
+		return false;
+	}
+
+	struct RomScan
+	{
+		std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>( false );
+		std::future<std::vector<bool>> result;
+	};
+
+	std::map<SQInteger, RomScan> m_rom_scans;
+	SQInteger m_next_rom_scan = 1;
+	TorrentWorker m_rom_scan_worker;
+
+	SQInteger torrent_rom_scan( HSQUIRRELVM vm )
+	{
+		std::string emulator;
+		if ( sq_gettop( vm ) != 3 || !torrent_string( vm, 2, emulator ) || !torrent_emulator_id( emulator )
+			|| sq_gettype( vm, 3 ) != OT_ARRAY )
+			return sq_throwerror( vm, "torrent.rom_scan requires an emulator and relative ROM names" );
+		const SQInteger count = sq_getsize( vm, 3 );
+		if ( count < 1 || count > 256 || m_rom_scans.size() >= 8 )
+			return sq_throwerror( vm, "Expected 1 to 256 ROM names and fewer than eight active scans" );
+		try
+		{
+			std::vector<std::string> names;
+			names.reserve( count );
+			for ( SQInteger i = 0; i < count; ++i )
+			{
+				sq_pushinteger( vm, i );
+				if ( SQ_FAILED( sq_get( vm, 3 ) ) ) return sq_throwerror( vm, "Could not read ROM name" );
+				std::string name;
+				const bool valid = torrent_string( vm, -1, name ) && FeUtil::safe_relative_path( name );
+				sq_pop( vm, 1 );
+				if ( !valid ) return sq_throwerror( vm, "Expected a relative ROM name" );
+				names.push_back( std::move( name ) );
+			}
+			const FeEmulatorInfo *emu = find_emulator( emulator );
+			if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
+			RomScan scan;
+			scan.result = m_rom_scan_worker.submit( [emulator = *emu, names = std::move( names ), cancelled = scan.cancelled] {
+				std::vector<bool> found;
+				found.reserve( names.size() );
+				for ( const std::string &name : names )
+				{
+					if ( cancelled->load() ) break;
+					found.push_back( rom_exists( emulator, name ) );
+				}
+				return found;
+			} );
+			const SQInteger id = m_next_rom_scan++;
+			m_rom_scans.emplace( id, std::move( scan ) );
+			sq_pushinteger( vm, id );
+			return 1;
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
+	}
+
+	SQInteger torrent_rom_scan_take( HSQUIRRELVM vm )
+	{
+		SQInteger id;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) )
+			return sq_throwerror( vm, "torrent.rom_scan_take requires a scan id" );
+		const auto it = m_rom_scans.find( id );
+		if ( it == m_rom_scans.end() ) return sq_throwerror( vm, "Unknown ROM scan id" );
+		if ( it->second.result.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready )
+		{
+			sq_pushnull( vm );
+			return 1;
+		}
+		auto result = std::move( it->second.result );
+		m_rom_scans.erase( it );
+		try
+		{
+			const auto found = result.get();
+			sq_newarray( vm, 0 );
+			for ( const bool available : found )
+			{
+				sq_pushbool( vm, available );
+				sq_arrayappend( vm, -2 );
+			}
+			return 1;
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
+	}
+
+	SQInteger torrent_rom_scan_close( HSQUIRRELVM vm )
+	{
+		SQInteger id;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) )
+			return sq_throwerror( vm, "torrent.rom_scan_close requires a scan id" );
+		const auto it = m_rom_scans.find( id );
+		if ( it != m_rom_scans.end() )
+		{
+			it->second.cancelled->store( true );
+			m_rom_scans.erase( it );
+		}
+		return 0;
+	}
+
 	SQInteger torrent_rom_exists( HSQUIRRELVM vm )
 	{
 		std::string emulator, name;
@@ -342,21 +581,9 @@ struct FeTorrent::Impl
 			return sq_throwerror( vm, "torrent.rom_exists requires an emulator and relative ROM name" );
 		try
 		{
-			const FeEmulatorInfo *emu = m_settings.get_emulator( emulator );
+			const FeEmulatorInfo *emu = find_emulator( emulator );
 			if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
-			for ( const std::string &path : emu->get_paths() )
-			{
-				const auto base = FeUtil::emulator_rom_root( *emu, path, name ) / std::filesystem::u8path( name );
-				for ( const std::string &extension : emu->get_extensions() )
-				{
-					const bool available = extension == FE_DIR_TOKEN ? directory_exists( base.u8string() )
-						: file_exists( base.u8string() + extension );
-					if ( !available ) continue;
-					sq_pushbool( vm, SQTrue );
-					return 1;
-				}
-			}
-			sq_pushbool( vm, SQFalse );
+			sq_pushbool( vm, rom_exists( *emu, name ) );
 			return 1;
 		}
 		catch ( const std::exception &e )
@@ -389,15 +616,69 @@ struct FeTorrent::Impl
 		return parent / relative.filename();
 	}
 
-	static std::filesystem::path torrent_rom_destination( FeSettings &settings,
-		const std::string &emulator, const std::string &name, const std::string &extension, bool create )
+	std::filesystem::path torrent_rom_destination( const std::string &emulator,
+		const std::string &name, const std::string &extension, bool create ) const
 	{
-		const FeEmulatorInfo *emu = settings.get_emulator( emulator );
+		const FeEmulatorInfo *emu = find_emulator( emulator );
 		if ( !emu || emu->get_paths().empty() || emu->get_paths().front().empty()
 			|| emu->get_paths().front().find( "[name]" ) != std::string::npos )
 			throw std::runtime_error( "Torrent publishing requires a fixed ROM folder" );
 		return torrent_rom_destination( { FeUtil::emulator_rom_root( *emu, emu->get_paths().front(), name ),
 			emu->get_extensions() }, name, extension, create );
+	}
+
+	// Stage on the target filesystem and publish atomically without replacement.
+	struct PublishFile
+	{
+		std::filesystem::path dir, file;
+
+		explicit PublishFile( const std::filesystem::path &destination )
+		{
+			std::random_device random;
+			for ( int attempt = 0; attempt < 16; ++attempt )
+			{
+				dir = destination.parent_path() / ( ".attractplus-download-" + std::to_string( random() ) );
+				file = dir / "payload";
+				if ( std::filesystem::create_directory( dir ) ) return;
+			}
+			throw std::runtime_error( "Could not create temporary download file" );
+		}
+
+		~PublishFile()
+		{
+			std::error_code error;
+			std::filesystem::remove( file, error );
+			std::filesystem::remove( dir, error );
+		}
+
+		void commit( const std::filesystem::path &destination ) const
+		{
+#ifdef _WIN32
+			if ( !MoveFileExW( file.c_str(), destination.c_str(), 0 ) )
+				throw std::system_error( GetLastError(), std::system_category(), "Could not publish without replacing the destination" );
+#else
+#ifdef __APPLE__
+			if ( renamex_np( file.c_str(), destination.c_str(), RENAME_EXCL ) == 0 ) return;
+			if ( errno != ENOTSUP && errno != EINVAL )
+				throw std::system_error( errno, std::generic_category(), "Could not publish without replacing the destination" );
+#elif defined( __linux__ ) && defined( SYS_renameat2 )
+			constexpr unsigned rename_noreplace = 1; // Linux RENAME_NOREPLACE.
+			if ( syscall( SYS_renameat2, AT_FDCWD, file.c_str(), AT_FDCWD, destination.c_str(), rename_noreplace ) == 0 ) return;
+			if ( errno != ENOSYS && errno != EOPNOTSUPP && errno != EINVAL )
+				throw std::system_error( errno, std::generic_category(), "Could not publish without replacing the destination" );
+#endif
+			std::filesystem::create_hard_link( file, destination );
+#endif
+		}
+	};
+
+	static std::string torrent_status_error( const TorrentJob &job, const libtorrent::torrent_status &status )
+	{
+		std::string message = status.errc.message();
+		const auto info = job.handle.torrent_file();
+		if ( info && status.error_file >= libtorrent::file_index_t( 0 ) && status.error_file < info->files().end_file() )
+			message += " (" + info->files().file_path( status.error_file ) + ")";
+		return message;
 	}
 
 	SQInteger torrent_publish( HSQUIRRELVM vm )
@@ -415,14 +696,17 @@ struct FeTorrent::Impl
 		try
 		{
 			const auto it = m_torrents.jobs.find( id );
-			if ( it == m_torrents.jobs.end() || !it->second.ready || it->second.handle.status().errc )
-				return sq_throwerror( vm, "Torrent job is not ready" );
+			if ( it == m_torrents.jobs.end() ) return sq_throwerror( vm, "Torrent job no longer exists" );
 			TorrentJob &job = it->second;
+			const auto status = job.handle.status( {} );
+			if ( status.errc ) return sq_throwerror( vm, torrent_status_error( job, status ).c_str() );
 			const auto file = std::find_if( job.files.begin(), job.files.end(),
 				[&member]( const TorrentFile &entry ) { return entry.member == member; } );
 			if ( file == job.files.end() ) return sq_throwerror( vm, "Torrent member was not selected" );
+			if ( !job.ready && !job.ready_members.count( file->index ) )
+				return sq_throwerror( vm, "Torrent member is not ready" );
 
-			const fs::path destination = torrent_rom_destination( m_settings, emulator, name, extension, true );
+			const fs::path destination = torrent_rom_destination( emulator, name, extension, true );
 			const auto published = job.published.find( file->index );
 			if ( published != job.published.end() )
 			{
@@ -433,52 +717,11 @@ struct FeTorrent::Impl
 			if ( !FeUtil::plain_file( source ) || fs::file_size( source ) != static_cast<std::uintmax_t>( file->size ) )
 				throw std::runtime_error( "Staged torrent file is missing or incomplete: " + name );
 
-			// Copy on the target filesystem, then publish atomically without replacement.
-			struct Temporary
-			{
-				fs::path dir, file;
-				~Temporary()
-				{
-					std::error_code error;
-					if ( !file.empty() ) fs::remove( file, error );
-					if ( !dir.empty() ) fs::remove( dir, error );
-				}
-			} temp;
-			std::random_device random;
-			for ( int attempt = 0; attempt < 16; ++attempt )
-			{
-				const fs::path candidate = destination.parent_path() / ( ".attractplus-download-" + std::to_string( random() ) );
-				if ( !fs::create_directory( candidate ) ) continue;
-				temp.dir = candidate;
-				break;
-			}
-			if ( temp.dir.empty() ) return sq_throwerror( vm, "Could not create temporary ROM file" );
-			temp.file = temp.dir / "payload";
+			const PublishFile temp( destination );
 			std::error_code link_error;
 			fs::create_hard_link( source, temp.file, link_error );
 			if ( link_error ) fs::copy_file( source, temp.file );
-
-#ifdef _WIN32
-			if ( !MoveFileExW( temp.file.c_str(), destination.c_str(), 0 ) )
-			{
-				const DWORD error = GetLastError();
-				throw std::system_error( error, std::system_category(), "Could not publish ROM without replacing it" );
-			}
-#else
-			bool installed = false;
-#ifdef __APPLE__
-			installed = renamex_np( temp.file.c_str(), destination.c_str(), RENAME_EXCL ) == 0;
-			if ( !installed && errno != ENOTSUP && errno != EINVAL )
-				throw std::system_error( errno, std::generic_category(), "Could not publish ROM without replacing it" );
-#elif defined( __linux__ ) && defined( SYS_renameat2 )
-			constexpr unsigned rename_noreplace = 1; // Linux RENAME_NOREPLACE.
-			installed = syscall( SYS_renameat2, AT_FDCWD, temp.file.c_str(), AT_FDCWD,
-				destination.c_str(), rename_noreplace ) == 0;
-			if ( !installed && errno != ENOSYS && errno != EOPNOTSUPP && errno != EINVAL )
-				throw std::system_error( errno, std::generic_category(), "Could not publish ROM without replacing it" );
-#endif
-			if ( !installed ) fs::create_hard_link( temp.file, destination );
-#endif
+			temp.commit( destination );
 
 			// All libtorrent paths remain in staging. Closing this job may
 			// safely delete every staged file without touching installed ROMs.
@@ -488,6 +731,263 @@ struct FeTorrent::Impl
 		catch ( const std::exception &e )
 		{
 			return sq_throwerror( vm, e.what() );
+		}
+	}
+
+	// Publish an ordered playlist of existing ROMs in the emulator's configured store.
+	SQInteger publish_playlist( HSQUIRRELVM vm )
+	{
+		namespace fs = std::filesystem;
+		std::string emulator, name;
+		if ( sq_gettop( vm ) != 4 || !torrent_string( vm, 2, emulator ) || !torrent_emulator_id( emulator )
+			|| !torrent_string( vm, 3, name ) || !FeUtil::safe_relative_path( name ) || sq_gettype( vm, 4 ) != OT_ARRAY )
+			return sq_throwerror( vm, "publish_playlist requires an emulator, relative ROM name and ordered disk names" );
+		const SQInteger count = sq_getsize( vm, 4 );
+		if ( count < 2 || count > 64 ) return sq_throwerror( vm, "Expected 2 to 64 playlist disks" );
+		try
+		{
+			const auto *emu = find_emulator( emulator );
+			if ( !emu ) throw std::runtime_error( "Emulator is not configured" );
+			const auto &extensions = emu->get_extensions();
+			if ( std::find( extensions.begin(), extensions.end(), ".m3u" ) == extensions.end() )
+				throw std::runtime_error( "Enable .m3u in this emulator's ROM extensions" );
+			std::vector<fs::path> disks;
+			for ( SQInteger i = 0; i < count; ++i )
+			{
+				std::string disk;
+				sq_pushinteger( vm, i );
+				if ( SQ_FAILED( sq_get( vm, 4 ) ) || !torrent_string( vm, -1, disk ) || !FeUtil::safe_relative_path( disk )
+					|| lowercase( disk ) == lowercase( name ) )
+					return sq_throwerror( vm, "Invalid playlist disk name" );
+				sq_pop( vm, 1 );
+
+				fs::path image;
+				for ( const auto &rompath : emu->get_paths() )
+				{
+					const auto root = FeUtil::emulator_rom_root( *emu, rompath, disk );
+					for ( const auto &ext : extensions )
+					{
+						if ( ext.empty() || ext == FE_DIR_TOKEN || lowercase( ext ) == ".m3u" ) continue;
+						const auto relative = disk + ext;
+						if ( !FeUtil::safe_relative_path( relative ) ) continue;
+						const auto file = FeUtil::extended_path( root / fs::u8path( relative ) );
+						if ( !FeUtil::plain_file( file ) ) continue;
+						const auto canonical = fs::canonical( file );
+						const auto within = canonical.lexically_relative( fs::canonical( FeUtil::extended_path( root ) ) );
+						if ( within.empty() || !FeUtil::safe_relative_path( within.generic_u8string() ) ) continue;
+						image = canonical;
+						break;
+					}
+					if ( !image.empty() ) break;
+				}
+				if ( image.empty() ) throw std::runtime_error( "Missing playlist disk: " + disk );
+				if ( std::find( disks.begin(), disks.end(), image ) != disks.end() )
+					throw std::runtime_error( "A disk occurs twice in the playlist: " + disk );
+				disks.push_back( std::move( image ) );
+			}
+
+			const fs::path destination = torrent_rom_destination( emulator, name, ".m3u", true );
+			const fs::path parent = fs::canonical( FeUtil::extended_path( destination.parent_path() ) );
+			std::string contents;
+			for ( const auto &image : disks )
+			{
+				const auto relative = image.lexically_relative( parent );
+				std::string line = !relative.empty() && FeUtil::safe_relative_path( relative.generic_u8string() )
+					? relative.generic_u8string() : image.generic_u8string();
+#ifdef _WIN32
+				if ( line.compare( 0, 8, "//?/UNC/" ) == 0 ) line.replace( 0, 8, "//" );
+				else if ( line.compare( 0, 4, "//?/" ) == 0 ) line.erase( 0, 4 );
+#endif
+				if ( line.find_first_of( "#|\r\n" ) != std::string::npos || line.front() == ' ' || line.back() == ' ' )
+					throw std::runtime_error( "Disk path cannot be represented in an M3U playlist: " + line );
+				contents += line + '\n';
+			}
+			const auto target = FeUtil::extended_path( destination );
+			for ( const auto &ext : extensions )
+			{
+				if ( ext == ".m3u" ) continue;
+				const auto other = destination.stem().u8string() + ( ext == FE_DIR_TOKEN ? "" : ext );
+				if ( other.find( '/' ) == std::string::npos && FeUtil::safe_relative_path( other )
+					&& fs::exists( parent / fs::u8path( other ) ) )
+					throw std::runtime_error( "Another ROM uses the playlist's name: " + name );
+			}
+			if ( FeUtil::plain_file( target ) )
+			{
+				nowide::ifstream input( target.u8string(), std::ios::binary );
+				std::string existing( contents.size() + 1, '\0' );
+				input.read( existing.data(), existing.size() );
+				existing.resize( input.gcount() );
+				if ( input.eof() && !input.bad() && existing == contents ) return 0;
+				throw std::runtime_error( "A different playlist already exists: " + destination.u8string() );
+			}
+			const PublishFile temp( target );
+			nowide::ofstream output( temp.file.u8string(), std::ios::binary );
+			output << contents;
+			output.close();
+			if ( !output ) throw std::runtime_error( "Could not write playlist: " + destination.u8string() );
+			temp.commit( target );
+			return 0;
+		}
+		catch ( const std::exception &error )
+		{
+			return sq_throwerror( vm, error.what() );
+		}
+	}
+
+	// Expose only ZIPs selected and verified by this Wizzard's torrent job.
+	static constexpr std::uintmax_t zip_limit = 8 * 1024 * 1024;
+
+	std::string staged_zip( SQInteger id, const std::string &member )
+	{
+		namespace fs = std::filesystem;
+		const auto it = m_torrents.jobs.find( id );
+		if ( it == m_torrents.jobs.end() || !it->second.ready || it->second.handle.status().errc )
+			throw std::runtime_error( "Torrent job is not ready" );
+		const TorrentJob &job = it->second;
+		const auto file = std::find_if( job.files.begin(), job.files.end(),
+			[&member]( const TorrentFile &entry ) { return entry.member == member; } );
+		if ( file == job.files.end() || job.published.count( file->index ) )
+			throw std::runtime_error( "ZIP is not a staged torrent member" );
+		const auto relative = fs::u8path( file->member );
+		if ( relative.extension() != ".zip" || file->size <= 0 ||
+			static_cast<std::uintmax_t>( file->size ) > zip_limit )
+			throw std::runtime_error( "Expected a staged ZIP of at most 8 MiB" );
+		const auto path = FeUtil::extended_path( job.path / relative );
+		if ( !FeUtil::plain_file( path ) || fs::file_size( path ) != static_cast<std::uintmax_t>( file->size ) )
+			throw std::runtime_error( "Staged ZIP is missing or incomplete" );
+		return path.u8string();
+	}
+
+	SQInteger torrent_zip_get_dir( HSQUIRRELVM vm )
+	{
+		SQInteger id;
+		std::string member;
+		if ( sq_gettop( vm ) != 3 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) || !torrent_string( vm, 3, member ) )
+			return sq_throwerror( vm, "zip_get_dir requires a torrent job and staged ZIP member" );
+		try
+		{
+			std::vector<std::string> entries;
+			if ( !fe_zip_get_dir( staged_zip( id, member ).c_str(), entries ) )
+				return sq_throwerror( vm, "Could not list staged ZIP" );
+			Sqrat::Array result( vm );
+			for ( const auto &entry : entries )
+				result.Append( entry );
+			sq_pushobject( vm, result.GetObject() );
+			return 1;
+		}
+		catch ( const std::exception &error )
+		{
+			return sq_throwerror( vm, error.what() );
+		}
+	}
+
+	SQInteger torrent_zip_extract_file( HSQUIRRELVM vm )
+	{
+		SQInteger id;
+		std::string member, entry;
+		if ( sq_gettop( vm ) != 4 || SQ_FAILED( sq_getinteger( vm, 2, &id ) )
+			|| !torrent_string( vm, 3, member ) || !torrent_string( vm, 4, entry ) || entry.empty() )
+			return sq_throwerror( vm, "zip_extract_file requires a torrent job, staged ZIP member, and entry name" );
+		try
+		{
+			std::vector<char> bytes;
+			if ( !fe_zip_open_to_buff( staged_zip( id, member ).c_str(), entry.c_str(), bytes, zip_limit ) )
+				return sq_throwerror( vm, "Could not extract staged ZIP entry (8 MiB limit)" );
+			auto *blob = sqstd_createblob( vm, static_cast<SQInteger>( bytes.size() ) );
+			if ( !bytes.empty() ) std::memcpy( blob, bytes.data(), bytes.size() );
+			return 1;
+		}
+		catch ( const std::exception &error )
+		{
+			return sq_throwerror( vm, error.what() );
+		}
+	}
+
+	static bool matches_sha1( const std::vector<char> &bytes, const std::string &sha1 )
+	{
+		return libtorrent::aux::to_hex( libtorrent::hasher( bytes.data(), static_cast<int>( bytes.size() ) ).final().to_string() ) == sha1;
+	}
+
+	// With no job, check the destination. With a job, offer to install an exact match.
+	SQInteger firmware( HSQUIRRELVM vm )
+	{
+		namespace fs = std::filesystem;
+		const auto argc = sq_gettop( vm );
+		SQInteger size, id = 0;
+		std::string folder, name, sha1, member;
+		if ( ( argc != 5 && argc != 7 )
+			|| !torrent_string( vm, 2, folder ) || folder.empty() || folder.find_first_of( "\r\n" ) != std::string::npos
+			|| folder.find( '\0' ) != std::string::npos
+			|| !torrent_string( vm, 3, name ) || !torrent_emulator_id( name ) || name.front() == '.'
+			|| SQ_FAILED( sq_getinteger( vm, 4, &size ) ) || size <= 0 || static_cast<std::uintmax_t>( size ) > zip_limit
+			|| !torrent_string( vm, 5, sha1 ) || sha1.size() != 40 || sha1.find_first_not_of( "0123456789abcdef" ) != std::string::npos
+			|| ( argc == 7 && ( SQ_FAILED( sq_getinteger( vm, 6, &id ) ) || !torrent_string( vm, 7, member ) ) ) )
+			return sq_throwerror( vm, "Invalid firmware request" );
+		try
+		{
+			const auto root = fs::u8path( folder );
+			if ( !root.is_absolute() ) throw std::runtime_error( "Firmware directory must be an absolute path" );
+			const auto parent = fs::canonical( root );
+			if ( !FeUtil::plain_directory( parent ) ) throw std::runtime_error( "Invalid firmware directory" );
+			const auto destination = parent / fs::u8path( name );
+			const auto target = FeUtil::extended_path( destination );
+			const auto expected_size = static_cast<std::size_t>( size );
+			std::vector<char> bytes;
+
+			std::error_code error;
+			const auto status = fs::symlink_status( target, error );
+			if ( status.type() != fs::file_type::not_found || ( error && error != std::errc::no_such_file_or_directory ) )
+			{
+				if ( FeUtil::plain_file( target ) && fs::file_size( target ) == expected_size )
+				{
+					nowide::ifstream input( target.u8string(), std::ios::binary );
+					bytes.resize( expected_size + 1 );
+					input.read( bytes.data(), bytes.size() );
+					bytes.resize( input.gcount() );
+					if ( input.eof() && !input.bad() && bytes.size() == expected_size && matches_sha1( bytes, sha1 ) )
+					{
+						sq_pushbool( vm, SQTrue );
+						return 1;
+					}
+				}
+				throw std::runtime_error( "Existing firmware has different bytes or could not be verified: " + destination.u8string() );
+			}
+			if ( argc == 5 )
+			{
+				sq_pushbool( vm, SQFalse );
+				return 1;
+			}
+			if ( !m_confirm_install ) throw std::runtime_error( "Firmware installation is unavailable" );
+			const std::string zip = staged_zip( id, member );
+			std::vector<std::string> entries;
+			if ( !fe_zip_get_dir( zip.c_str(), entries ) || entries.size() > 128 )
+				throw std::runtime_error( "Could not read firmware ZIP directory" );
+			for ( const auto &entry : entries )
+			{
+				if ( entry.empty() || entry.back() == '/' || entry.find( '\0' ) != std::string::npos ) continue;
+				if ( !fe_zip_open_to_buff( zip.c_str(), entry.c_str(), bytes, expected_size )
+					|| bytes.size() != expected_size || !matches_sha1( bytes, sha1 ) ) continue;
+				if ( !m_confirm_install( destination.u8string() ) )
+				{
+					sq_pushbool( vm, SQFalse );
+					return 1;
+				}
+				if ( fs::canonical( root ) != parent || !FeUtil::plain_directory( parent ) )
+					throw std::runtime_error( "Firmware directory changed during confirmation" );
+				const PublishFile temp( target );
+				nowide::ofstream output( temp.file.u8string(), std::ios::binary );
+				output.write( bytes.data(), bytes.size() );
+				output.close();
+				if ( !output ) throw std::runtime_error( "Could not write verified firmware" );
+				temp.commit( target );
+				sq_pushbool( vm, SQTrue );
+				return 1;
+			}
+			throw std::runtime_error( "Firmware ZIP does not contain the expected size and SHA-1: " + name );
+		}
+		catch ( const std::exception &error )
+		{
+			return sq_throwerror( vm, error.what() );
 		}
 	}
 
@@ -561,6 +1061,8 @@ struct FeTorrent::Impl
 				job.files.push_back( { static_cast<int>( index ), member, storage.file_size( index ) } );
 			}
 
+			job.members = std::move( members );
+			job.priorities.assign( params.file_priorities.begin(), params.file_priorities.end() );
 			m_torrents.open( !info->priv() );
 			m_torrents.poll();
 			const SQInteger id = m_torrents.next_id++;
@@ -580,6 +1082,71 @@ struct FeTorrent::Impl
 		}
 	}
 
+	SQInteger torrent_focus( HSQUIRRELVM vm )
+	{
+		namespace lt = libtorrent;
+		SQInteger id;
+		std::string member;
+		if ( sq_gettop( vm ) != 3 || SQ_FAILED( sq_getinteger( vm, 2, &id ) )
+			|| ( sq_gettype( vm, 3 ) != OT_NULL && !torrent_string( vm, 3, member ) ) )
+			return sq_throwerror( vm, "torrent.focus requires a job and member or null" );
+		const auto it = m_torrents.jobs.find( id );
+		if ( it == m_torrents.jobs.end() ) return sq_throwerror( vm, "Unknown torrent id" );
+		try
+		{
+			TorrentJob &job = it->second;
+			const auto info = job.handle.torrent_file();
+			if ( !info ) return sq_throwerror( vm, "Torrent metadata is unavailable" );
+			const auto &storage = info->files();
+			std::optional<int> focus;
+			if ( sq_gettype( vm, 3 ) != OT_NULL )
+			{
+				const auto selected = std::find_if( job.files.begin(), job.files.end(),
+					[&member]( const TorrentFile &file ) { return file.member == member; } );
+				if ( selected != job.files.end() ) focus = selected->index;
+				else
+				{
+					const auto entry = job.members.find( member );
+					if ( entry == job.members.end() ) return sq_throwerror( vm, "Torrent member was not found" );
+					focus = static_cast<int>( entry->second );
+					job.files.push_back( { *focus, member, storage.file_size( entry->second ) } );
+					job.ready = false;
+				}
+			}
+			if ( job.focus == focus ) return 0;
+			if ( job.focus ) job.priorities[*job.focus] = lt::default_priority;
+			if ( focus ) job.priorities[*focus] = lt::top_priority;
+			job.handle.prioritize_files( job.priorities );
+			job.focus = focus;
+			return 0;
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
+	}
+
+	SQInteger torrent_set_paused( HSQUIRRELVM vm )
+	{
+		SQInteger id;
+		SQBool paused;
+		if ( sq_gettop( vm ) != 3 || SQ_FAILED( sq_getinteger( vm, 2, &id ) )
+			|| SQ_FAILED( sq_getbool( vm, 3, &paused ) ) )
+			return sq_throwerror( vm, "torrent.set_paused requires a job and boolean" );
+		const auto it = m_torrents.jobs.find( id );
+		if ( it == m_torrents.jobs.end() ) return sq_throwerror( vm, "Unknown torrent id" );
+		try
+		{
+			if ( paused ) it->second.handle.pause();
+			else it->second.handle.resume();
+			return 0;
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
+	}
+
 	SQInteger torrent_status( HSQUIRRELVM vm )
 	{
 		namespace lt = libtorrent;
@@ -592,15 +1159,22 @@ struct FeTorrent::Impl
 		{
 			m_torrents.poll();
 			TorrentJob &job = it->second;
-			const lt::torrent_status status = job.handle.status();
+			const lt::torrent_status status = job.handle.status( {} );
 			const auto progress = job.handle.file_progress( lt::torrent_handle::piece_granularity );
-			if ( !status.errc && !job.flushing && status.is_finished
-				&& std::all_of( job.files.begin(), job.files.end(),
-					[&progress]( const TorrentFile &file ) { return progress.at( file.index ) >= file.size; } ) )
+			if ( !status.errc && !job.ready && job.flushing_members.empty() && !job.flushing_selection )
 			{
-				job.flushing = true;
-				// Wait for disk writes, without pausing the torrent and dropping its peers.
-				job.handle.flush_cache();
+				if ( !job.rolling && status.is_finished && std::all_of( job.files.begin(), job.files.end(),
+					[&progress]( const TorrentFile &file ) { return progress.at( file.index ) >= file.size; } ) )
+					job.flushing_selection = job.files.size();
+				else if ( job.rolling || job.focus )
+				{
+					// Only hash-verified pieces count. A flush fences all files in this snapshot.
+					for ( const TorrentFile &file : job.files )
+						if ( ( job.rolling || ( job.focus && file.index == *job.focus ) )
+							&& !job.ready_members.count( file.index ) && progress.at( file.index ) >= file.size )
+							job.flushing_members.insert( file.index );
+				}
+				if ( job.flushing_selection || !job.flushing_members.empty() ) job.handle.flush_cache();
 			}
 			Sqrat::Table result( vm );
 			result.SetValue( "state", status.errc ? "error" : job.ready ? "ready" : "downloading" );
@@ -608,7 +1182,7 @@ struct FeTorrent::Impl
 			result.SetValue( "peers", status.num_peers );
 			result.SetValue( "wanted_bytes", static_cast<SQInteger>( status.total_wanted ) );
 			result.SetValue( "received_bytes", static_cast<SQInteger>( status.total_wanted_done ) );
-			if ( status.errc ) result.SetValue( "error", status.errc.message().c_str() );
+			if ( status.errc ) result.SetValue( "error", torrent_status_error( job, status ).c_str() );
 			Sqrat::Array files( vm );
 			for ( const TorrentFile &file : job.files )
 			{
@@ -616,7 +1190,9 @@ struct FeTorrent::Impl
 				entry.SetValue( "member", file.member.c_str() );
 				entry.SetValue( "size", static_cast<SQInteger>( file.size ) );
 				entry.SetValue( "received", static_cast<SQInteger>( progress.at( file.index ) ) );
-				if ( job.ready && !status.errc )
+				const bool ready = !status.errc && ( job.ready || job.ready_members.count( file.index ) );
+				entry.SetValue( "ready", ready );
+				if ( ready )
 				{
 					const auto published = job.published.find( file.index );
 					const auto path = published == job.published.end()
@@ -655,6 +1231,476 @@ struct FeTorrent::Impl
 		}
 	}
 
+	// This VM and its torrent session are used only by the command worker.
+	// Calls from the frontend copy their arguments and poll a future; neither VM is shared.
+	struct CommandValue
+	{
+		using Array = std::vector<CommandValue>;
+		using Table = std::map<std::string, CommandValue>;
+		std::variant<std::monostate, bool, SQInteger, std::string, Array, Table> value;
+	};
+
+	struct ResolvedMetainfo
+	{
+		std::string bytes;
+		std::shared_ptr<libtorrent::torrent_info> info;
+	};
+
+	struct CommandBackend
+	{
+		std::map<std::string, ResolvedMetainfo> resolved;
+		std::deque<std::string> resolution_order;
+		std::unique_ptr<Impl> torrent;
+		std::unique_ptr<SQVM, decltype( &sq_close )> vm{ nullptr, sq_close };
+	};
+
+	CommandBackend m_command_backend;
+	std::map<SQInteger, std::future<CommandValue>> m_command_results;
+	SQInteger m_next_command = 1;
+	TorrentWorker m_command_worker;
+
+	static CommandValue read_command_value( HSQUIRRELVM vm, SQInteger slot, int depth = 0 )
+	{
+		if ( depth > 5 ) throw std::runtime_error( "Unsupported nested torrent command value" );
+		if ( slot < 0 ) slot = sq_gettop( vm ) + slot + 1;
+		switch ( sq_gettype( vm, slot ) )
+		{
+		case OT_NULL: return {};
+		case OT_BOOL:
+		{
+			SQBool value = SQFalse;
+			sq_getbool( vm, slot, &value );
+			return { value != SQFalse };
+		}
+		case OT_INTEGER:
+		{
+			SQInteger value = 0;
+			sq_getinteger( vm, slot, &value );
+			return { value };
+		}
+		case OT_STRING:
+		{
+			std::string value;
+			torrent_string( vm, slot, value );
+			return { std::move( value ) };
+		}
+		case OT_ARRAY:
+		{
+			CommandValue::Array values;
+			const SQInteger size = sq_getsize( vm, slot );
+			if ( size > 512 ) throw std::runtime_error( "Torrent command array is too large" );
+			values.reserve( size );
+			for ( SQInteger i = 0; i < size; ++i )
+			{
+				sq_pushinteger( vm, i );
+				if ( SQ_FAILED( sq_get( vm, slot ) ) ) throw std::runtime_error( "Invalid torrent command array" );
+				values.push_back( read_command_value( vm, -1, depth + 1 ) );
+				sq_pop( vm, 1 );
+			}
+			return { std::move( values ) };
+		}
+		case OT_TABLE:
+		{
+			CommandValue::Table values;
+			sq_pushnull( vm );
+			while ( SQ_SUCCEEDED( sq_next( vm, slot ) ) )
+			{
+				std::string key;
+				if ( !torrent_string( vm, -2, key ) ) throw std::runtime_error( "Invalid torrent command result key" );
+				values.emplace( std::move( key ), read_command_value( vm, -1, depth + 1 ) );
+				sq_pop( vm, 2 );
+			}
+			sq_pop( vm, 1 );
+			return { std::move( values ) };
+		}
+		default: throw std::runtime_error( "Unsupported torrent command value" );
+		}
+	}
+
+	static void push_command_value( HSQUIRRELVM vm, const CommandValue &command )
+	{
+		const auto &value = command.value;
+		if ( const auto *item = std::get_if<bool>( &value ) ) sq_pushbool( vm, *item );
+		else if ( const auto *item = std::get_if<SQInteger>( &value ) ) sq_pushinteger( vm, *item );
+		else if ( const auto *item = std::get_if<std::string>( &value ) ) sq_pushstring( vm, item->data(), item->size() );
+		else if ( const auto *items = std::get_if<CommandValue::Array>( &value ) )
+		{
+			sq_newarray( vm, 0 );
+			for ( const CommandValue &entry : *items )
+			{
+				push_command_value( vm, entry );
+				sq_arrayappend( vm, -2 );
+			}
+		}
+		else if ( const auto *items = std::get_if<CommandValue::Table>( &value ) )
+		{
+			sq_newtable( vm );
+			for ( const auto &entry : *items )
+			{
+				sq_pushstring( vm, entry.first.data(), entry.first.size() );
+				push_command_value( vm, entry.second );
+				sq_newslot( vm, -3, SQFalse );
+			}
+		}
+		else sq_pushnull( vm );
+	}
+
+	SQInteger torrent_publish_missing( HSQUIRRELVM vm )
+	{
+		std::string emulator, name;
+		if ( sq_gettop( vm ) != 6 || !torrent_string( vm, 4, emulator ) || !torrent_emulator_id( emulator )
+			|| !torrent_string( vm, 5, name ) || !FeUtil::safe_relative_path( name ) )
+			return sq_throwerror( vm, "Invalid torrent ROM destination" );
+		try
+		{
+			const FeEmulatorInfo *emu = find_emulator( emulator );
+			if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
+			if ( rom_exists( *emu, name ) ) return 0;
+			return torrent_publish( vm );
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
+	}
+
+	static const std::string &command_string( const CommandValue &value )
+	{
+		const auto *text = std::get_if<std::string>( &value.value );
+		if ( !text ) throw std::runtime_error( "Torrent command requires a string" );
+		return *text;
+	}
+
+	static CommandValue::Table matching_members( const libtorrent::torrent_info &info,
+		const std::set<std::string> &wanted )
+	{
+		CommandValue::Table matches;
+		if ( wanted.empty() ) return matches;
+		const auto &storage = info.files();
+		const std::string prefix = info.name() + "/";
+		for ( const auto index : storage.file_range() )
+		{
+			if ( storage.pad_file_at( index ) || storage.file_size( index ) <= 0
+				|| ( storage.file_flags( index ) & libtorrent::file_storage::flag_symlink ) ) continue;
+			const std::string member = std::filesystem::u8path( storage.file_path( index ) ).generic_u8string();
+			if ( member.compare( 0, prefix.size(), prefix ) != 0 ) continue;
+			const std::string path = member.substr( prefix.size() );
+			if ( !wanted.count( path ) || !FeUtil::safe_relative_path( member ) ) continue;
+			CommandValue::Table entry;
+			entry.emplace( "member", CommandValue{ member } );
+			entry.emplace( "size", CommandValue{ static_cast<SQInteger>( storage.file_size( index ) ) } );
+			if ( !matches.emplace( path, CommandValue{ std::move( entry ) } ).second )
+				throw std::runtime_error( "Duplicate torrent member path" );
+		}
+		return matches;
+	}
+
+	CommandValue resolve_metainfo( const std::string &method, CommandValue::Array &args )
+	{
+		const bool fresh = method == "resolve";
+		if ( args.size() != ( fresh ? 3 : 2 ) )
+			throw std::runtime_error( "Invalid torrent metainfo lookup" );
+		const std::string &hash = command_string( args[fresh ? 1 : 0] );
+		const auto *paths = std::get_if<CommandValue::Array>( &args.back().value );
+		if ( !paths || paths->empty() || paths->size() > 257 )
+			throw std::runtime_error( "Expected one to 257 torrent paths" );
+		std::set<std::string> wanted;
+		for ( const CommandValue &value : *paths )
+		{
+			const std::string &path = command_string( value );
+			if ( !FeUtil::safe_relative_path( path ) ) throw std::runtime_error( "Unsafe torrent member path" );
+			wanted.insert( path );
+		}
+		auto &resolved = m_command_backend.resolved;
+		auto &order = m_command_backend.resolution_order;
+		if ( fresh )
+		{
+			auto *bytes = std::get_if<std::string>( &args.front().value );
+			if ( !bytes || bytes->empty() ) throw std::runtime_error( "Missing torrent metadata" );
+			libtorrent::error_code error;
+			auto info = std::make_shared<libtorrent::torrent_info>(
+				libtorrent::span<const char>( bytes->data(), bytes->size() ), error, libtorrent::from_span );
+			if ( error ) throw std::runtime_error( error.message() );
+			if ( !info->info_hashes().has_v1() ||
+				libtorrent::aux::to_hex( info->info_hashes().v1.to_string() ) != hash )
+				throw std::runtime_error( "Torrent v1 infohash does not match" );
+			if ( !resolved.count( hash ) ) order.push_back( hash );
+			resolved[hash] = { std::move( *bytes ), std::move( info ) };
+			while ( order.size() > 3 )
+			{
+				resolved.erase( order.front() );
+				order.pop_front();
+			}
+		}
+		const auto it = resolved.find( hash );
+		if ( it == resolved.end() ) throw std::runtime_error( "Torrent metadata is no longer cached" );
+		return { matching_members( *it->second.info, wanted ) };
+	}
+
+	static void advance_job( TorrentJob &job, const CommandValue::Array &add, const CommandValue::Array &retire )
+	{
+		namespace lt = libtorrent;
+		const auto info = job.handle.torrent_file();
+		if ( !info ) throw std::runtime_error( "Torrent metadata is unavailable" );
+		std::set<std::string> retiring;
+		for ( const CommandValue &value : retire )
+			if ( !retiring.insert( command_string( value ) ).second )
+				throw std::runtime_error( "Duplicate retired torrent member" );
+		for ( const TorrentFile &file : job.files )
+			if ( retiring.count( file.member ) && !job.ready && !job.ready_members.count( file.index ) )
+				throw std::runtime_error( "Cannot retire an unverified torrent member" );
+
+		std::set<std::string> requested;
+		for ( const CommandValue &value : add )
+		{
+			const std::string &member = command_string( value );
+			if ( !FeUtil::safe_relative_path( member ) || !requested.insert( member ).second )
+				throw std::runtime_error( "Invalid added torrent member" );
+		}
+		std::vector<TorrentFile> additions;
+		for ( const std::string &member : requested )
+		{
+			const auto entry = job.members.find( member );
+			if ( entry == job.members.end() ) throw std::runtime_error( "Added torrent member was not found" );
+			const int index = static_cast<int>( entry->second );
+			if ( std::any_of( job.files.begin(), job.files.end(),
+				[index]( const TorrentFile &file ) { return file.index == index; } ) )
+				throw std::runtime_error( "Torrent member is already active" );
+			additions.push_back( { index, member, info->files().file_size( entry->second ) } );
+		}
+
+		job.rolling = true;
+		job.files.erase( std::remove_if( job.files.begin(), job.files.end(),
+			[&job, &retiring]( const TorrentFile &file ) {
+				if ( !retiring.count( file.member ) ) return false;
+				job.ready_members.erase( file.index );
+				return true;
+			} ), job.files.end() );
+		if ( !additions.empty() )
+		{
+			job.ready = false;
+			for ( TorrentFile &file : additions )
+			{
+				job.priorities[file.index] = lt::default_priority;
+				job.files.push_back( std::move( file ) );
+			}
+			// Keep completed files selected until close: the peer session and its
+			// verified pieces stay intact while the active window advances.
+			job.handle.prioritize_files( job.priorities );
+		}
+	}
+
+	CommandValue run_command( const std::string &method, CommandValue::Array &args,
+		std::optional<FeEmulatorInfo> &emulator )
+	{
+		if ( method == "resolve" || method == "resolve_cached" ) return resolve_metainfo( method, args );
+		if ( !m_command_backend.vm )
+		{
+			m_command_backend.vm.reset( sq_open( 256 ) );
+			if ( !m_command_backend.vm ) throw std::runtime_error( "Could not open torrent worker VM" );
+			m_command_backend.torrent = std::make_unique<Impl>();
+			HSQUIRRELVM vm = m_command_backend.vm.get();
+			Sqrat::Table table( vm );
+			Impl &backend = *m_command_backend.torrent;
+			backend.add_callback<&Impl::torrent_start>( table, "start" );
+			backend.add_callback<&Impl::torrent_status>( table, "status" );
+			backend.add_callback<&Impl::torrent_focus>( table, "focus" );
+			backend.add_callback<&Impl::torrent_set_paused>( table, "set_paused" );
+			backend.add_callback<&Impl::torrent_close>( table, "close" );
+			backend.add_callback<&Impl::torrent_rom_exists>( table, "rom_exists" );
+			backend.add_callback<&Impl::torrent_publish_missing>( table, "publish_missing" );
+			Sqrat::RootTable( vm ).Bind( "torrent", table );
+		}
+		if ( method == "advance" )
+		{
+			const auto *id = args.size() == 3 ? std::get_if<SQInteger>( &args[0].value ) : nullptr;
+			if ( !id ) throw std::runtime_error( "Invalid torrent advance request" );
+			auto &jobs = m_command_backend.torrent->m_torrents.jobs;
+			const auto job = jobs.find( *id );
+			if ( job == jobs.end() ) throw std::runtime_error( "Unknown torrent id" );
+			const auto *add = std::get_if<CommandValue::Array>( &args[1].value );
+			const auto *retire = std::get_if<CommandValue::Array>( &args[2].value );
+			if ( !add || !retire || add->size() > 128 || retire->size() > 128 )
+				throw std::runtime_error( "Torrent advance accepts at most 128 members per list" );
+			advance_job( job->second, *add, *retire );
+			return {};
+		}
+		if ( method == "find_member" || method == "find_members" )
+		{
+			const auto *id = args.size() == 2 ? std::get_if<SQInteger>( &args[0].value ) : nullptr;
+			if ( !id ) throw std::runtime_error( "Invalid torrent member lookup" );
+			const auto &jobs = m_command_backend.torrent->m_torrents.jobs;
+			const auto job = jobs.find( *id );
+			if ( job == jobs.end() ) throw std::runtime_error( "Unknown torrent id" );
+			const auto info = job->second.handle.torrent_file();
+			if ( !info ) throw std::runtime_error( "Torrent metadata is unavailable" );
+			const std::string prefix = info->name() + "/";
+			const auto lookup = [&job, &info, &prefix]( const CommandValue &value ) -> CommandValue {
+				const std::string &path = command_string( value );
+				if ( !FeUtil::safe_relative_path( path ) ) throw std::runtime_error( "Unsafe torrent member path" );
+				const auto entry = job->second.members.find( prefix + path );
+				if ( entry == job->second.members.end() ) return {};
+				CommandValue::Table result;
+				result.emplace( "member", CommandValue{ entry->first } );
+				result.emplace( "size", CommandValue{
+					static_cast<SQInteger>( info->files().file_size( entry->second ) ) } );
+				return { std::move( result ) };
+			};
+			if ( method == "find_member" ) return lookup( args[1] );
+			const auto *paths = std::get_if<CommandValue::Array>( &args[1].value );
+			if ( !paths || paths->size() > 256 ) throw std::runtime_error( "Expected up to 256 torrent paths" );
+			CommandValue::Table matches;
+			for ( const CommandValue &value : *paths )
+			{
+				auto entry = lookup( value );
+				if ( !std::holds_alternative<std::monostate>( entry.value ) )
+					matches.emplace( command_string( value ), std::move( entry ) );
+			}
+			return { std::move( matches ) };
+		}
+
+		m_command_backend.torrent->m_command_emulator = std::move( emulator );
+		m_command_backend.torrent->tick();
+		HSQUIRRELVM vm = m_command_backend.vm.get();
+		struct StackReset
+		{
+			HSQUIRRELVM vm;
+			~StackReset() { sq_settop( vm, 0 ); }
+		} reset{ vm };
+		sq_pushroottable( vm );
+		sq_pushstring( vm, "torrent", -1 );
+		if ( SQ_FAILED( sq_get( vm, -2 ) ) ) throw std::runtime_error( "Torrent worker is unavailable" );
+		const std::string *prepared = nullptr;
+		bool rolling = false;
+		if ( method == "start_resolved" )
+		{
+			if ( args.size() == 3 )
+			{
+				const auto *flag = std::get_if<bool>( &args.back().value );
+				if ( !flag ) throw std::runtime_error( "Invalid resolved torrent mode" );
+				rolling = *flag;
+				args.pop_back();
+			}
+			if ( args.size() != 2 ) throw std::runtime_error( "Invalid resolved torrent start" );
+			const auto it = m_command_backend.resolved.find( command_string( args[0] ) );
+			if ( it == m_command_backend.resolved.end() ) throw std::runtime_error( "Torrent metadata is no longer cached" );
+			prepared = &it->second.bytes;
+		}
+		sq_pushstring( vm, prepared ? "start" : method.c_str(), -1 );
+		if ( SQ_FAILED( sq_get( vm, -2 ) ) ) throw std::runtime_error( "Unknown torrent worker command" );
+		sq_push( vm, -2 );
+		for ( std::size_t i = 0; i < args.size(); ++i )
+		{
+			if ( prepared && i == 0 ) sq_pushstring( vm, prepared->data(), prepared->size() );
+			else push_command_value( vm, args[i] );
+		}
+		if ( SQ_FAILED( sq_call( vm, args.size() + 1, SQTrue, SQFalse ) ) )
+		{
+			sq_getlasterror( vm );
+			std::string error;
+			if ( !torrent_string( vm, -1, error ) ) error = "Torrent worker command failed";
+			throw std::runtime_error( error );
+		}
+		auto result = read_command_value( vm, -1 );
+		if ( rolling )
+		{
+			const auto id = std::get<SQInteger>( result.value );
+			m_command_backend.torrent->m_torrents.jobs.at( id ).rolling = true;
+		}
+		return result;
+	}
+
+	SQInteger torrent_submit( HSQUIRRELVM vm )
+	{
+		std::string method;
+		if ( ( !m_settings && m_worker_user_dir.empty() ) || sq_gettop( vm ) != 3 || !torrent_string( vm, 2, method ) || sq_gettype( vm, 3 ) != OT_ARRAY )
+			return sq_throwerror( vm, "torrent.submit requires a command and argument array" );
+		if ( method != "start" && method != "status" && method != "focus" && method != "set_paused"
+			&& method != "close" && method != "rom_exists" && method != "publish_missing"
+			&& method != "resolve" && method != "resolve_cached" && method != "start_resolved"
+			&& method != "find_member" && method != "find_members" && method != "advance" )
+			return sq_throwerror( vm, "Unknown torrent worker command" );
+		if ( m_command_results.size() >= 64 ) return sq_throwerror( vm, "Too many pending torrent commands" );
+		try
+		{
+			auto value = read_command_value( vm, 3 );
+			auto args = std::get<CommandValue::Array>( std::move( value.value ) );
+			if ( method == "resolve" )
+			{
+#ifdef USE_LIBCURL
+				const auto *fetch_id = args.size() == 3 ? std::get_if<SQInteger>( &args[0].value ) : nullptr;
+				if ( !fetch_id ) return sq_throwerror( vm, "Expected a completed torrent metadata request" );
+				const auto fetch = m_torrent_fetches.find( *fetch_id );
+				if ( fetch == m_torrent_fetches.end() || !fetch->second.result || !fetch->second.result->first )
+					return sq_throwerror( vm, "Torrent metadata is not ready" );
+				args[0].value = std::move( fetch->second.result->second );
+				m_torrent_fetches.erase( fetch );
+#else
+				return sq_throwerror( vm, "Torrent metadata fetch is unavailable" );
+#endif
+			}
+			std::optional<FeEmulatorInfo> emulator;
+			if ( method == "publish_missing" || method == "rom_exists" )
+			{
+				const std::size_t count = method == "publish_missing" ? 5 : 2;
+				const std::size_t slot = method == "publish_missing" ? 2 : 0;
+				const auto *id = args.size() == count ? std::get_if<std::string>( &args[slot].value ) : nullptr;
+				if ( !id || !torrent_emulator_id( *id ) ) return sq_throwerror( vm, "Invalid emulator id" );
+				const auto *configured = find_emulator( *id );
+				if ( !configured ) return sq_throwerror( vm, "Emulator is not configured" );
+				emulator = *configured;
+			}
+			const SQInteger id = m_next_command++;
+			m_command_results.emplace( id, m_command_worker.submit(
+				[this, method = std::move( method ), args = std::move( args ), emulator = std::move( emulator )]() mutable {
+					return run_command( method, args, emulator );
+				} ) );
+			sq_pushinteger( vm, id );
+			return 1;
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
+	}
+
+	SQInteger torrent_take( HSQUIRRELVM vm )
+	{
+		SQInteger id;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) )
+			return sq_throwerror( vm, "torrent.take requires a command id" );
+		const auto it = m_command_results.find( id );
+		if ( it == m_command_results.end() ) return sq_throwerror( vm, "Unknown torrent command id" );
+		if ( it->second.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready )
+		{
+			sq_pushnull( vm );
+			return 1;
+		}
+		auto result = std::move( it->second );
+		m_command_results.erase( it );
+		try
+		{
+			sq_newtable( vm );
+			sq_pushstring( vm, "value", -1 );
+			push_command_value( vm, result.get() );
+			sq_newslot( vm, -3, SQFalse );
+			return 1;
+		}
+		catch ( const std::exception &e )
+		{
+			return sq_throwerror( vm, e.what() );
+		}
+	}
+
+	SQInteger torrent_forget( HSQUIRRELVM vm )
+	{
+		SQInteger id;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) )
+			return sq_throwerror( vm, "torrent.forget requires a command id" );
+		m_command_results.erase( id );
+		return 0;
+	}
+
 	template <SQInteger ( Impl::*Callback )( HSQUIRRELVM )>
 	void add_callback( Sqrat::Table &table, const char *name )
 	{
@@ -677,10 +1723,15 @@ struct FeTorrent::Impl
 		return ( static_cast<Impl *>( context )->*Callback )( vm );
 	}
 
-	void bind( Sqrat::Table &torrent )
+	void bind( Sqrat::Table &torrent, bool local )
 	{
 		add_callback<&Impl::torrent_start>( torrent, "start" );
+		add_callback<&Impl::torrent_submit>( torrent, "submit" );
+		add_callback<&Impl::torrent_take>( torrent, "take" );
+		add_callback<&Impl::torrent_forget>( torrent, "forget" );
 		add_callback<&Impl::torrent_status>( torrent, "status" );
+		add_callback<&Impl::torrent_focus>( torrent, "focus" );
+		add_callback<&Impl::torrent_set_paused>( torrent, "set_paused" );
 		add_callback<&Impl::torrent_close>( torrent, "close" );
 #ifdef USE_LIBCURL
 		add_callback<&Impl::torrent_fetch>( torrent, "fetch" );
@@ -688,17 +1739,37 @@ struct FeTorrent::Impl
 		add_callback<&Impl::torrent_fetch_close>( torrent, "fetch_close" );
 #endif
 		add_callback<&Impl::torrent_rom_exists>( torrent, "rom_exists" );
+		add_callback<&Impl::torrent_rom_scan>( torrent, "rom_scan" );
+		add_callback<&Impl::torrent_rom_scan_take>( torrent, "rom_scan_take" );
+		add_callback<&Impl::torrent_rom_scan_close>( torrent, "rom_scan_close" );
 		add_callback<&Impl::torrent_publish>( torrent, "publish" );
+		add_callback<&Impl::torrent_zip_get_dir>( torrent, "zip_get_dir" );
+		add_callback<&Impl::torrent_zip_extract_file>( torrent, "zip_extract_file" );
+		if ( local )
+		{
+			add_callback<&Impl::firmware>( torrent, "firmware" );
+			add_callback<&Impl::publish_playlist>( torrent, "publish_playlist" );
+		}
 	}
 };
 
-FeTorrent::FeTorrent( FeSettings &settings ) : m_impl( std::make_unique<Impl>( settings ) ) {}
+FeTorrent::FeTorrent( FeSettings &settings, std::function<bool( const std::string & )> confirm_install )
+	: m_impl( std::make_unique<Impl>( settings, std::move( confirm_install ) ) ) {}
+
+FeTorrent::FeTorrent( const std::string &user_dir,
+	std::function<bool( const std::string & )> confirm_install )
+	: m_impl( std::make_unique<Impl>( user_dir, std::move( confirm_install ) ) ) {}
 
 FeTorrent::~FeTorrent() = default;
 
-void FeTorrent::bind( Sqrat::Table &torrent )
+void FeTorrent::refresh_emulators()
 {
-	m_impl->bind( torrent );
+	m_impl->m_worker_emulator.reset();
+}
+
+void FeTorrent::bind( Sqrat::Table &torrent, bool local )
+{
+	m_impl->bind( torrent, local );
 }
 
 void FeTorrent::tick()

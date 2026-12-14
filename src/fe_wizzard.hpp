@@ -38,7 +38,7 @@ public:
 	virtual const std::string &name() const = 0;
 	virtual void prepare() = 0;
 	virtual bool tick() = 0;
-	virtual std::string artwork_progress() const = 0;
+	virtual std::string status_text() const = 0;
 	virtual bool handle_signal( FeInputMap::Command command ) = 0;
 	virtual bool take_settings_changed() = 0;
 };
