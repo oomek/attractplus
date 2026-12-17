@@ -542,7 +542,7 @@ LIBTORRENT_LIBS = "$(LIBTORRENT_ARCHIVE)" $(filter-out -ltorrent-rasterbar,$(she
 _OBJ += fe_torrent.o
 $(OBJ_DIR)/fe_torrent.o: TARGET_CFLAGS = $$($(PKG_CONFIG) --cflags "$(LIBTORRENT_PC)")
 $(OBJ_DIR)/fe_wizzard.o $(OBJ_DIR)/fe_torrent.o: $(SRC_DIR)/fe_torrent.hpp
-$(OBJ_DIR)/fe_torrent.o: $(LIBTORRENT_TOKEN)
+$(OBJ_DIR)/fe_torrent.o: $(LIBTORRENT_TOKEN) $(SRC_DIR)/fe_torrent_content.hpp
 
 ifneq ($(DEB_HOST_GNU_TYPE),)
  ifneq ($(DEB_BUILD_GNU_TYPE),$(DEB_HOST_GNU_TYPE))

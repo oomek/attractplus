@@ -44,6 +44,14 @@
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 #include "nowide/fstream.hpp"
+#include "nowide/cstdlib.hpp"
+
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+#include "fe_wizzard_package.hpp"
+#ifdef SDL_PLATFORM_MACOS
+#include <sys/sysctl.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1134,7 +1142,7 @@ class FeWizzard final : public FeWizzardMenu
 		return 1;
 	}
 
-	static SQInteger read_config( HSQUIRRELVM vm )
+	static SQInteger read_config_file( HSQUIRRELVM vm, bool configured_core_info )
 	{
 		namespace fs = std::filesystem;
 		const SQChar *filename = nullptr;
@@ -1145,8 +1153,15 @@ class FeWizzard final : public FeWizzardMenu
 		{
 			const auto path = fs::u8path( filename );
 			const auto extension = lowercase( path.extension().u8string() );
-			if ( !path.is_absolute() || ( extension != ".cfg" && extension != ".opt" ) )
-				throw std::runtime_error( "Expected an absolute .cfg or .opt configuration filename" );
+			const bool core_info = extension == ".info";
+			const auto filename = lowercase( path.filename().u8string() );
+			const std::string suffix = "_libretro.info";
+			if ( !path.is_absolute() || ( extension != ".cfg" && extension != ".opt" && !core_info )
+				|| ( configured_core_info && !core_info )
+				|| ( core_info && ( ( !configured_core_info && path.parent_path().filename() != "info" )
+					|| filename.size() <= suffix.size()
+					|| filename.compare( filename.size() - suffix.size(), suffix.size(), suffix ) != 0 ) ) )
+				throw std::runtime_error( "Expected an absolute configuration or libretro core info filename" );
 			const auto file = FeUtil::extended_path( path );
 			std::error_code error;
 			const auto status = fs::symlink_status( file, error );
@@ -1156,7 +1171,7 @@ class FeWizzard final : public FeWizzardMenu
 				return 1;
 			}
 			if ( !FeUtil::plain_file( file ) ) throw std::runtime_error( "Invalid configuration file: " + path.u8string() );
-			constexpr int limit = 1024 * 1024;
+			const int limit = core_info ? 16 * 1024 : 1024 * 1024;
 			nowide::ifstream input( file.u8string(), std::ios::binary );
 			std::string text( limit + 1, '\0' );
 			input.read( text.data(), text.size() );
@@ -1171,6 +1186,9 @@ class FeWizzard final : public FeWizzardMenu
 			return sq_throwerror( vm, error.what() );
 		}
 	}
+
+	static SQInteger read_config( HSQUIRRELVM vm ) { return read_config_file( vm, false ); }
+	static SQInteger package_core_info( HSQUIRRELVM vm ) { return read_config_file( vm, true ); }
 
 	static SQInteger get_imports( HSQUIRRELVM vm )
 	{
@@ -1621,6 +1639,270 @@ class FeWizzard final : public FeWizzardMenu
 			return sq_throwerror( vm, error.what() );
 		}
 	}
+
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+	template <typename Function>
+	auto package_progress( const std::string &title, Function function )
+	{
+		FeWizzardPackage::Transfer transfer;
+		const auto previous_title = std::exchange( m_progress_title, title );
+		const auto previous_detail = std::exchange( m_progress_detail, {} );
+		const auto previous_percent = std::exchange( m_progress_percent, -1 );
+		const bool previous_cancel = std::exchange( m_cancelled, false );
+		struct Restore
+		{
+			FeWizzard &self;
+			std::string title, detail;
+			int percent;
+			bool cancelled;
+			~Restore()
+			{
+				self.m_progress_title = std::move( title );
+				self.m_progress_detail = std::move( detail );
+				self.m_progress_percent = percent;
+				self.m_cancelled = cancelled;
+			}
+		} restore{ *this, previous_title, previous_detail, previous_percent, previous_cancel };
+		auto pending = std::async( std::launch::async, function, std::ref( transfer ) );
+		while ( pending.wait_for( std::chrono::milliseconds( 40 ) ) != std::future_status::ready )
+		{
+			if ( transfer.cancel ) continue;
+			const auto percent = transfer.percent.load();
+			if ( !show_progress( percent > 0 && percent < 100 ? std::to_string( percent ) + "%" : "" ) )
+				transfer.cancel = true;
+		}
+		return pending.get();
+	}
+
+	static SQInteger package_architecture( HSQUIRRELVM vm )
+	{
+		const SQChar *path = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &path ) ) )
+			return sq_throwerror( vm, "Expected the emulator executable path" );
+		try
+		{
+			auto architecture = FeWizzardPackage::architecture( std::filesystem::u8path( path ) );
+#ifdef SDL_PLATFORM_MACOS
+			int arm = 0;
+			std::size_t size = sizeof( arm );
+			if ( architecture == "universal" )
+				architecture = sysctlbyname( "hw.optional.arm64", &arm, &size, nullptr, 0 ) == 0 && arm
+					? "arm64" : "x86_64";
+#endif
+			sq_pushstring( vm, architecture.c_str(), architecture.size() );
+			return 1;
+		}
+		catch ( const std::exception &error ) { return sq_throwerror( vm, error.what() ); }
+	}
+
+	static SQInteger package_path( HSQUIRRELVM vm )
+	{
+		const SQChar *path = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &path ) ) )
+			return sq_throwerror( vm, "Expected a path" );
+		std::string expanded = path;
+#ifndef SDL_PLATFORM_WINDOWS
+		const char *xdg = nowide::getenv( "XDG_CONFIG_HOME" );
+		if ( expanded.compare( 0, 17, "$XDG_CONFIG_HOME/" ) == 0 )
+			expanded.replace( 0, 16, xdg && *xdg ? xdg : "~/.config" );
+#endif
+		expanded = clean_path( expanded );
+		sq_pushstring( vm, expanded.c_str(), expanded.size() );
+		return 1;
+	}
+
+	static SQInteger package_file_exists( HSQUIRRELVM vm )
+	{
+		const SQChar *path = nullptr;
+		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &path ) ) )
+			return sq_throwerror( vm, "Expected an absolute path" );
+		try
+		{
+			const auto file = std::filesystem::u8path( path );
+			sq_pushbool( vm, file.is_absolute() && FeUtil::plain_file( file ) );
+			return 1;
+		}
+		catch ( const std::exception &error ) { return sq_throwerror( vm, error.what() ); }
+	}
+
+	static SQInteger package_components( HSQUIRRELVM vm )
+	{
+		namespace fs = std::filesystem;
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *bin = nullptr, *info = nullptr, *suffix = nullptr, *feed = nullptr, *manifest = nullptr;
+		if ( sq_gettop( vm ) != 6 || SQ_FAILED( sq_getstring( vm, 2, &bin ) )
+			|| SQ_FAILED( sq_getstring( vm, 3, &info ) ) || SQ_FAILED( sq_getstring( vm, 4, &suffix ) )
+			|| !emulator_component_name( suffix ) || SQ_FAILED( sq_getstring( vm, 5, &feed ) )
+			|| SQ_FAILED( sq_getstring( vm, 6, &manifest ) ) )
+			return sq_throwerror( vm, "Invalid component catalog request" );
+		try
+		{
+			using namespace FeWizzardPackage;
+			const auto binaries = fs::u8path( bin ), metadata = fs::u8path( info );
+			if ( !binaries.is_absolute() || !metadata.is_absolute() )
+				throw std::runtime_error( "Component directories must be absolute" );
+			struct Entry { std::string info, crc; bool installed = false; };
+			const auto entries = self.package_progress( "Checking emulator components", [&]( Transfer &transfer )
+			{
+				std::map<std::string, Entry> entries;
+				if ( fs::is_directory( binaries ) )
+				{
+					for ( const auto &file : fs::directory_iterator( binaries ) )
+					{
+						if ( transfer.cancel ) throw std::runtime_error( "Cancelled" );
+						const auto leaf = file.path().filename().u8string();
+						if ( !emulator_component_name( leaf ) || !ends_with( leaf, suffix ) ||
+							!FeUtil::plain_file( file.path() ) ) continue;
+						auto &entry = entries[leaf];
+						entry.installed = true;
+						const auto path = metadata / ( file.path().stem().u8string() + ".info" );
+						if ( FeUtil::plain_file( path ) && fs::file_size( path ) <= 16384 )
+						{
+							nowide::ifstream in( path.u8string(), std::ios::binary );
+							entry.info.assign( std::istreambuf_iterator<char>( in ), {} );
+							if ( !in || entry.info.find( '\0' ) != std::string::npos ) entry.info.clear();
+						}
+					}
+				}
+				if ( !*feed || !*manifest ) return entries;
+				std::istringstream index( fetch( feed, 1024 * 1024, transfer ) );
+				std::string line;
+				while ( std::getline( index, line ) )
+				{
+					if ( transfer.cancel ) throw std::runtime_error( "Cancelled" );
+					std::istringstream row( line );
+					std::string date, crc, name, extra;
+					if ( !( row >> date >> crc >> name ) || row >> extra || crc.size() != 8 ||
+						crc.find_first_not_of( "0123456789abcdefABCDEF" ) != std::string::npos ||
+						!emulator_component_name( name ) || !ends_with( name, std::string( suffix ) + ".zip" ) )
+						continue;
+					name.resize( name.size() - 4 );
+					entries[name].crc = lowercase( crc );
+				}
+				if ( entries.empty() ) throw std::runtime_error( "No packages in the component feed" );
+				const auto bytes = fetch( manifest, 8 * 1024 * 1024, transfer );
+				const std::string extension = fs::u8path( suffix ).extension().u8string();
+				visit_zip( bytes, transfer, [&]( archive *zip, archive_entry *member, const std::string &name )
+				{
+					if ( !ends_with( name, ".info" ) ) return;
+					const auto entry = entries.find( name.substr( 0, name.size() - 5 ) + extension );
+					if ( entry != entries.end() && entry->second.info.empty() )
+					{
+						auto text = extract( zip, member, 16384 );
+						if ( text.find( '\0' ) == std::string::npos ) entry->second.info = std::move( text );
+					}
+				} );
+				return entries;
+			} );
+			Sqrat::Array result( vm );
+			for ( const auto &[name, entry] : entries )
+			{
+				if ( entry.info.empty() ) continue;
+				Sqrat::Table item( vm );
+				item.SetValue( "file", ( binaries / name ).generic_u8string() );
+				item.SetValue( "leaf", name );
+				item.SetValue( "info", entry.info );
+				item.SetValue( "installed", entry.installed );
+				item.SetValue( "crc", entry.crc );
+				result.Append( item );
+			}
+			sq_pushobject( vm, result.GetObject() );
+			return 1;
+		}
+		catch ( const std::exception &error ) { return sq_throwerror( vm, error.what() ); }
+	}
+
+	static SQInteger package_install( HSQUIRRELVM vm )
+	{
+		namespace fs = std::filesystem;
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const SQChar *source = nullptr, *file = nullptr, *metadata = nullptr, *info = nullptr, *crc = nullptr;
+		const auto top = sq_gettop( vm );
+		if ( top != 6 || SQ_FAILED( sq_getstring( vm, 2, &source ) ) ||
+			SQ_FAILED( sq_getstring( vm, 3, &file ) ) || SQ_FAILED( sq_getstring( vm, 4, &metadata ) ) ||
+			SQ_FAILED( sq_getstring( vm, 5, &info ) ) || SQ_FAILED( sq_getstring( vm, 6, &crc ) ) ||
+			sq_getsize( vm, 5 ) <= 0 || sq_getsize( vm, 5 ) > 16384 )
+			return sq_throwerror( vm, "Invalid component installation request" );
+		try
+		{
+			using namespace FeWizzardPackage;
+			const auto target = fs::u8path( file ), meta = fs::u8path( metadata );
+			const auto leaf = target.filename().u8string();
+			const auto extension = target.extension().u8string();
+			const std::string url = source, expected = crc, info_text( info, sq_getsize( vm, 5 ) );
+			if ( info_text.find( '\0' ) != std::string::npos ) throw std::runtime_error( "Invalid component info" );
+			if ( !target.is_absolute() || !meta.is_absolute() || !emulator_component_name( leaf ) ||
+				( extension != ".so" && extension != ".dylib" && extension != ".dll" ) ||
+				meta.filename().u8string() != target.stem().u8string() + ".info" ||
+				expected.size() != 8 || expected.find_first_not_of( "0123456789abcdef" ) != std::string::npos ||
+				!ends_with( url, "/" + leaf + ".zip" ) || !wizzard_line( url ) || !wizzard_line( file ) ||
+				!wizzard_line( metadata ) )
+				throw std::runtime_error( "Invalid component source or destination" );
+			const int selection = self.m_overlay.common_list_dialog(
+				"Download and install " + leaf + "?\n" + url + "\n" + target.u8string(),
+				{ "Install", "Cancel" }, 1, 1 );
+			self.m_overlay.clear_menu_command();
+			if ( selection == FeOverlay::ExitToDesktop ) self.m_window.close();
+			if ( selection != 0 ) { sq_pushbool( vm, SQFalse ); return 1; }
+			const auto success = self.package_progress( "Installing " + leaf, [&]( Transfer &transfer )
+			{
+				if ( occupied( target ) ) throw std::runtime_error( "Component already exists; nothing overwritten" );
+				for ( const auto &directory : { target.parent_path(), meta.parent_path() } )
+				{
+					if ( !occupied( directory ) && FeUtil::plain_directory( directory.parent_path() ) )
+						fs::create_directory( directory );
+					if ( !FeUtil::plain_directory( directory ) )
+						throw std::runtime_error( "Use writable Cores and Core Info directories in the emulator settings" );
+				}
+				auto package = fetch( url, 384ull * 1024 * 1024, transfer );
+				std::string binary;
+				visit_zip( package, transfer, [&]( archive *zip, archive_entry *entry, const std::string &name )
+				{
+					if ( name != leaf ) return;
+					if ( !binary.empty() ) throw std::runtime_error( "Duplicate library in component ZIP" );
+					binary = extract( zip, entry, 512ull * 1024 * 1024 );
+				} );
+				std::string().swap( package );
+				if ( binary.empty() || lowercase( get_crc32( binary.data(), static_cast<int>( binary.size() ) ) ) != expected )
+					throw std::runtime_error( "Component does not match the official feed checksum; try again" );
+				const auto signature = fetch( url.substr( 0, url.size() - 4 ) + ".sig", 4096, transfer, true );
+				if ( transfer.cancel ) throw std::runtime_error( "Cancelled" );
+				const auto sig = fs::u8path( target.u8string() + ".sig" );
+				const bool added_signature = !signature.empty() && publish( sig, signature );
+				if ( !added_signature && occupied( sig ) )
+				{
+					if ( signature.empty() || !FeUtil::plain_file( sig ) || fs::file_size( sig ) != signature.size() )
+						throw std::runtime_error( "A different signature already exists for this component; nothing overwritten" );
+					nowide::ifstream in( sig.u8string(), std::ios::binary );
+					const std::string existing( std::istreambuf_iterator<char>( in ), {} );
+					if ( existing != signature )
+						throw std::runtime_error( "A different signature already exists for this component; nothing overwritten" );
+				}
+				bool added_info = false;
+				try
+				{
+					added_info = publish( meta, info_text );
+					if ( !added_info && !FeUtil::plain_file( meta ) )
+						throw std::runtime_error( "Invalid existing component info file" );
+					if ( !publish( target, binary ) )
+						throw std::runtime_error( "Component already exists; nothing overwritten" );
+				}
+				catch ( ... )
+				{
+					std::error_code error;
+					if ( added_info ) fs::remove( meta, error );
+					if ( added_signature ) fs::remove( sig, error );
+					throw;
+				}
+				return true;
+			} );
+			sq_pushbool( vm, success );
+			return 1;
+		}
+		catch ( const std::exception &error ) { return sq_throwerror( vm, error.what() ); }
+	}
+#endif
+
 
 	static SQInteger has_emulator_config( HSQUIRRELVM vm )
 	{
@@ -2163,6 +2445,17 @@ public:
 		wizzard.SquirrelFunc( "configure_emulator", &configure_emulator );
 		wizzard.SquirrelFunc( "emulator_path", &emulator_path );
 		wizzard.SquirrelFunc( "emulator_components", &emulator_components );
+#if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
+		if ( m_local )
+		{
+			wizzard.SquirrelFunc( "package_components", &package_components );
+			wizzard.SquirrelFunc( "package_architecture", &package_architecture );
+			wizzard.SquirrelFunc( "package_path", &package_path );
+			wizzard.SquirrelFunc( "package_file_exists", &package_file_exists );
+			wizzard.SquirrelFunc( "package_install", &package_install );
+			wizzard.SquirrelFunc( "package_core_info", &package_core_info );
+		}
+#endif
 		wizzard.SquirrelFunc( "has_emulator_config", &has_emulator_config );
 		wizzard.SetValue( "platform",
 #ifdef SDL_PLATFORM_WINDOWS

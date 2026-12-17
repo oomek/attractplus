@@ -23,6 +23,7 @@
 #include "fe_torrent.hpp"
 #include "fe_settings.hpp"
 #include "fe_util.hpp"
+#include "fe_torrent_content.hpp"
 #include "nowide/fstream.hpp"
 #include "zip.hpp"
 
@@ -139,16 +140,19 @@ struct FeTorrent::Impl
 	std::function<bool( const std::string & )> m_confirm_install;
 
 	explicit Impl( FeSettings &settings, std::function<bool( const std::string & )> confirm_install )
-		: m_confirm_install( std::move( confirm_install ) ), m_settings( &settings ) {}
+		: m_confirm_install( std::move( confirm_install ) ), m_settings( &settings ),
+		  m_torrent_cache( torrent_cache( settings.get_user_dir() ) ) {}
 
 	Impl( const std::string &user_dir, std::function<bool( const std::string & )> confirm_install )
-		: m_confirm_install( std::move( confirm_install ) ), m_worker_user_dir( user_dir ) {}
+		: m_confirm_install( std::move( confirm_install ) ), m_worker_user_dir( user_dir ),
+		  m_torrent_cache( torrent_cache( user_dir ) ) {}
 
-	Impl() = default;
+	explicit Impl( const std::filesystem::path &cache ) : m_torrent_cache( cache ) {}
 
 	~Impl()
 	{
 		for ( auto &entry : m_rom_scans ) entry.second.cancelled->store( true );
+		for ( auto &entry : m_publish_cancellations ) entry.second->store( true );
 #ifdef USE_LIBCURL
 		for ( auto &entry : m_torrent_fetches ) *entry.second.cancelled = true;
 		m_torrent_fetches.clear();
@@ -165,8 +169,17 @@ struct FeTorrent::Impl
 
 	FeSettings *m_settings = nullptr;
 	const std::string m_worker_user_dir;
+	const std::filesystem::path m_torrent_cache;
+
+	static std::filesystem::path torrent_cache( const std::string &user_dir )
+	{
+		if ( user_dir.empty() ) return {};
+		return std::filesystem::absolute( std::filesystem::u8path( user_dir ) ) / FE_CACHE_SUBDIR / "wizzard-torrent";
+	}
 	mutable std::optional<FeEmulatorInfo> m_worker_emulator;
 	std::optional<FeEmulatorInfo> m_command_emulator;
+	std::map<std::filesystem::path, FeTorrentContent::Probe> m_core_probes;
+	std::shared_ptr<std::atomic_bool> m_publish_cancelled;
 
 	const FeEmulatorInfo *find_emulator( const std::string &id ) const
 	{
@@ -236,7 +249,7 @@ struct FeTorrent::Impl
 			if ( error ) FeLog() << "Could not remove torrent staging: " << error.message() << std::endl;
 		}
 
-		void open( bool needs_dht )
+		void open( bool needs_dht, const std::filesystem::path &cache )
 		{
 			namespace lt = libtorrent;
 			if ( session )
@@ -252,11 +265,16 @@ struct FeTorrent::Impl
 			}
 			if ( stage.empty() )
 			{
-				const std::filesystem::path temp = std::filesystem::temp_directory_path();
+				if ( cache.empty() ) throw std::runtime_error( "No profile cache for torrent staging" );
+				const auto parent = cache.parent_path();
+				std::filesystem::create_directory( parent );
+				if ( !FeUtil::plain_directory( parent ) ) throw std::runtime_error( "Invalid profile cache directory" );
+				std::filesystem::create_directory( cache );
+				if ( !FeUtil::plain_directory( cache ) ) throw std::runtime_error( "Invalid torrent staging directory" );
 				std::random_device random;
 				for ( int i = 0; i < 16; ++i )
 				{
-					const std::filesystem::path candidate = temp / ( "attractplus-torrent-" + std::to_string( random() ) );
+					const std::filesystem::path candidate = cache / ( "session-" + std::to_string( random() ) );
 					if ( !std::filesystem::create_directory( candidate ) ) continue;
 					stage = candidate;
 					break;
@@ -681,6 +699,159 @@ struct FeTorrent::Impl
 		return message;
 	}
 
+
+#ifdef USE_LIBARCHIVE
+	std::filesystem::path publish_archive_content( const std::filesystem::path &source,
+		const std::string &emulator, const std::string &name, const FeTorrentContent::Core &core )
+	{
+		namespace fs = std::filesystem;
+		using namespace FeTorrentContent;
+		constexpr std::uintmax_t max_content = 64ULL * 1024 * 1024 * 1024;
+		const auto check = [this] {
+			if ( m_publish_cancelled && m_publish_cancelled->load() ) throw std::runtime_error( "Download cancelled" );
+		};
+		if ( !core.block_extract && !core.extensions.count( ".cue" ) ) return {};
+		check();
+		const auto entries = members( source );
+		std::vector<Member> cue, supported;
+		for ( const auto &entry : entries )
+		{
+			const std::string ext = fs::u8path( entry.first ).extension().u8string();
+			if ( ext == ".cue" ) cue.push_back( entry.second );
+			if ( core.extensions.count( ext ) && ext != ".m3u" && ext != ".cue" )
+				supported.push_back( entry.second );
+		}
+
+		const auto extract = [&]( const Member &member, const fs::path &target ) {
+			nowide::ofstream output( target.u8string(), std::ios::binary );
+			if ( !output ) throw std::runtime_error( "Could not create extracted content" );
+			stream_member( source, member, max_content, [&]( const char *bytes, std::size_t length ) {
+				output.write( bytes, length );
+				if ( !output ) throw std::runtime_error( "Could not write extracted content" );
+			}, check );
+			output.close();
+			if ( !output ) throw std::runtime_error( "Could not finish extracted content" );
+		};
+
+		if ( cue.empty() || !core.extensions.count( ".cue" ) )
+		{
+			if ( !core.block_extract && cue.empty() ) return {};
+			// An unsupported cue cannot be replaced with one of its raw tracks.
+			if ( !cue.empty() )
+				supported.erase( std::remove_if( supported.begin(), supported.end(), []( const Member &entry ) {
+					const auto ext = fs::u8path( lower( entry.name ) ).extension().u8string();
+					return ext != ".chd" && ext != ".iso";
+				} ), supported.end() );
+			if ( supported.size() != 1 ) throw std::runtime_error( "ZIP does not contain one unambiguous file supported by the selected core" );
+			const auto &member = supported.front();
+			const auto ext = fs::u8path( lower( member.name ) ).extension().u8string();
+			const auto destination = fs::path( FeUtil::extended_path( torrent_rom_destination( emulator, name, ext, true ) ) );
+			const PublishFile temp( destination );
+			extract( member, temp.file );
+			check();
+			temp.commit( destination );
+			return destination;
+		}
+
+		if ( cue.size() != 1 ) throw std::runtime_error( "ZIP contains multiple disc cue sheets" );
+		const auto destination = FeUtil::extended_path( torrent_rom_destination( emulator, name, ".cue", true ) );
+		const auto stem = destination.stem().u8string();
+		std::string text;
+		stream_member( source, cue.front(), 256 * 1024, [&]( const char *bytes, std::size_t length ) {
+			text.append( bytes, length );
+		}, check );
+		if ( text.compare( 0, 3, "\xef\xbb\xbf" ) == 0 ) text.erase( 0, 3 );
+		if ( text.find( '\0' ) != std::string::npos ) throw std::runtime_error( "Invalid disc cue sheet" );
+		std::istringstream lines( text );
+		std::string line, rewritten;
+		std::map<std::string, std::string> refs;
+		std::vector<std::pair<Member, fs::path>> tracks;
+		std::uintmax_t total = 0;
+		while ( std::getline( lines, line ) )
+		{
+			if ( !line.empty() && line.back() == '\r' ) line.pop_back();
+			const auto start = line.find_first_not_of( " \t" );
+			if ( start != std::string::npos )
+			{
+				const auto end = line.find_first_of( " \t", start );
+				const auto directive = lower( line.substr( start, end - start ) );
+				if ( directive == "cdtextfile" ) throw std::runtime_error( "External CD-TEXT files are not supported" );
+				if ( directive == "file" )
+				{
+					const auto first = line.find_first_not_of( " \t", end );
+					if ( first == std::string::npos ) throw std::runtime_error( "Missing cue track name" );
+					const bool quoted = line[first] == '"';
+					const auto last = quoted ? line.find( '"', first + 1 ) : line.find_first_of( " \t", first );
+					if ( last == std::string::npos ) throw std::runtime_error( "Invalid cue track name" );
+					std::string ref = line.substr( first + quoted, last - first - quoted );
+					std::replace( ref.begin(), ref.end(), '\\', '/' );
+					if ( !FeUtil::safe_relative_path( ref ) ) throw std::runtime_error( "Unsafe cue track path" );
+					const auto base = fs::u8path( cue.front().name ).parent_path();
+					const auto key = lower( ( base / fs::u8path( ref ) ).generic_u8string() );
+					const auto match = entries.find( key );
+					if ( match == entries.end() ) throw std::runtime_error( "Missing cue track: " + ref );
+					const auto type_start = line.find_first_not_of( " \t", last + quoted );
+					if ( type_start == std::string::npos ) throw std::runtime_error( "Missing cue track type" );
+					const auto type_end = line.find_last_not_of( " \t" );
+					const auto type = lower( line.substr( type_start, type_end - type_start + 1 ) );
+					if ( type != "binary" && type != "motorola" && type != "wave" && type != "mp3" && type != "aiff" )
+						throw std::runtime_error( "Unsupported cue track type" );
+					auto target = refs.find( key );
+					if ( target == refs.end() )
+					{
+						const auto ext = fs::u8path( key ).extension().u8string();
+						if ( ext != ".bin" && ext != ".img" && ext != ".iso" && ext != ".wav" && ext != ".mp3" && ext != ".aiff" )
+							throw std::runtime_error( "Unsupported cue track extension" );
+						if ( tracks.size() >= 99 || match->second.size > max_content - total )
+							throw std::runtime_error( "Disc set exceeds extraction limits" );
+						total += match->second.size;
+						const std::string leaf = stem + ".track-" + std::to_string( tracks.size() + 1 ) + ext;
+						target = refs.emplace( key, leaf ).first;
+						tracks.emplace_back( match->second, destination.parent_path() / fs::u8path( leaf ) );
+					}
+					line = "FILE \"" + target->second + "\" " + line.substr( type_start, type_end - type_start + 1 );
+				}
+			}
+			rewritten += line + "\n";
+		}
+		if ( tracks.empty() ) throw std::runtime_error( "Cue sheet has no tracks" );
+		auto sbi = fs::u8path( cue.front().name );
+		sbi.replace_extension( ".sbi" );
+		const auto patch = entries.find( lower( sbi.generic_u8string() ) );
+		if ( patch != entries.end() )
+		{
+			if ( patch->second.size > 1024 * 1024 ) throw std::runtime_error( "Invalid disc subchannel patch" );
+			tracks.emplace_back( patch->second, destination.parent_path() / fs::u8path( stem + ".sbi" ) );
+		}
+		const PublishFile temp( destination );
+		std::vector<std::unique_ptr<PublishFile>> staged;
+		for ( const auto &track : tracks )
+		{
+			staged.emplace_back( std::make_unique<PublishFile>( track.second ) );
+			extract( track.first, staged.back()->file );
+		}
+		nowide::ofstream output( temp.file.u8string(), std::ios::binary );
+		output << rewritten;
+		output.close();
+		if ( !output ) throw std::runtime_error( "Could not write the disc cue sheet" );
+		check();
+		std::size_t committed = 0;
+		try
+		{
+			for ( ; committed < staged.size(); ++committed ) staged[committed]->commit( tracks[committed].second );
+			temp.commit( destination );
+		}
+		catch ( ... )
+		{
+			// Until the cue is committed, none of its tracks is a launch target.
+			std::error_code error;
+			while ( committed ) fs::remove( tracks[--committed].second, error );
+			throw;
+		}
+		return destination;
+	}
+#endif
+
 	SQInteger torrent_publish( HSQUIRRELVM vm )
 	{
 		namespace fs = std::filesystem;
@@ -706,17 +877,40 @@ struct FeTorrent::Impl
 			if ( !job.ready && !job.ready_members.count( file->index ) )
 				return sq_throwerror( vm, "Torrent member is not ready" );
 
-			const fs::path destination = torrent_rom_destination( emulator, name, extension, true );
 			const auto published = job.published.find( file->index );
 			if ( published != job.published.end() )
 			{
-				if ( published->second == destination && FeUtil::plain_file( destination ) ) return 0;
+				const auto expected = torrent_rom_destination( emulator, name, extension, false );
+				if ( published->second == expected && FeUtil::plain_file( expected ) ) return 0;
 				return sq_throwerror( vm, "This torrent member has already been installed" );
 			}
 			const fs::path source = FeUtil::extended_path( job.path / fs::u8path( file->member ) );
 			if ( !FeUtil::plain_file( source ) || fs::file_size( source ) != static_cast<std::uintmax_t>( file->size ) )
 				throw std::runtime_error( "Staged torrent file is missing or incomplete: " + name );
 
+			if ( m_publish_cancelled && m_publish_cancelled->load() ) throw std::runtime_error( "Download cancelled" );
+			if ( m_command_emulator && FeTorrentContent::lower( extension ) == ".zip" )
+			{
+				const auto core_path = FeTorrentContent::core_path( *m_command_emulator );
+				if ( !core_path.empty() )
+				{
+					const auto &core = FeTorrentContent::probe( core_path, m_core_probes );
+					if ( !core.extensions.count( ".zip" ) )
+					{
+#ifdef USE_LIBARCHIVE
+						const auto extracted = publish_archive_content( source, emulator, name, core );
+						if ( !extracted.empty() )
+						{
+							job.published.emplace( file->index, extracted );
+							return 0;
+						}
+#else
+						if ( core.block_extract ) throw std::runtime_error( "This build cannot extract content for the selected core" );
+#endif
+					}
+				}
+			}
+			const fs::path destination = torrent_rom_destination( emulator, name, extension, true );
 			const PublishFile temp( destination );
 			std::error_code link_error;
 			fs::create_hard_link( source, temp.file, link_error );
@@ -908,6 +1102,28 @@ struct FeTorrent::Impl
 		return libtorrent::aux::to_hex( libtorrent::hasher( bytes.data(), static_cast<int>( bytes.size() ) ).final().to_string() ) == sha1;
 	}
 
+	static std::filesystem::path firmware_parent( const std::filesystem::path &root,
+		const std::filesystem::path &subdir, bool create )
+	{
+		namespace fs = std::filesystem;
+		auto parent = root;
+		for ( const auto &part : subdir )
+		{
+			parent /= part;
+			const auto path = FeUtil::extended_path( parent );
+			std::error_code error;
+			const auto status = fs::symlink_status( path, error );
+			if ( status.type() == fs::file_type::not_found
+				&& ( !error || error == std::errc::no_such_file_or_directory ) )
+			{
+				if ( !create ) continue;
+				fs::create_directory( path );
+			}
+			if ( !FeUtil::plain_directory( path ) ) throw std::runtime_error( "Invalid firmware subdirectory" );
+		}
+		return parent;
+	}
+
 	// With no job, check the destination. With a job, offer to install an exact match.
 	SQInteger firmware( HSQUIRRELVM vm )
 	{
@@ -918,7 +1134,7 @@ struct FeTorrent::Impl
 		if ( ( argc != 5 && argc != 7 )
 			|| !torrent_string( vm, 2, folder ) || folder.empty() || folder.find_first_of( "\r\n" ) != std::string::npos
 			|| folder.find( '\0' ) != std::string::npos
-			|| !torrent_string( vm, 3, name ) || !torrent_emulator_id( name ) || name.front() == '.'
+			|| !torrent_string( vm, 3, name ) || !FeUtil::safe_relative_path( name ) || name.front() == '.'
 			|| SQ_FAILED( sq_getinteger( vm, 4, &size ) ) || size <= 0 || static_cast<std::uintmax_t>( size ) > zip_limit
 			|| !torrent_string( vm, 5, sha1 ) || sha1.size() != 40 || sha1.find_first_not_of( "0123456789abcdef" ) != std::string::npos
 			|| ( argc == 7 && ( SQ_FAILED( sq_getinteger( vm, 6, &id ) ) || !torrent_string( vm, 7, member ) ) ) )
@@ -927,9 +1143,11 @@ struct FeTorrent::Impl
 		{
 			const auto root = fs::u8path( folder );
 			if ( !root.is_absolute() ) throw std::runtime_error( "Firmware directory must be an absolute path" );
-			const auto parent = fs::canonical( root );
-			if ( !FeUtil::plain_directory( parent ) ) throw std::runtime_error( "Invalid firmware directory" );
-			const auto destination = parent / fs::u8path( name );
+			const auto base = fs::canonical( root );
+			if ( !FeUtil::plain_directory( base ) ) throw std::runtime_error( "Invalid firmware directory" );
+			const auto relative = fs::u8path( name );
+			const auto parent = firmware_parent( base, relative.parent_path(), false );
+			const auto destination = parent / relative.filename();
 			const auto target = FeUtil::extended_path( destination );
 			const auto expected_size = static_cast<std::size_t>( size );
 			std::vector<char> bytes;
@@ -972,8 +1190,9 @@ struct FeTorrent::Impl
 					sq_pushbool( vm, SQFalse );
 					return 1;
 				}
-				if ( fs::canonical( root ) != parent || !FeUtil::plain_directory( parent ) )
+				if ( fs::canonical( root ) != base || !FeUtil::plain_directory( base ) )
 					throw std::runtime_error( "Firmware directory changed during confirmation" );
+				firmware_parent( base, relative.parent_path(), true );
 				const PublishFile temp( target );
 				nowide::ofstream output( temp.file.u8string(), std::ios::binary );
 				output.write( bytes.data(), bytes.size() );
@@ -1063,7 +1282,7 @@ struct FeTorrent::Impl
 
 			job.members = std::move( members );
 			job.priorities.assign( params.file_priorities.begin(), params.file_priorities.end() );
-			m_torrents.open( !info->priv() );
+			m_torrents.open( !info->priv(), m_torrent_cache );
 			m_torrents.poll();
 			const SQInteger id = m_torrents.next_id++;
 			job.path = m_torrents.stage / std::to_string( id );
@@ -1256,6 +1475,7 @@ struct FeTorrent::Impl
 
 	CommandBackend m_command_backend;
 	std::map<SQInteger, std::future<CommandValue>> m_command_results;
+	std::map<SQInteger, std::shared_ptr<std::atomic_bool>> m_publish_cancellations;
 	SQInteger m_next_command = 1;
 	TorrentWorker m_command_worker;
 
@@ -1491,14 +1711,14 @@ struct FeTorrent::Impl
 	}
 
 	CommandValue run_command( const std::string &method, CommandValue::Array &args,
-		std::optional<FeEmulatorInfo> &emulator )
+		std::optional<FeEmulatorInfo> &emulator, const std::shared_ptr<std::atomic_bool> &cancelled )
 	{
 		if ( method == "resolve" || method == "resolve_cached" ) return resolve_metainfo( method, args );
 		if ( !m_command_backend.vm )
 		{
 			m_command_backend.vm.reset( sq_open( 256 ) );
 			if ( !m_command_backend.vm ) throw std::runtime_error( "Could not open torrent worker VM" );
-			m_command_backend.torrent = std::make_unique<Impl>();
+			m_command_backend.torrent = std::make_unique<Impl>( m_torrent_cache );
 			HSQUIRRELVM vm = m_command_backend.vm.get();
 			Sqrat::Table table( vm );
 			Impl &backend = *m_command_backend.torrent;
@@ -1560,6 +1780,7 @@ struct FeTorrent::Impl
 		}
 
 		m_command_backend.torrent->m_command_emulator = std::move( emulator );
+		m_command_backend.torrent->m_publish_cancelled = cancelled;
 		m_command_backend.torrent->tick();
 		HSQUIRRELVM vm = m_command_backend.vm.get();
 		struct StackReset
@@ -1651,10 +1872,12 @@ struct FeTorrent::Impl
 				emulator = *configured;
 			}
 			const SQInteger id = m_next_command++;
+			const auto cancelled = method == "publish_missing" ? std::make_shared<std::atomic_bool>( false ) : nullptr;
 			m_command_results.emplace( id, m_command_worker.submit(
-				[this, method = std::move( method ), args = std::move( args ), emulator = std::move( emulator )]() mutable {
-					return run_command( method, args, emulator );
+				[this, method = std::move( method ), args = std::move( args ), emulator = std::move( emulator ), cancelled]() mutable {
+					return run_command( method, args, emulator, cancelled );
 				} ) );
+			if ( cancelled ) m_publish_cancellations.emplace( id, cancelled );
 			sq_pushinteger( vm, id );
 			return 1;
 		}
@@ -1678,6 +1901,7 @@ struct FeTorrent::Impl
 		}
 		auto result = std::move( it->second );
 		m_command_results.erase( it );
+		m_publish_cancellations.erase( id );
 		try
 		{
 			sq_newtable( vm );
@@ -1697,6 +1921,12 @@ struct FeTorrent::Impl
 		SQInteger id;
 		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getinteger( vm, 2, &id ) ) )
 			return sq_throwerror( vm, "torrent.forget requires a command id" );
+		const auto cancelled = m_publish_cancellations.find( id );
+		if ( cancelled != m_publish_cancellations.end() )
+		{
+			cancelled->second->store( true );
+			m_publish_cancellations.erase( cancelled );
+		}
 		m_command_results.erase( id );
 		return 0;
 	}
