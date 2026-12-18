@@ -27,11 +27,24 @@
 #include <string>
 #include <vector>
 
+enum class FeGlslStage { Vertex, Fragment, Compute };
+
 bool fe_glslang_compile_to_spirv(
+	const std::string &source_name,
+	const std::string &source_code,
+	FeGlslStage stage,
+	std::vector<std::uint8_t> &spirv_code,
+	std::string &diagnostics );
+
+inline bool fe_glslang_compile_to_spirv(
 	const std::string &source_name,
 	const std::string &source_code,
 	bool vertex_stage,
 	std::vector<std::uint8_t> &spirv_code,
-	std::string &diagnostics );
+	std::string &diagnostics )
+{
+	return fe_glslang_compile_to_spirv( source_name, source_code,
+		vertex_stage ? FeGlslStage::Vertex : FeGlslStage::Fragment, spirv_code, diagnostics );
+}
 
 #endif

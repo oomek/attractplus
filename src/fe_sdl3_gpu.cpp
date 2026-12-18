@@ -1752,7 +1752,7 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 	SDL_GPUCommandBuffer *command_buffer = nullptr;
 	bool success = true;
 	Uint64 &new_upload_time = m_texture_upload_time;
-	std::vector<std::tuple<const void *, bool, bool>> uploads;
+	std::vector<TextureKey> uploads;
 
 	auto sync_binding = [&]( const void *texture_id,
 		int texture_source_type,
@@ -1762,7 +1762,8 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 		bool texture_dynamic,
 		unsigned long long texture_content_version,
 		bool texture_blocking,
-		bool texture_cube_map = false )
+		bool texture_cube_map = false,
+		bool texture_premultiplied = false )
 	{
 		if ( !texture_id || texture_width <= 0 || texture_height <= 0 )
 			return;
@@ -1774,7 +1775,8 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 				return;
 		}
 
-		TextureEntry &entry = m_textures[ { texture_id, texture_mipmap, texture_cube_map } ];
+		const TextureKey key{ texture_id, texture_mipmap, texture_cube_map, texture_premultiplied };
+		TextureEntry &entry = m_textures[key];
 		if ( texture_source_type == FeRenderTextureSourceMedia )
 			reset_media_texture( static_cast<const FeMedia *>( texture_id ), entry );
 		if ( entry.upload_pending &&
@@ -1805,7 +1807,8 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 				if ( image_source && !entry.gpu_texture )
 				{
 					entry.image_source = const_cast<FeImageLoaderEntry *>( static_cast<const FeImageLoaderEntry *>( texture_id ) )->shared_from_this();
-					entry.image_texture = loader.prepare_image( entry.image_source, texture_mipmap, texture_cube_map, texture_blocking );
+					entry.image_texture = loader.prepare_image( entry.image_source, texture_mipmap, texture_cube_map,
+						texture_blocking, texture_premultiplied );
 				}
 				else if ( first_video && !entry.image_texture )
 				{
@@ -1824,7 +1827,7 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 					{
 						if ( entry.image_texture->status == FeImageTexture::Failed )
 						{
-							m_texture_failures[{ texture_id, texture_mipmap, texture_cube_map }] = content_version;
+							m_texture_failures[key] = content_version;
 							success = false;
 						}
 						return;
@@ -1861,12 +1864,12 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 				{
 					entry.last_upload_frame = frame_number;
 					entry.last_upload_content_version = content_version;
-					if ( preloads ) uploads.emplace_back( texture_id, texture_mipmap, texture_cube_map );
+					if ( preloads ) uploads.push_back( key );
 				}
 				else
 				{
 					success = false;
-					m_texture_failures[{ texture_id, texture_mipmap, texture_cube_map }] = content_version;
+					m_texture_failures[key] = content_version;
 				}
 				if ( new_artwork )
 					new_upload_time += SDL_GetTicksNS() - start;
@@ -1881,7 +1884,7 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 			{
 				const auto &binding = plane->texture;
 				sync_binding( binding.texture_id, binding.texture_source_type, binding.width, binding.height,
-					binding.mipmap, binding.dynamic, binding.content_version, binding.blocking );
+					binding.mipmap, binding.dynamic, binding.content_version, binding.blocking, false, binding.premultiplied );
 			}
 		sync_binding(
 			image.texture_id,
@@ -1891,12 +1894,12 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 			image.texture_mipmap,
 			image.texture_dynamic,
 			image.texture_content_version,
-			image.texture_blocking );
+			image.texture_blocking, false, image.texture_premultiplied );
 		for ( const auto *plane : { &image.cutout_plane, &image.image_mask_plane, &image.cutout_mask_plane } )
 		{
 			const auto &binding = plane->texture;
 			sync_binding( binding.texture_id, binding.texture_source_type, binding.width, binding.height,
-				binding.mipmap, binding.dynamic, binding.content_version, binding.blocking );
+				binding.mipmap, binding.dynamic, binding.content_version, binding.blocking, false, binding.premultiplied );
 		}
 
 		const FeShader *shaders[] = { image.shader,
@@ -1910,7 +1913,8 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 				if ( !container ) continue;
 				sync_binding( container->get_texture_source_id(), container->get_texture_source_type(),
 					sample->get_texture_width(), sample->get_texture_height(), sample->get_mipmap(),
-					container->is_volatile_texture(), container->get_texture_content_version(), container->is_texture_blocking() );
+					container->is_volatile_texture(), container->get_texture_content_version(), container->is_texture_blocking(),
+					false, container->is_premultiplied() );
 			}
 		if ( image.mask_enabled )
 		{
@@ -1945,7 +1949,7 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 					binding->dynamic,
 					binding->content_version,
 					binding->blocking,
-					binding_index == FE_RENDER_PBR_CUBEMAP_TEXTURE_INDEX );
+					binding_index == FE_RENDER_PBR_CUBEMAP_TEXTURE_INDEX, binding->premultiplied );
 			}
 		}
 	};
@@ -1964,13 +1968,13 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 			sync_geometry( image );
 	for ( const auto &binding : bindings )
 		sync_binding( binding.texture_id, binding.texture_source_type, binding.width, binding.height,
-			binding.mipmap, false, binding.content_version, binding.blocking );
+			binding.mipmap, false, binding.content_version, binding.blocking, false, binding.premultiplied );
 
 	const bool flushed = flush_video_uploads();
 	if ( !flushed )
 		for ( const auto &binding : bindings )
 		{
-			const auto key = std::make_tuple( binding.texture_id, binding.mipmap, false );
+			const TextureKey key{ binding.texture_id, binding.mipmap, false, binding.premultiplied };
 			auto found = m_textures.find( key );
 			if ( found != m_textures.end() && !found->second.gpu_texture )
 				m_texture_failures[key] = binding.content_version;
@@ -1992,7 +1996,7 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 		{
 			clear_textures();
 			for ( const auto &binding : bindings )
-				m_texture_failures[{ binding.texture_id, binding.mipmap, false }] = binding.content_version;
+				m_texture_failures[{ binding.texture_id, binding.mipmap, false, binding.premultiplied }] = binding.content_version;
 		}
 		return false;
 	}
@@ -2013,7 +2017,7 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 
 FeSdl3GpuContext::TextureStatus FeSdl3GpuContext::texture_status( const FeRenderTextureBinding &binding, bool current_content ) const
 {
-	const auto key = std::make_tuple( binding.texture_id, binding.mipmap, false );
+	const TextureKey key{ binding.texture_id, binding.mipmap, false, binding.premultiplied };
 	auto failure = m_texture_failures.find( key );
 	if ( failure != m_texture_failures.end() && failure->second == binding.content_version ) return TextureFailed;
 	auto found = m_textures.find( key );
@@ -2146,7 +2150,7 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 
 			if ( !prepared.gpu_texture )
 			{
-				auto it = m_textures.find( { image.texture_id, image.texture_mipmap, false } );
+				auto it = m_textures.find( { image.texture_id, image.texture_mipmap, false, image.texture_premultiplied } );
 				prepared.gpu_texture = ( it != m_textures.end() ) ? it->second.gpu_texture : nullptr;
 				if ( prepared.gpu_texture )
 				{
@@ -2183,7 +2187,7 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 			}
 			if ( !prepared.cutout_texture )
 			{
-				auto texture = m_textures.find( { binding.texture_id, binding.mipmap, false } );
+				auto texture = m_textures.find( { binding.texture_id, binding.mipmap, false, binding.premultiplied } );
 				if ( texture != m_textures.end() ) prepared.cutout_texture = texture->second.gpu_texture;
 			}
 			if ( !prepared.cutout_texture ) continue;
@@ -2213,7 +2217,8 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 				}
 				if ( !binding_texture && binding.texture_id )
 				{
-					auto it = m_textures.find( { binding.texture_id, binding.mipmap, binding_index == FE_RENDER_PBR_CUBEMAP_TEXTURE_INDEX } );
+					auto it = m_textures.find( { binding.texture_id, binding.mipmap,
+						binding_index == FE_RENDER_PBR_CUBEMAP_TEXTURE_INDEX, binding.premultiplied } );
 					binding_texture = ( it != m_textures.end() ) ? it->second.gpu_texture : nullptr;
 				}
 				if ( binding_texture )
@@ -2348,6 +2353,7 @@ bool FeSdl3GpuContext::can_instance_pbr_images( const PreparedImage &lhs, const 
 			&& a.repeated == b.repeated
 			&& a.smooth == b.smooth
 			&& a.mipmap == b.mipmap
+			&& a.premultiplied == b.premultiplied
 			&& a.aniso == b.aniso
 			&& a.width == b.width
 			&& a.height == b.height
@@ -2456,6 +2462,7 @@ std::uint64_t FeSdl3GpuContext::compute_pbr_instance_batch_hash( const PreparedI
 		hash = hash_combine( hash, static_cast<std::uint64_t>( binding.repeated ? 1 : 0 ) );
 		hash = hash_combine( hash, static_cast<std::uint64_t>( binding.smooth ? 1 : 0 ) );
 		hash = hash_combine( hash, static_cast<std::uint64_t>( binding.mipmap ? 1 : 0 ) );
+		hash = hash_combine( hash, binding.premultiplied );
 		hash = hash_combine( hash, static_cast<std::uint64_t>( binding.aniso ? 1 : 0 ) );
 		hash = hash_float_bits( hash, binding.width );
 		hash = hash_float_bits( hash, binding.height );
@@ -3966,14 +3973,15 @@ bool FeSdl3GpuContext::use_image_texture( TextureEntry &entry, bool blocking )
 	return true;
 }
 
-bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_source_type, TextureEntry &entry, SDL_GPUCommandBuffer *command_buffer, bool blocking )
+bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_source_type, TextureEntry &entry,
+	SDL_GPUCommandBuffer *command_buffer, bool blocking, bool premultiplied )
 {
 	if ( texture_source_type == FeRenderTextureSourceMedia && texture_id )
 		reset_media_texture( static_cast<const FeMedia *>( texture_id ), entry );
 	if ( texture_source_type == FeRenderTextureSourceImage )
 	{
 		entry.image_source = const_cast<FeImageLoaderEntry *>( static_cast<const FeImageLoaderEntry *>( texture_id ) )->shared_from_this();
-		entry.image_texture = FeImageLoader::get_ref().prepare_image( entry.image_source, entry.mipmapped, entry.cube_map, blocking );
+		entry.image_texture = FeImageLoader::get_ref().prepare_image( entry.image_source, entry.mipmapped, entry.cube_map, blocking, premultiplied );
 		return entry.image_texture && use_image_texture( entry, blocking );
 	}
 	if ( texture_source_type == FeRenderTextureSourceMedia && !entry.gpu_texture )
@@ -5202,6 +5210,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_mask_shader_entry( co
 bool FeSdl3GpuContext::prepare_shader( const FeShader *shader, bool mask, int blend_mode )
 {
 	if ( !is_available() ) return true;
+	if ( shader && shader->get_type() == FeShader::Empty ) shader = nullptr;
 	FeRenderGeometry image;
 	image.shader = shader;
 	image.custom_shader = shader != nullptr;
@@ -5481,7 +5490,7 @@ bool FeSdl3GpuContext::get_stencil_sampler( const FeRenderGeometry &image, int i
 		if ( surface != m_surfaces.end() ) result.texture = surface->second.color_texture;
 		else
 		{
-			auto texture = m_textures.find( { binding.texture_id, binding.mipmap, false } );
+			auto texture = m_textures.find( { binding.texture_id, binding.mipmap, false, binding.premultiplied } );
 			if ( texture != m_textures.end() ) result.texture = texture->second.gpu_texture;
 		}
 	}
@@ -7330,14 +7339,16 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 
 						if ( !sampler_texture )
 						{
-							TextureEntry &cache_entry = m_textures[ { container->get_texture_source_id(), shader_image->get_mipmap(), false } ];
+							const bool premultiplied = container->is_premultiplied();
+							TextureEntry &cache_entry = m_textures[ { container->get_texture_source_id(), shader_image->get_mipmap(), false, premultiplied } ];
 							cache_entry.width = static_cast<float>( shader_image->get_texture_width() );
 							cache_entry.height = static_cast<float>( shader_image->get_texture_height() );
 							cache_entry.mipmapped = shader_image->get_mipmap();
 							cache_entry.last_seen_frame = m_frame.frame_number;
 							if ( !cache_entry.gpu_texture )
 							{
-								if ( !upload_texture( container->get_texture_source_id(), container->get_texture_source_type(), cache_entry, nullptr, container->is_texture_blocking() ) )
+								if ( !upload_texture( container->get_texture_source_id(), container->get_texture_source_type(),
+									cache_entry, nullptr, container->is_texture_blocking(), premultiplied ) )
 									return true;
 							}
 							sampler_texture = cache_entry.gpu_texture;
@@ -7772,14 +7783,16 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 
 						if ( !sampler_texture )
 						{
-							TextureEntry &cache_entry = m_textures[ { container->get_texture_source_id(), shader_image->get_mipmap(), false } ];
+							const bool premultiplied = container->is_premultiplied();
+							TextureEntry &cache_entry = m_textures[ { container->get_texture_source_id(), shader_image->get_mipmap(), false, premultiplied } ];
 							cache_entry.width = static_cast<float>( shader_image->get_texture_width() );
 							cache_entry.height = static_cast<float>( shader_image->get_texture_height() );
 							cache_entry.mipmapped = shader_image->get_mipmap();
 							cache_entry.last_seen_frame = m_frame.frame_number;
 							if ( !cache_entry.gpu_texture )
 							{
-								if ( !upload_texture( container->get_texture_source_id(), container->get_texture_source_type(), cache_entry, nullptr, container->is_texture_blocking() ) )
+								if ( !upload_texture( container->get_texture_source_id(), container->get_texture_source_type(),
+									cache_entry, nullptr, container->is_texture_blocking(), premultiplied ) )
 									samplers_ready = false;
 							}
 							sampler_texture = cache_entry.gpu_texture;
@@ -7900,6 +7913,14 @@ bool FeSdl3GpuContext::has_pending_textures( const FeRenderSurfaceFrame &surface
 	};
 	for ( const auto &image : surface.geometry )
 	{
+		// A shader change can request another variant of an already loaded image.
+		if ( image.textured && image.texture_id && image.texture_source_type == FeRenderTextureSourceImage )
+		{
+			const auto texture = m_textures.find( { image.texture_id, image.texture_mipmap, false, image.texture_premultiplied } );
+			if ( texture == m_textures.end() || ( !texture->second.gpu_texture &&
+				( !texture->second.image_texture || texture->second.image_texture->status != FeImageTexture::Failed ) ) )
+				return true;
+		}
 		for ( const auto *binding_pointer : { &image.cutout_plane.texture, &image.image_mask_plane.texture, &image.cutout_mask_plane.texture, &image.mask_texture } )
 			if ( pending( *binding_pointer ) ) return true;
 		for ( const auto &stencil : image.stencils )

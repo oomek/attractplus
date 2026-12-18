@@ -1280,6 +1280,7 @@ void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &
 		seed = hash_combine( seed, static_cast<std::uint64_t>( binding.repeated ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( binding.smooth ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( binding.mipmap ? 1 : 0 ) );
+		seed = hash_combine( seed, binding.premultiplied );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( binding.aniso ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( binding.dynamic ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( binding.blocking ? 1 : 0 ) );
@@ -1315,6 +1316,7 @@ void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.texture_repeated ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.texture_smooth ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.texture_mipmap ? 1 : 0 ) );
+		seed = hash_combine( seed, geometry.texture_premultiplied );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.texture_aniso ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.texture_blocking ? 1 : 0 ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.blend_mode ) );
@@ -2542,7 +2544,7 @@ bool FePresent::prepared_media_ready( int script )
 		if ( !texture->prepared_ready() ) { ready = false; continue; }
 		FeRenderTextureBinding binding;
 		if ( !texture->prepared_binding( binding ) ) continue;
-		auto status = m_window.get_gpu_context().texture_status( binding );
+		const auto status = m_window.get_gpu_context().texture_status( binding );
 		if ( status == FeSdl3GpuContext::TexturePending ) ready = false;
 		else if ( status == FeSdl3GpuContext::TextureFailed )
 		{
@@ -2565,6 +2567,7 @@ void FePresent::commit_prepared_media( int script )
 		if ( texture && texture->m_script_id == script && texture->m_reuse )
 		{
 			texture->m_prepared->swap_media( *texture->m_reuse );
+			if ( texture->m_premultiply ) texture->m_prepared->set_premultiply( true );
 			texture->m_reuse->m_reserved = false;
 			texture->m_reuse = nullptr;
 		}
@@ -2750,6 +2753,7 @@ bool FePresent::reuse_artwork( FeTextureContainer *target, int filter_index, int
 			source->m_script_id != target->m_script_id || source->m_reserved ||
 			source->m_current_rom_index != rom_index || source->m_current_filter_index != filter_index ||
 			source->m_art_name != target->m_art_name || source->m_video_flags != target->m_video_flags ||
+			( source->m_entry && source->is_premultiplied() != target->m_premultiply ) ||
 			source->m_art_update_trigger != target->m_art_update_trigger ||
 			source->m_volume != target->m_volume || source->m_pan != target->m_pan ||
 			source->m_fft_bands != target->m_fft_bands ||

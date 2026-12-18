@@ -73,7 +73,7 @@ namespace
 bool fe_glslang_compile_to_spirv(
 	const std::string &source_name,
 	const std::string &source_code,
-	bool vertex_stage,
+	FeGlslStage shader_stage,
 	std::vector<std::uint8_t> &spirv_code,
 	std::string &diagnostics )
 {
@@ -87,7 +87,8 @@ bool fe_glslang_compile_to_spirv(
 		return false;
 	}
 
-	const EShLanguage stage = vertex_stage ? EShLangVertex : EShLangFragment;
+	const EShLanguage stage = shader_stage == FeGlslStage::Compute ? EShLangCompute
+		: shader_stage == FeGlslStage::Vertex ? EShLangVertex : EShLangFragment;
 	const char *source_text = source_code.c_str();
 	const int source_length = static_cast<int>( source_code.size() );
 	const char *source_name_text = source_name.c_str();

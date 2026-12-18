@@ -160,6 +160,7 @@ void FeRenderTextureBinding::clear()
 	repeated = false;
 	smooth = true;
 	mipmap = false;
+	premultiplied = false;
 	aniso = true;
 	dynamic = false;
 	blocking = false;
@@ -307,6 +308,7 @@ void FeRenderGeometry::clear()
 	texture_repeated = false;
 	texture_smooth = true;
 	texture_mipmap = false;
+	texture_premultiplied = false;
 	texture_aniso = true;
 	texture_width = 0.0f;
 	texture_height = 0.0f;

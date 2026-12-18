@@ -103,6 +103,7 @@ struct FeRenderTextureBinding
 	bool repeated;
 	bool smooth;
 	bool mipmap;
+	bool premultiplied;
 	bool aniso;
 	bool dynamic;
 	bool blocking;
@@ -217,6 +218,7 @@ struct FeRenderGeometry
 	bool texture_repeated;
 	bool texture_smooth;
 	bool texture_mipmap;
+	bool texture_premultiplied;
 	bool texture_aniso;
 	float texture_width;
 	float texture_height;
