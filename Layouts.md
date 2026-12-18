@@ -21,7 +21,7 @@
    -  [User Config](#user-config)
    -  [Grid coordinates](#grid-coordinates)
    -  [Drawable style scaling](#drawable-style-scaling)
-   -  [Drawable clipping](#drawable-clipping)
+   -  [Drawable stencils](#drawable-stencils)
 -  [Functions](#functions)
    -  [`fe.add_image()`](#feadd_image)
    -  [`fe.add_artwork()`](#feadd_artwork)
@@ -443,19 +443,20 @@ For image and mask borders and padding, a resizable layout grid uses the monitor
 
 ---
 
-### Drawable clipping
+### Drawable stencils
 
-All drawables support `clip`. Set it to an [`fe.Image`](#feimage) to keep drawing inside that image's shape, or `null` (default) to disable clipping.
+All drawables support `stencil`. Set it to an [`fe.Image`](#feimage) to draw only inside that image's shape. Set `stencil_invert` to `true` to draw only outside the shape. The defaults are `null` and `false`. Setting `stencil` to `null` disables the stencil without changing `stencil_invert`.
 
-Clipping includes everything the drawable renders. For text and listboxes this includes glyphs, outlines and backgrounds. A group's clip applies to its children. Nested clips intersect.
+The stencil applies to everything the drawable renders, including text, outlines and backgrounds. A group's stencil applies to its children except the stencil image itself. Use nested groups to combine stencils. Only areas allowed by all stencils are drawn.
 
-The shape follows the source's texture alpha, geometry, padding, 9-slice borders, `mask` and `letterbox`. Its `visible`, `alpha`, colour, `shader`, `cutout` and `clip` are ignored. The clipped drawable keeps its own colour, opacity and shader.
+The shape follows the source's texture alpha, geometry, padding, 9-slice borders, `mask` and `letterbox`. Its `visible`, `alpha`, colour, `shader` and own `stencil` are ignored. The drawable keeps its own colour, opacity and shader.
 
 Both objects must belong to the same monitor or surface. The source requires `BlendMode.Alpha`. Repeated source textures, subimages, cropping and legacy pinch/skew are unsupported. Enable anti-aliasing for smooth edges.
 
-Use a mask with a white rounded rectangle on a black background to trim the title background to the snap's rounded corners.
+Use a rounded `mask` on the snap, trim the title to its shape and remove the same shape from the shadow.
 
 ```squirrel
+local shadow = fe.add_image("shadow.png", 90, 90, 420, 320)
 local snap = fe.add_artwork("snap", 100, 100, 400, 300)
 snap.preserve_aspect_ratio = true
 snap.letterbox = true
@@ -463,7 +464,9 @@ snap.mask = "mask.png"
 
 local title = fe.add_text("[Title]", 100, 350, 400, 50)
 title.bg_alpha = 200
-title.clip = snap
+title.stencil = snap
+shadow.stencil = snap
+shadow.stencil_invert = true
 ```
 
 ---
@@ -584,7 +587,7 @@ Changing `width` or `height` leaves child pixel coordinates and sizes unchanged.
 fe.add_clone( img )
 ```
 
-Clone an image, artwork or surface object and add the clone to the back of the draw list. The texture pixel data of the original and clone is shared as a result. Mask settings are copied. Each object's mask can then be changed separately.
+Clone an image, artwork or surface object and add the clone to the back of the draw list. The texture pixel data of the original and clone is shared as a result. Mask settings are copied. Stencil settings are copied when the clone is on the same monitor or surface. Each object's settings can then be changed separately.
 
 **Parameters**
 
@@ -1819,7 +1822,8 @@ The class representing a group of drawables in Attract-Mode Plus. Instances of t
 -  `height` - Get/set the height of the group (in the parent's grid coordinates).
 -  `grid` - Read-only access to the group's [`fe.Grid`](#fegrid-1). It controls the coordinates of its children and defaults to pixels.
 -  `visible` - Get/set whether the group is visible (boolean). Default value is `true`. Hiding the group hides its children without changing their `visible` values.
--  `clip` - Get/set the image whose shape clips this group's children. See [Drawable clipping](#drawable-clipping).
+-  `stencil` - Get/set the image used as a stencil for this group's children. See [Drawable stencils](#drawable-stencils).
+-  `stencil_invert` - Get/set whether to draw outside the stencil instead of inside. Default is `false`.
 -  `type` - Get the group object type. Returns `Type.Group`.
 -  `rotation` - Get/set rotation around the z axis in degrees. Default value is `0`.
 -  `rotation_order` - Get/set the order in which the axes are rotated. Default value is `Rotation.XYZ`.
@@ -1978,8 +1982,8 @@ The class representing an image in Attract-Mode Plus. Instances of this class ar
 -  `shader` - Get/set the GLSL shader for this image. This can only be set to an instance of the class [`fe.Shader`](#feshader).
 -  `trigger` - Get/set the transition that starts loading artwork/dynamic images. Default `Transition.ToNewSelection`; set `Transition.ToEndNavigation` to load when navigation stops. With `fe.cache.bg_load = false`, the new artwork is ready before the matching `NewSelection` or `EndNavigation` callbacks.
 -  `smooth` - Get/set whether the image is to be smoothed. Default value can be configured in `attract.cfg`.
--  `cutout` 🔶 - Get/set the image whose shape is removed from this image. Can be an instance of [`fe.Image`](#feimage), or `null` (default) to disable the cutout.
--  `clip` - Get/set the image whose shape clips this image. See [Drawable clipping](#drawable-clipping).
+-  `stencil` - Get/set the image used as a stencil for this image. See [Drawable stencils](#drawable-stencils).
+-  `stencil_invert` - Get/set whether to draw outside the stencil instead of inside. Default is `false`.
 -  `zorder` - Get/set the Image's order in the applicable draw list. Objects with a lower zorder are drawn first, so that when objects overlap, the one with the higher zorder is drawn on top. Default value is `0`.
 -  `blend_mode` - Get/set the blend mode for this image. Can have one of the following values:
    -  `BlendMode.Alpha` (default for images and artwork)
@@ -2060,12 +2064,6 @@ The class representing an image in Attract-Mode Plus. Instances of this class ar
 
 <a name="artwork-notes">**Notes**</a>
 
--  `cutout` uses the assigned image's texture alpha combined with its `mask`, including their geometry, padding and 9-slice borders. Its `visible`, `alpha`, colour, `shader` and own `cutout` are ignored.
-   ```squirrel
-   img.cutout = other_img
-   img.cutout = null // Disable the cutout
-   ```
--  The image and its `cutout` must belong to the same monitor, or surface and use `BlendMode.Alpha`. Repeated textures, subimages, cropping and legacy pinch/skew are unsupported. Enable anti-aliasing for smooth edges.
 -  Using a negative `width` or `height` will flip the image about its anchor point. To flip an image in-place, set its `subimg` properties in a `NewList`, `NewSelection` or `EndNavigation` callback once it is ready:
    ```squirrel
    // flip img vertically
@@ -2109,7 +2107,8 @@ The class representing a text label in Attract-Mode Plus. Instances of this clas
 -  `width` - Get/set width of text (in grid coordinates).
 -  `height` - Get/set height of text (in grid coordinates).
 -  `visible` - Get/set whether text is visible (boolean). Default value is `true`.
--  `clip` - Get/set the image whose shape clips the text, outline and background. See [Drawable clipping](#drawable-clipping).
+-  `stencil` - Get/set the image used as a stencil for the text, outline and background. See [Drawable stencils](#drawable-stencils).
+-  `stencil_invert` - Get/set whether to draw outside the stencil instead of inside. Default is `false`.
 -  `type` - Get the text object type. Text returns `Type.Text`.
 -  `magic` - Get whether `msg` used a valid [_Magic Token_](#magic-tokens) during the last text update (boolean).
 -  `rotation` - Get/set rotation of text. Range is `[0...360]`. Default value is `0`.
@@ -2239,7 +2238,8 @@ The class representing the listbox in Attract-Mode Plus. Instances of this class
 -  `width` - Get/set width of listbox (in grid coordinates).
 -  `height` - Get/set height of listbox (in grid coordinates).
 -  `visible` - Get/set whether listbox is visible (boolean). Default value is `true`.
--  `clip` - Get/set the image whose shape clips this listbox. See [Drawable clipping](#drawable-clipping).
+-  `stencil` - Get/set the image used as a stencil for this listbox. See [Drawable stencils](#drawable-stencils).
+-  `stencil_invert` - Get/set whether to draw outside the stencil instead of inside. Default is `false`.
 -  `type` - Get the listbox object type. Listboxes return `Type.Listbox`.
 -  `magic` - Get whether the object uses [_Magic Tokens_](#magic-tokens) (boolean). Listboxes return `false`.
 -  `rotation` - Get/set rotation of listbox. Range is `[0...360]`. Default value is `0`.
@@ -2392,7 +2392,8 @@ The class representing a rectangle in Attract-Mode Plus. Instances of this class
 -  `width` - Get/set the width of the rectangle (in grid coordinates).
 -  `height` - Get/set the height of the rectangle (in grid coordinates).
 -  `visible` - Get/set whether the rectangle is visible (boolean). Default value is `true`.
--  `clip` - Get/set the image whose shape clips this rectangle. See [Drawable clipping](#drawable-clipping).
+-  `stencil` - Get/set the image used as a stencil for this rectangle. See [Drawable stencils](#drawable-stencils).
+-  `stencil_invert` - Get/set whether to draw outside the stencil instead of inside. Default is `false`.
 -  `type` - Get the rectangle object type. Rectangles return `Type.Rectangle`.
 -  `magic` - Get whether the object uses [_Magic Tokens_](#magic-tokens) (boolean). Rectangles return `false`.
 -  `rotation` - Get/set rotation of the rectangle around its origin. Range is `[0...360]`. Default value is `0`.
