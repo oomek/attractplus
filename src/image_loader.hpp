@@ -28,6 +28,7 @@
 #include <map>
 #include <mutex>
 #include <condition_variable>
+#include <tuple>
 #include <SDL3/SDL_gpu.h>
 #include "fe_renderer.hpp"
 #include "fe_input_stream.hpp"
@@ -54,6 +55,7 @@ struct FeImageTexture
 	bool prefetch = false;
 	bool from_texture = false;
 	bool staged = false;
+	bool premultiplied = false;
 };
 
 class FeImageLoaderEntry : public std::enable_shared_from_this<FeImageLoaderEntry>
@@ -89,9 +91,11 @@ private:
    bool m_legacy_cache = true;
    bool m_prefetch;
    bool m_mipmap = false;
+   bool m_premultiply = false;
+   std::atomic<bool> m_has_alpha{ true };
    bool m_decode_pending = false;
    std::atomic<bool> m_canceled{ false };
-   std::map<std::pair<bool, bool>, std::shared_ptr<FeImageTexture>> m_textures;
+   std::map<std::tuple<bool, bool, bool>, std::shared_ptr<FeImageTexture>> m_textures;
    mutable std::mutex m_pixel_mutex;
    std::condition_variable m_pixel_ready;
    unsigned long long m_version;
@@ -118,15 +122,17 @@ public:
 	// Caller becomes responsible for *e and must release it by calling release_entry() when done with it
 	//
 	bool load_image_from_file( const std::string &fn, std::shared_ptr<FeImageLoaderEntry> *e, bool background=false, bool mipmap=false,
-		std::shared_ptr<FeImageTexture> *texture=nullptr, bool legacy=true );
+		std::shared_ptr<FeImageTexture> *texture=nullptr, bool legacy=true, bool premultiply=false );
 	void set_gpu_device( SDL_GPUDevice *device );
+	bool can_premultiply() const;
 	void cancel_pending();
 	void wait_for_texture( const std::shared_ptr<FeImageTexture> &texture );
 	void image_loaded( const std::shared_ptr<FeImageLoaderEntry> & );
-	std::shared_ptr<FeImageTexture> prepare_image( const std::shared_ptr<FeImageLoaderEntry> &, bool mipmap, bool cube_map, bool blocking=false );
+	std::shared_ptr<FeImageTexture> prepare_image( const std::shared_ptr<FeImageLoaderEntry> &, bool mipmap, bool cube_map,
+		bool blocking=false, bool premultiply=false );
 	std::shared_ptr<FeImageTexture> prepare_video( std::shared_ptr<const unsigned char> pixels,
 		unsigned int width, unsigned int height, bool mipmap, bool cube_map, unsigned long long version );
-	std::shared_ptr<FeImageLoaderEntry> mask_image( const std::shared_ptr<FeImageLoaderEntry> &, bool mipmap );
+	std::shared_ptr<FeImageLoaderEntry> mask_image( const std::shared_ptr<FeImageLoaderEntry> &, bool mipmap, bool premultiply );
 
 	// release *e. Caller must do this for any *e returned by load_image()
 	void release_entry( std::shared_ptr<FeImageLoaderEntry> *e );

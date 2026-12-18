@@ -65,6 +65,7 @@ public:
 	virtual const void *get_texture_source_id() const;
 	virtual int get_texture_source_type() const;
 	virtual bool is_texture_blocking() const;
+	virtual bool is_premultiplied() const { return false; }
 	virtual bool copy_pixels_rgba( std::vector<unsigned char> &pixels, unsigned int &width, unsigned int &height ) const;
 	virtual bool copy_pixels_rgba_to( void *pixels, std::size_t pixel_count, unsigned int &width, unsigned int &height ) const;
 
@@ -171,6 +172,7 @@ public:
 	const void *get_texture_source_id() const override;
 	int get_texture_source_type() const override;
 	bool is_texture_blocking() const override;
+	bool is_premultiplied() const override;
 	bool copy_pixels_rgba( std::vector<unsigned char> &pixels, unsigned int &width, unsigned int &height ) const override;
 	bool copy_pixels_rgba_to( void *pixels, std::size_t pixel_count, unsigned int &width, unsigned int &height ) const override;
 	bool get_visible() const;
@@ -212,6 +214,8 @@ public:
 
 	void set_mipmap( bool );
 	bool get_mipmap() const;
+	void set_premultiply( bool );
+	bool get_premultiply() const { return m_premultiply; }
 
 	void set_repeat( bool );
 	bool get_repeat() const;
@@ -256,6 +260,7 @@ private:
 	void start_movie( FeSettings * );
 	int m_script_id;
 	bool m_preload;
+	bool m_premultiply = false;
 	std::unique_ptr<FeTextureContainer> m_prepared;
 	FeTextureContainer *m_reuse = nullptr;
 	bool m_reserved = false;
@@ -615,6 +620,8 @@ public:
 
 	void set_mipmap( bool m );
 	bool get_mipmap() const;
+	void set_premultiply( bool );
+	bool get_premultiply() const;
 	void set_msaa( bool );
 	bool get_msaa() const;
 	void set_aniso( bool );

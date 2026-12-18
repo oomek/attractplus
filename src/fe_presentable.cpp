@@ -869,7 +869,9 @@ FeShader *FeBasePresentable::script_get_shader() const
 
 void FeBasePresentable::script_set_shader( FeShader *sh )
 {
+	if ( m_shader == sh ) return;
 	m_shader = sh;
+	FePresent::script_flag_redraw();
 }
 
 float FeBasePresentable::get_rotation_x() const
