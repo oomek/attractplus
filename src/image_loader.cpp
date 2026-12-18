@@ -48,6 +48,7 @@
 #include "media.hpp"
 
 #include "image_loader.hpp"
+#include "fe_glslang.hpp"
 #include "fe_present.hpp"
 #include "fe_resource_cache.hpp"
 
@@ -79,6 +80,53 @@ namespace
 		return ( pos >= size ) ? 1 : 0;
 	}
 	std::recursive_mutex g_mutex;
+
+	constexpr Uint32 premultiply_group_width = 16;
+	constexpr Uint32 premultiply_group_height = 8;
+	constexpr auto premultiply_usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
+
+	SDL_GPUComputePipeline *create_premultiply_pipeline( SDL_GPUDevice *device )
+	{
+		const auto usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | premultiply_usage;
+		if ( !( SDL_GetGPUShaderFormats( device ) & SDL_GPU_SHADERFORMAT_SPIRV ) ||
+			!SDL_GPUTextureSupportsFormat( device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_2D, usage ) )
+		{
+			FeDebug() << "SDL: GPU image premultiplication unavailable" << std::endl;
+			return nullptr;
+		}
+
+		const std::string source = R"(#version 450
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(rgba8, set = 1, binding = 0) uniform image2D pixels;
+void main()
+{
+	ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(at, imageSize(pixels)))) return;
+	uvec4 rgba = uvec4(round(imageLoad(pixels, at) * 255.0));
+	rgba.rgb = rgba.rgb * rgba.a / 255u;
+	imageStore(pixels, at, vec4(rgba) / 255.0);
+}
+)";
+		std::vector<std::uint8_t> code;
+		std::string diagnostics;
+		if ( !fe_glslang_compile_to_spirv( "image-premultiply", source, FeGlslStage::Compute, code, diagnostics ) )
+		{
+			FeLog() << "SDL: image premultiply shader failed: " << diagnostics << std::endl;
+			return nullptr;
+		}
+		SDL_GPUComputePipelineCreateInfo info = {};
+		info.code = code.data();
+		info.code_size = code.size();
+		info.entrypoint = "main";
+		info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+		info.num_readwrite_storage_textures = 1;
+		info.threadcount_x = premultiply_group_width;
+		info.threadcount_y = premultiply_group_height;
+		info.threadcount_z = 1;
+		auto *pipeline = SDL_CreateGPUComputePipeline( device, &info );
+		if ( !pipeline ) FeLog() << "SDL: image premultiply pipeline failed: " << SDL_GetError() << std::endl;
+		return pipeline;
+	}
 	void mask_pixels( unsigned char *pixels, std::size_t count )
 	{
 		unsigned char color[4];
@@ -174,9 +222,11 @@ class FeImageUploadThread
 {
 public:
 	FeImageUploadThread( SDL_GPUDevice *device, unsigned long long generation )
-		: m_device( device ), m_generation( generation ), m_thread( &FeImageUploadThread::run, this ) {}
+		: m_device( device ), m_premultiply_pipeline( create_premultiply_pipeline( device ) ),
+			m_generation( generation ), m_thread( &FeImageUploadThread::run, this ) {}
 	~FeImageUploadThread() { stop(); }
 	bool running() const { return m_run.load(); }
+	bool can_premultiply() const { return m_premultiply_pipeline != nullptr; }
 
 	void stop()
 	{
@@ -201,33 +251,43 @@ public:
 		m_ready.notify_one();
 	}
 
-	std::shared_ptr<FeImageTexture> request( const std::shared_ptr<FeImageLoaderEntry> &image, bool mipmap, bool cube_map )
+	std::shared_ptr<FeImageTexture> request( const std::shared_ptr<FeImageLoaderEntry> &image, bool mipmap, bool cube_map, bool premultiply )
 	{
 		std::unique_lock<std::recursive_mutex> lock( g_mutex );
 		if ( !m_run || image->m_canceled ) return {};
 		bool queued = false;
-		auto &texture = image->m_textures[{ mipmap, cube_map }];
+		premultiply = premultiply && !cube_map && can_premultiply();
+		auto &texture = image->m_textures[{ mipmap, cube_map, premultiply }];
 		if ( !texture || texture->generation != m_generation )
 		{
 			texture = make_texture( image->get_version() );
 			texture->prefetch = image->m_prefetch;
+			texture->premultiplied = premultiply;
 			Job job;
 			job.image = image;
 			job.texture = texture;
 			job.mipmap = mipmap;
 			job.cube_map = cube_map;
 			job.epoch = m_epoch;
+			int best_source = 0;
 			for ( const auto &item : image->m_textures )
 			{
 				const auto &source = item.second;
-				if ( source != texture && source->status.load( std::memory_order_acquire ) == FeImageTexture::Ready &&
-					source->generation == m_generation && source->info.type == SDL_GPU_TEXTURETYPE_2D &&
-					source->info.width == static_cast<unsigned int>( image->get_width() ) &&
-					source->info.height == static_cast<unsigned int>( image->get_height() ) )
+				if ( source == texture || source->generation != m_generation || std::get<1>( item.first ) ||
+					( !premultiply && source->premultiplied && image->m_has_alpha ) ) continue;
+				const auto status = source->status.load( std::memory_order_acquire );
+				if ( status == FeImageTexture::Failed || ( !premultiply && status != FeImageTexture::Ready ) ) continue;
+				if ( status == FeImageTexture::Ready &&
+					( source->info.width != static_cast<unsigned int>( image->get_width() ) ||
+					  source->info.height != static_cast<unsigned int>( image->get_height() ) ) ) continue;
+				// A conversion can wait for an upload already in flight instead of uploading the pixels again.
+				const int priority = ( source->premultiplied == premultiply ? 2 : 0 ) + ( status == FeImageTexture::Ready ? 2 : 1 );
+				if ( priority > best_source )
 				{
 					job.source = source;
 					texture->from_texture = true;
-					break;
+					best_source = priority;
+					if ( priority == 4 ) break;
 				}
 			}
 			if ( image->is_loaded() )
@@ -305,6 +365,12 @@ private:
 		unsigned int width = 0, height = 0, row = 0, layer = 0;
 		bool mipmap = false, cube_map = false, video = false;
 		unsigned long long epoch = 0;
+
+		bool needs_premultiply() const
+		{
+			return texture->premultiplied && image_pin && image_pin->m_has_alpha &&
+				( !source || !source->premultiplied );
+		}
 	};
 	std::shared_ptr<FeImageTexture> make_texture( unsigned long long version )
 	{
@@ -415,6 +481,7 @@ private:
 		info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 		info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
 		if ( job.mipmap ) info.usage |= SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+		if ( job.needs_premultiply() ) info.usage |= premultiply_usage;
 		info.width = width;
 		info.height = height;
 		info.layer_count_or_depth = job.cube_map ? 6 : 1;
@@ -542,8 +609,26 @@ private:
 		}
 		SDL_EndGPUCopyPass( copy );
 		for ( const auto &job : jobs )
-			if ( job.layer == job.texture->info.layer_count_or_depth && job.texture->info.num_levels > 1 )
-				SDL_GenerateMipmapsForGPUTexture( command, job.texture->texture );
+		{
+			const auto &texture = *job.texture;
+			if ( job.layer != texture.info.layer_count_or_depth ) continue;
+			if ( texture.info.usage & premultiply_usage )
+			{
+				SDL_GPUStorageTextureReadWriteBinding binding = {};
+				binding.texture = texture.texture;
+				auto *compute = SDL_BeginGPUComputePass( command, &binding, 1, nullptr, 0 );
+				if ( !compute )
+				{
+					SDL_CancelGPUCommandBuffer( command );
+					return false;
+				}
+				SDL_BindGPUComputePipeline( compute, m_premultiply_pipeline );
+				SDL_DispatchGPUCompute( compute, ( texture.info.width + premultiply_group_width - 1 ) / premultiply_group_width,
+					( texture.info.height + premultiply_group_height - 1 ) / premultiply_group_height, 1 );
+				SDL_EndGPUComputePass( compute );
+			}
+			if ( texture.info.num_levels > 1 ) SDL_GenerateMipmapsForGPUTexture( command, texture.texture );
+		}
 		buffer.fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
 		return buffer.fence != nullptr;
 	}
@@ -589,6 +674,14 @@ private:
 			if ( !it->video && !image ) { it->texture->status = FeImageTexture::Failed; it = m_jobs.erase( it ); continue; }
 			const bool canceled = it->epoch != m_epoch || ( image && image->m_canceled );
 			if ( !canceled && image && !image->is_loaded() ) { ++it; continue; }
+			if ( !canceled && it->source && it->source->status == FeImageTexture::Pending ) { ++it; continue; }
+			if ( it->source && it->source->status == FeImageTexture::Failed )
+			{
+				job = std::move( *it );
+				job.source.reset();
+				m_jobs.erase( it );
+				return true;
+			}
 			if ( !canceled && image )
 			{
 				if ( !it->source && !it->pixels ) it->pixels = image->pixels();
@@ -700,9 +793,11 @@ private:
 			if ( buffer.fence ) SDL_ReleaseGPUFence( m_device, buffer.fence );
 			if ( buffer.buffer ) SDL_ReleaseGPUTransferBuffer( m_device, buffer.buffer );
 		}
+		if ( m_premultiply_pipeline ) SDL_ReleaseGPUComputePipeline( m_device, m_premultiply_pipeline );
 	}
 
 	SDL_GPUDevice *m_device;
+	SDL_GPUComputePipeline *const m_premultiply_pipeline;
 	unsigned long long m_generation;
 	std::atomic<bool> m_run{ true };
 	std::atomic<unsigned long long> m_epoch{ 0 };
@@ -746,7 +841,7 @@ public:
 			if ( thread.joinable() ) thread.join();
 	}
 
-	void request( const std::string &name, std::shared_ptr<FeImageLoaderEntry> *entry, bool prefetch=false, bool mipmap=false, bool legacy=true )
+	void request( const std::string &name, std::shared_ptr<FeImageLoaderEntry> *entry, bool prefetch, bool mipmap, bool legacy, bool premultiply )
 	{
 		{
 			std::lock_guard<std::recursive_mutex> lock( g_mutex );
@@ -758,6 +853,7 @@ public:
 				(*entry)->m_filename = name;
 				(*entry)->m_key = name;
 				(*entry)->m_mipmap = mipmap;
+				(*entry)->m_premultiply = premultiply;
 				(*entry)->m_prefetch = prefetch;
 				(*entry)->m_legacy_cache = legacy;
 				m_images[key] = *entry;
@@ -871,7 +967,7 @@ private:
 			if ( entry->m_canceled ) entry->release_pixels();
 			if ( wanted && !entry->failed() )
 			{
-				FeImageLoader::get_ref().prepare_image( entry, entry->m_mipmap, false );
+				FeImageLoader::get_ref().prepare_image( entry, entry->m_mipmap, false, false, entry->m_premultiply );
 				FeImageLoader::get_ref().image_loaded( entry );
 			}
 		}
@@ -942,6 +1038,7 @@ public:
 
 	FeImageCache *m_cache;
 	std::shared_ptr<FeImageUploadThread> m_gpu;
+	std::atomic<bool> m_can_premultiply{ false };
 	unsigned long long m_gpu_generation = 0;
 	FeImageLoaderThread m_bg_loader;
 	bool m_load_images_in_bg;
@@ -972,12 +1069,12 @@ void FeImageLoaderEntry::load( const std::string &filename )
 {
 	FeFileInputStream stream( filename );
 	const int error = errno;
-	int width = 0, height = 0, ignored = 0;
+	int width = 0, height = 0, channels = 0;
 	std::shared_ptr<unsigned char> data;
 	if ( stream.isOpen() )
 	{
 		stbi_io_callbacks cb = { &read, &skip, &eof };
-		auto *pixels = stbi_load_from_callbacks( &cb, &stream, &width, &height, &ignored, STBI_rgb_alpha );
+		auto *pixels = stbi_load_from_callbacks( &cb, &stream, &width, &height, &channels, STBI_rgb_alpha );
 		if ( pixels ) data.reset( pixels, FeImagePixelsDeleter{ m_memory } );
 		if ( !data )
 			FeLog() << "Error loading image: " << filename << " - " << stbi_failure_reason() << std::endl;
@@ -991,6 +1088,7 @@ void FeImageLoaderEntry::load( const std::string &filename )
 		m_data = std::move( data );
 		m_width = m_data ? width : 0;
 		m_height = m_data ? height : 0;
+		m_has_alpha = m_masked || channels == STBI_grey_alpha || channels == STBI_rgb_alpha;
 	}
 	m_loaded.store( true, std::memory_order_release );
 	m_pixel_ready.notify_all();
@@ -1081,16 +1179,16 @@ FeImageLoader::~FeImageLoader()
 }
 
 bool FeImageLoader::load_image_from_file( const std::string &fn, std::shared_ptr<FeImageLoaderEntry> *e, bool background, bool mipmap,
-	std::shared_ptr<FeImageTexture> *texture, bool legacy )
+	std::shared_ptr<FeImageTexture> *texture, bool legacy, bool premultiply )
 {
 	std::string file = fn;
 	std::replace( file.begin(), file.end(), '\\', '/' );
 	{
 		std::lock_guard<std::recursive_mutex> lock( g_mutex );
-		if ( !get_cached_image( file, e, legacy ) ) m_imp->m_bg_loader.request( file, e, false, mipmap, legacy );
+		if ( !get_cached_image( file, e, legacy ) ) m_imp->m_bg_loader.request( file, e, false, mipmap, legacy, premultiply );
 		(*e)->m_prefetch = false;
 	}
-	auto prepared = prepare_image( *e, mipmap, false );
+	auto prepared = prepare_image( *e, mipmap, false, false, premultiply );
 	if ( texture ) *texture = std::move( prepared );
 	if ( !background && ( FePresent::script_get_fep() || !m_imp->m_load_images_in_bg ) && !(*e)->is_loaded() )
 	{
@@ -1106,6 +1204,7 @@ void FeImageLoader::set_gpu_device( SDL_GPUDevice *device )
 	{
 		std::lock_guard<std::recursive_mutex> lock( g_mutex );
 		old = std::move( m_imp->m_gpu );
+		m_imp->m_can_premultiply = false;
 		m_imp->m_bg_loader.set_gpu( false );
 	}
 	if ( old ) old->stop();
@@ -1115,7 +1214,13 @@ void FeImageLoader::set_gpu_device( SDL_GPUDevice *device )
 	m_imp->m_cache = new FeImageCache( limit );
 	FeResourceCache::get().clear( FeResourceCache::Image );
 	if ( device ) m_imp->m_gpu = std::make_shared<FeImageUploadThread>( device, ++m_imp->m_gpu_generation );
+	m_imp->m_can_premultiply = m_imp->m_gpu && m_imp->m_gpu->can_premultiply();
 	m_imp->m_bg_loader.set_gpu( device != nullptr );
+}
+
+bool FeImageLoader::can_premultiply() const
+{
+	return m_imp->m_can_premultiply.load();
 }
 
 void FeImageLoader::cancel_pending()
@@ -1132,7 +1237,7 @@ void FeImageLoader::wait_for_texture( const std::shared_ptr<FeImageTexture> &tex
 }
 
 std::shared_ptr<FeImageTexture> FeImageLoader::prepare_image( const std::shared_ptr<FeImageLoaderEntry> &image,
-	bool mipmap, bool cube_map, bool blocking )
+	bool mipmap, bool cube_map, bool blocking, bool premultiply )
 {
 	std::shared_ptr<FeImageUploadThread> gpu;
 	{
@@ -1140,7 +1245,7 @@ std::shared_ptr<FeImageTexture> FeImageLoader::prepare_image( const std::shared_
 		gpu = m_imp->m_gpu;
 	}
 	if ( !gpu || !image ) return {};
-	auto texture = gpu->request( image, mipmap, cube_map );
+	auto texture = gpu->request( image, mipmap, cube_map, premultiply );
 	if ( !texture ) return {};
 	if ( texture->status == FeImageTexture::Pending && !texture->from_texture ) m_imp->m_bg_loader.reload( image, texture );
 	if ( blocking ) wait_for_texture( texture );
@@ -1160,7 +1265,7 @@ std::shared_ptr<FeImageTexture> FeImageLoader::prepare_video( std::shared_ptr<co
 	return m_imp->m_gpu ? m_imp->m_gpu->video( std::move( pixels ), width, height, mipmap, cube_map, version ) : nullptr;
 }
 
-std::shared_ptr<FeImageLoaderEntry> FeImageLoader::mask_image( const std::shared_ptr<FeImageLoaderEntry> &image, bool mipmap )
+std::shared_ptr<FeImageLoaderEntry> FeImageLoader::mask_image( const std::shared_ptr<FeImageLoaderEntry> &image, bool mipmap, bool premultiply )
 {
 	if ( !image || !image->is_loaded() || image->failed() ) return {};
 	const std::string key = std::string( 1, '\0' ) + image->m_filename;
@@ -1169,7 +1274,7 @@ std::shared_ptr<FeImageLoaderEntry> FeImageLoader::mask_image( const std::shared
 		std::lock_guard<std::recursive_mutex> lock( g_mutex );
 		if ( get_cached_image( key, &result, image->m_legacy_cache ) )
 		{
-			prepare_image( result, mipmap, false );
+			prepare_image( result, mipmap, false, false, premultiply );
 			return result;
 		}
 	}
@@ -1186,7 +1291,7 @@ std::shared_ptr<FeImageLoaderEntry> FeImageLoader::mask_image( const std::shared
 	result->m_mipmap = mipmap;
 	result->m_data = std::shared_ptr<unsigned char>( pixels, pixels->data() );
 	result->m_loaded = true;
-	prepare_image( result, mipmap, false );
+	prepare_image( result, mipmap, false, false, premultiply );
 	return result;
 }
 
@@ -1306,7 +1411,7 @@ void FeImageLoader::prefetch_image( const char *fn, bool legacy )
 		std::lock_guard<std::recursive_mutex> lock( g_mutex );
 		get_cached_image( file, &entry, legacy );
 	}
-	if ( !entry ) m_imp->m_bg_loader.request( file, &entry, true, false, legacy );
+	if ( !entry ) m_imp->m_bg_loader.request( file, &entry, true, false, legacy, false );
 	prepare_image( entry, false, false );
 	release_entry( &entry );
 }

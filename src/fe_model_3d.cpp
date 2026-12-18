@@ -1136,6 +1136,7 @@ namespace
 			&& lhs.repeated == rhs.repeated
 			&& lhs.smooth == rhs.smooth
 			&& lhs.mipmap == rhs.mipmap
+			&& lhs.premultiplied == rhs.premultiplied
 			&& lhs.aniso == rhs.aniso
 			&& lhs.dynamic == rhs.dynamic
 			&& lhs.blocking == rhs.blocking
@@ -1171,6 +1172,7 @@ namespace
 		binding.repeated = repeated;
 		binding.smooth = smooth;
 		binding.mipmap = mipmap;
+		binding.premultiplied = container->is_premultiplied();
 		binding.aniso = container->get_aniso();
 		binding.dynamic = container->is_volatile_texture();
 		binding.blocking = container->is_texture_blocking();
@@ -2970,6 +2972,7 @@ bool FeModel3D::geometry_cache_matches(
 			|| base_binding.repeated != container->get_repeat()
 			|| base_binding.smooth != container->get_smooth()
 			|| base_binding.mipmap != container->get_mipmap()
+			|| base_binding.premultiplied != container->is_premultiplied()
 			|| base_binding.aniso != container->get_aniso()
 			|| base_binding.dynamic != container->is_volatile_texture()
 			|| base_binding.blocking != container->is_texture_blocking()
@@ -2992,6 +2995,7 @@ bool FeModel3D::geometry_cache_matches(
 				|| emissive_binding.repeated != container->get_repeat()
 				|| emissive_binding.smooth != container->get_smooth()
 				|| emissive_binding.mipmap != container->get_mipmap()
+				|| emissive_binding.premultiplied != container->is_premultiplied()
 				|| emissive_binding.aniso != container->get_aniso()
 				|| emissive_binding.dynamic != container->is_volatile_texture()
 				|| emissive_binding.blocking != container->is_texture_blocking()
@@ -3101,6 +3105,7 @@ void FeModel3D::update_cached_material_state(
 	entry.texture_repeated = entry.pbr_material.base_color_texture.repeated;
 	entry.texture_smooth = entry.pbr_material.base_color_texture.smooth;
 	entry.texture_mipmap = entry.pbr_material.base_color_texture.mipmap;
+	entry.texture_premultiplied = entry.pbr_material.base_color_texture.premultiplied;
 	entry.texture_blocking = entry.pbr_material.base_color_texture.blocking;
 	entry.texture_width = entry.pbr_material.base_color_texture.width;
 	entry.texture_height = entry.pbr_material.base_color_texture.height;

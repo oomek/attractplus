@@ -1997,6 +1997,7 @@ The class representing an image in Attract-Mode Plus. Instances of this class ar
    -  `BlendMode.InvertRGB` - Use the source colour to invert the destination colour.
    -  `BlendMode.None`
 -  `mipmap` - Get/set the automatic generation of mipmap for the image/artwork/video. Setting this to `true` greatly improves the quality of scaled down images. The default value is `false`. It's advised to force anisotropic filtering in the display driver settings if the Image with auto generated mipmap is scaled by the ratio that is not isotropic.
+-  `premultiply` - _[image & artwork only]_ Set to `true` to multiply still-image RGB by alpha on the GPU before mipmap generation. Use `BlendMode.Premultiplied` to draw the converted texture. Custom shaders sample the converted pixels. Setting this to `false` applies to the next image load. Clones share this setting. Default is `false`.
 -  `volume` 🔶 - Get/set the volume of played video. Range is `[0...100]`
 -  `pan` 🔶 - Get/set the audio panning, which positions the sound within the stereo field from left to right. Default value is `0.0`, which is centre. Range is `[-1.0...1.0]`.
 -  `vu` 🔶 - _[video only]_ Get the current VU meter value in mono. Range is `[0.0...1.0]`.

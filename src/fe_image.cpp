@@ -419,6 +419,7 @@ FeTextureContainer &FeTextureContainer::prepare()
 	next.m_pan = m_pan;
 	next.m_fft_bands = m_fft_bands;
 	next.m_mipmap = m_mipmap;
+	next.m_premultiply = m_premultiply;
 	next.m_smooth = m_smooth;
 	next.m_repeat = m_repeat;
 	return next;
@@ -479,6 +480,7 @@ bool FeTextureContainer::prepared_binding( FeRenderTextureBinding &binding ) con
 	binding.width = size.x;
 	binding.height = size.y;
 	binding.mipmap = m_mipmap;
+	binding.premultiplied = next->is_premultiplied() || ( m_reuse && next->m_entry && m_premultiply );
 	binding.content_version = next->get_texture_content_version();
 	return true;
 }
@@ -496,11 +498,12 @@ bool FeTextureContainer::fix_masked_image()
 	if ( m_entry )
 	{
 		auto &loader = FeImageLoader::get_ref();
-		auto image = loader.mask_image( m_entry, m_mipmap );
+		const bool premultiply = is_premultiplied();
+		auto image = loader.mask_image( m_entry, m_mipmap, premultiply );
 		if ( !image ) return false;
 		loader.release_entry( &m_entry );
 		m_entry = std::move( image );
-		m_image_texture = loader.prepare_image( m_entry, m_mipmap, false );
+		m_image_texture = loader.prepare_image( m_entry, m_mipmap, false, false, premultiply );
 		m_content_version = next_texture_content_version();
 		notify_texture_change();
 		return true;
@@ -642,7 +645,8 @@ bool FeTextureContainer::try_to_load(
 
 	auto *present = FePresent::script_get_fep();
 	il.load_image_from_file( loaded_name, &m_entry,
-		!synchronous && ( is_v4_script() || ( present && present->get_script_background_loading( m_script_id ) ) ), m_mipmap, &m_image_texture, !is_v4_script() );
+		!synchronous && ( is_v4_script() || ( present && present->get_script_background_loading( m_script_id ) ) ),
+		m_mipmap, &m_image_texture, !is_v4_script(), m_premultiply );
 	m_file_name = loaded_name;
 	if ( m_entry && m_entry->is_loaded() )
 	{
@@ -1284,12 +1288,35 @@ bool FeTextureContainer::get_smooth() const
 void FeTextureContainer::set_mipmap( bool m )
 {
 	m_mipmap = m;
-	if ( m_entry ) m_image_texture = FeImageLoader::get_ref().prepare_image( m_entry, m, false );
+	if ( m_entry ) m_image_texture = FeImageLoader::get_ref().prepare_image( m_entry, m, false, false, is_premultiplied() );
 }
 
 bool FeTextureContainer::get_mipmap() const
 {
 	return m_mipmap;
+}
+
+bool FeTextureContainer::is_premultiplied() const
+{
+	return m_entry && m_image_texture && m_image_texture->premultiplied;
+}
+
+void FeTextureContainer::set_premultiply( bool enabled )
+{
+	auto &loader = FeImageLoader::get_ref();
+	if ( enabled && !loader.can_premultiply() )
+	{
+		FeLog() << "SDL: GPU image premultiplication unavailable" << std::endl;
+		return;
+	}
+	m_premultiply = enabled;
+	if ( m_prepared ) m_prepared->set_premultiply( enabled );
+	if ( enabled && m_entry && !is_premultiplied() )
+	{
+		auto texture = loader.prepare_image( m_entry, m_mipmap, false, false, true );
+		if ( texture ) m_image_texture = std::move( texture );
+		FePresent::script_flag_redraw();
+	}
 }
 
 void FeTextureContainer::set_repeat( bool r )
@@ -1887,6 +1914,7 @@ bool FeImage::build_stencil_plane( FeRenderImagePlane &result, FeRenderImagePlan
 	result.texture.height = static_cast<float>( texture_size.y );
 	result.texture.smooth = m_tex->get_smooth();
 	result.texture.mipmap = m_tex->get_mipmap();
+	result.texture.premultiplied = m_tex->is_premultiplied();
 	result.texture.dynamic = m_tex->is_volatile_texture();
 	result.texture.blocking = m_tex->is_texture_blocking();
 	result.texture.content_version = m_tex->get_texture_content_version();
@@ -2019,9 +2047,11 @@ bool FeImage::build_render_geometry( FeRenderGeometry &geometry ) const
 	geometry.texture_aniso = m_tex->get_aniso();
 	geometry.texture_width = static_cast<float>( texture_size.x );
 	geometry.texture_height = static_cast<float>( texture_size.y );
-	geometry.blend_mode = static_cast<int>( m_blend_mode );
+	geometry.texture_premultiplied = m_tex->is_premultiplied();
+	geometry.blend_mode = m_blend_mode;
 	geometry.zbuffer = get_zbuffer();
 	geometry.shader = get_shader();
+	if ( geometry.shader && geometry.shader->get_type() == FeShader::Empty ) geometry.shader = nullptr;
 	geometry.custom_shader = ( geometry.shader != nullptr );
 	geometry.textured = true;
 	geometry.texture_dynamic = m_tex->is_volatile_texture();
@@ -3022,6 +3052,17 @@ bool FeImage::get_mipmap() const
 	return m_tex->get_mipmap();
 }
 
+void FeImage::set_premultiply( bool enabled )
+{
+	if ( auto *texture = m_tex->get_derived_texture_container() ) texture->set_premultiply( enabled );
+}
+
+bool FeImage::get_premultiply() const
+{
+	const auto *texture = m_tex->get_derived_texture_container();
+	return texture && texture->get_premultiply();
+}
+
 void FeImage::set_msaa( bool m )
 {
 	m_tex->set_msaa( m );
@@ -3205,7 +3246,9 @@ int FeImage::get_blend_mode() const
 
 void FeImage::set_blend_mode( int b )
 {
+	if ( m_blend_mode == b ) return;
 	m_blend_mode = (FeBlend::Mode)b;
+	FePresent::script_flag_redraw();
 }
 
 FeImage *FeImage::add_image(const char *n, float x, float y, float w, float h)
