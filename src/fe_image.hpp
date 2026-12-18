@@ -630,10 +630,6 @@ public:
 	bool get_redraw() const;
 	void set_blend_mode( int b );
 	int get_blend_mode() const;
-	void set_cutout( FeImage *image );
-	FeImage *get_cutout() const;
-	static Sqrat::Object script_get_cutout( FeImage *image );
-	static void script_set_cutout( FeImage *image, Sqrat::Object value );
 
 	bool get_visible() const;
 	bool build_render_geometry( FeRenderGeometry &geometry ) const;
@@ -701,13 +697,10 @@ protected:
 private:
 	friend class FeBasePresentable;
 	FeImage *selection_source() const;
-	FeImage *m_cutout;
 	int m_scale_style = ScaleParent;
-	Sqrat::Object m_cutout_object;
-	std::vector<FeImage *> m_cutout_users;
-	std::vector<FeBasePresentable *> m_clip_users;
-	bool supports_cutout() const;
-	bool build_cutout_plane( FeRenderImagePlane &plane, FeRenderImagePlane &mask ) const;
+	std::vector<FeBasePresentable *> m_stencil_users;
+	bool supports_stencil() const;
+	bool build_stencil_plane( FeRenderImagePlane &plane, FeRenderImagePlane &mask ) const;
 	std::string m_mask;
 	std::shared_ptr<FeImageLoaderEntry> m_mask_entry;
 	std::shared_ptr<FeImageTexture> m_mask_texture;

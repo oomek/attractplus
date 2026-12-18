@@ -758,6 +758,7 @@ namespace
 			|| lhs.get_vertex_count() != rhs.get_vertex_count()
 			|| lhs.external_vertex_id != rhs.external_vertex_id
 			|| lhs.pbr_collapse_group != rhs.pbr_collapse_group
+			|| lhs.stencils != rhs.stencils
 			|| lhs.texture_id != rhs.texture_id
 			|| lhs.texture_source_type != rhs.texture_source_type
 			|| lhs.texture_repeated != rhs.texture_repeated
@@ -870,6 +871,7 @@ namespace
 		std::uint64_t hash = 1469598103934665603ULL;
 		hash = hash_combine( hash, reinterpret_cast<std::uint64_t>( entry.external_vertex_id ) );
 		hash = hash_combine( hash, static_cast<std::uint64_t>( entry.pbr_collapse_group ) );
+		hash = entry.hash_stencils( hash );
 		hash = hash_combine( hash, static_cast<std::uint64_t>( entry.get_vertex_count() ) );
 		hash = hash_combine( hash, reinterpret_cast<std::uint64_t>( entry.texture_id ) );
 		hash = hash_combine( hash, static_cast<std::uint64_t>( entry.texture_source_type ) );
@@ -1055,8 +1057,8 @@ namespace
 
 		for ( FeRenderGeometry &entry : geometry )
 		{
-			for ( auto &clip : entry.clips )
-				for ( auto *plane : { &clip.image, &clip.mask } )
+			for ( auto &stencil : entry.stencils )
+				for ( auto *plane : { &stencil.image, &stencil.mask } )
 					for ( int i = 0; i < 3; ++i )
 					{
 						const Vec2f p = transform.transformPoint( { plane->points[i * 3], plane->points[i * 3 + 1] } );
@@ -1144,8 +1146,8 @@ namespace
 				listbox->build_render_geometry( geometry );
 			if ( begin != geometry.size() )
 			{
-				item->apply_clip( geometry[begin] );
-				for ( std::size_t i = begin + 1; i < geometry.size(); ++i ) geometry[i].clips = geometry[begin].clips;
+				item->apply_stencil( geometry[begin] );
+				for ( std::size_t i = begin + 1; i < geometry.size(); ++i ) geometry[i].stencils = geometry[begin].stencils;
 				on_geometry( *item, begin );
 			}
 		}
@@ -1292,9 +1294,11 @@ void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &
 	};
 	auto hash_geometry = [&]( const FeRenderGeometry &geometry, std::uint64_t seed, std::uint64_t vertex_version = 0 ) -> std::uint64_t
 	{
-		seed = hash_combine( seed, geometry.clips.size() );
-		for ( const auto &clip : geometry.clips )
-			for ( const auto *plane : { &clip.image, &clip.mask } )
+		seed = hash_combine( seed, geometry.stencils.size() );
+		for ( const auto &stencil : geometry.stencils )
+		{
+			seed = hash_combine( seed, stencil.invert );
+			for ( const auto *plane : { &stencil.image, &stencil.mask } )
 			{
 				seed = hash_texture_binding( plane->texture, seed );
 				seed = hash_combine( seed, plane->fill );
@@ -1304,6 +1308,7 @@ void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &
 				for ( float value : plane->source_border ) seed = hash_float_bits( seed, value );
 				for ( float value : plane->dest_border ) seed = hash_float_bits( seed, value );
 			}
+		}
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.geometry_kind ) );
 		seed = hash_combine( seed, reinterpret_cast<std::uint64_t>( geometry.texture_id ) );
 		seed = hash_combine( seed, static_cast<std::uint64_t>( geometry.texture_source_type ) );
@@ -1461,8 +1466,8 @@ void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &
 			add_binding_dependency( geometry.cutout_plane.texture, current_surface, dependencies );
 			add_binding_dependency( geometry.image_mask_plane.texture, current_surface, dependencies );
 			add_binding_dependency( geometry.cutout_mask_plane.texture, current_surface, dependencies );
-			for ( const auto &clip : geometry.clips )
-				for ( const auto *plane : { &clip.image, &clip.mask } )
+			for ( const auto &stencil : geometry.stencils )
+				for ( const auto *plane : { &stencil.image, &stencil.mask } )
 					add_binding_dependency( plane->texture, current_surface, dependencies );
 			if ( geometry.geometry_kind == FeRenderGeometryObjectPbr )
 			{
@@ -1553,8 +1558,8 @@ void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &
 		for ( const FeRenderGeometry &geometry : frame.geometry )
 		{
 			frame.content_signature = hash_combine( frame.content_signature, geometry.texture_content_version );
-			for ( const auto &clip : geometry.clips )
-				for ( const auto *plane : { &clip.image, &clip.mask } )
+			for ( const auto &stencil : geometry.stencils )
+				for ( const auto *plane : { &stencil.image, &stencil.mask } )
 				{
 					frame.content_signature = hash_combine( frame.content_signature, plane->texture.content_version );
 					frame.dynamic_content = frame.dynamic_content || ( plane->texture.dynamic && plane->texture.content_version == 0 );

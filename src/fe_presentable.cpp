@@ -162,70 +162,86 @@ FeBasePresentable::FeBasePresentable( const FeBasePresentable &source )
 	: FeBasePresentable( *source.m_parent )
 {
 	*this = source;
-	m_clip = nullptr;
-	set_clip( source.m_clip );
+	m_stencil = nullptr;
+	set_stencil( source.m_stencil );
 }
 
 FeBasePresentable::FeBasePresentable( const FeBasePresentable *source, FePresentableParent &p )
 	: FeBasePresentable( p )
 {
 	if ( source ) *this = *source;
-	m_clip = nullptr;
+	m_stencil = nullptr;
 	set_parent( p );
-	if ( source && source->m_clip && source->m_clip->get_draw_target() == get_draw_target() )
-		set_clip( source->m_clip );
+	if ( source && source->m_stencil && source->m_stencil->get_draw_target() == get_draw_target() )
+		set_stencil( source->m_stencil );
 }
 
 FeBasePresentable::~FeBasePresentable()
 {
-	set_clip( nullptr );
+	set_stencil( nullptr );
 	FeAnimation::remove( this );
 }
 
-FeImage *FeBasePresentable::get_clip() const
+FeImage *FeBasePresentable::get_stencil() const
 {
-	return m_clip;
+	return m_stencil;
 }
 
-void FeBasePresentable::set_clip( FeImage *image )
+void FeBasePresentable::set_stencil( FeImage *image )
 {
-	if ( image == m_clip ) return;
+	if ( image == m_stencil ) return;
 	if ( image && image->get_draw_target() != get_draw_target() )
 	{
-		Sqrat::Error::Instance().Throw( Sqrat::DefaultVM::Get(), "clip requires an image in the same draw target" );
+		Sqrat::Error::Instance().Throw( Sqrat::DefaultVM::Get(), "stencil requires an image in the same draw target" );
 		return;
 	}
-	if ( m_clip )
+	for ( const FeImage *source = image; source; source = source->m_stencil )
+		if ( source == this )
+		{
+			Sqrat::Error::Instance().Throw( Sqrat::DefaultVM::Get(), "stencil cannot reference itself or form a cycle" );
+			return;
+		}
+	if ( m_stencil )
 	{
-		auto &users = m_clip->m_clip_users;
+		auto &users = m_stencil->m_stencil_users;
 		users.erase( std::remove( users.begin(), users.end(), this ), users.end() );
 	}
-	m_clip = image;
-	if ( image ) image->m_clip_users.push_back( this );
+	m_stencil = image;
+	if ( image ) image->m_stencil_users.push_back( this );
 	FePresent::script_flag_redraw();
 }
 
-Sqrat::Object FeBasePresentable::script_get_clip( FeBasePresentable *item )
+void FeBasePresentable::set_stencil_invert( bool invert )
 {
-	return item->m_clip ? item->m_clip->get_script_object() : Sqrat::Object();
+	if ( m_stencil_invert == invert ) return;
+	m_stencil_invert = invert;
+	if ( m_stencil ) FePresent::script_flag_redraw();
 }
 
-void FeBasePresentable::script_set_clip( FeBasePresentable *item, Sqrat::Object value )
+Sqrat::Object FeBasePresentable::script_get_stencil( FeBasePresentable *item )
+{
+	return item->m_stencil ? item->m_stencil->get_script_object() : Sqrat::Object();
+}
+
+void FeBasePresentable::script_set_stencil( FeBasePresentable *item, Sqrat::Object value )
 {
 	FeImage *source = value.GetType() == OT_NULL ? nullptr : value.Cast<FeImage *>();
-	if ( !Sqrat::Error::Instance().Occurred( value.GetVM() ) ) item->set_clip( source );
+	if ( !Sqrat::Error::Instance().Occurred( value.GetVM() ) ) item->set_stencil( source );
 }
 
-void FeBasePresentable::apply_clip( FeRenderGeometry &geometry ) const
+void FeBasePresentable::apply_stencil( FeRenderGeometry &geometry ) const
 {
-	for ( const FeBasePresentable *item = this; item; item = item->get_group() )
-		if ( item->m_clip && item->m_clip != this )
+	// Direct inverted image stencils already handled by the shared edge shader.
+	const FeBasePresentable *item = ( geometry.cutout_mode & FeRenderCutoutApply ) ? get_group() : this;
+	for ( ; item; item = item->get_group() )
+		if ( item->m_stencil && item->m_stencil != this )
 		{
-			FeRenderGeometry::Clip clip;
-			clip.source = item->m_clip;
-			if ( !item->m_clip->supports_cutout() || !item->m_clip->build_cutout_plane( clip.image, clip.mask ) )
-				clip.image.empty = true;
-			geometry.clips.push_back( std::move( clip ) );
+			FeRenderGeometry::Stencil stencil;
+			stencil.source = item->m_stencil;
+			stencil.invert = item->m_stencil_invert;
+			if ( !item->m_stencil->supports_stencil() || !item->m_stencil->build_stencil_plane( stencil.image, stencil.mask ) )
+				stencil.image.empty = true;
+			geometry.stencils.push_back( std::move( stencil ) );
 		}
 }
 
@@ -711,7 +727,7 @@ bool FeBasePresentable::get_pixel_snap() const
 void FeBasePresentable::set_parent( FePresentableParent &p )
 {
 	m_parent = &p;
-	if ( m_clip && m_clip->get_draw_target() != get_draw_target() ) set_clip( nullptr );
+	if ( m_stencil && m_stencil->get_draw_target() != get_draw_target() ) set_stencil( nullptr );
 	m_script_object.reset();
 	FePresent *fep = FePresent::script_get_fep();
 	m_script_id = fep ? fep->get_script_id() : LayoutScript;

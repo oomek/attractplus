@@ -1682,7 +1682,6 @@ FeImage::FeImage(
 	m_blend_mode( FeBlend::Alpha ),
 	m_preserve_aspect_ratio( false ),
 	m_force_aspect_ratio( 0.0 ),
-	m_cutout( nullptr ),
 	m_fft_data_zero( FeAudioVisualiser::FFT_BANDS_MAX, 0.0f ),
 	m_fft_zero_wrapper( &m_fft_data_zero ),
 	m_fft_array_wrapper( &m_fft_data_zero )
@@ -1717,16 +1716,10 @@ FeImage::FeImage( FeImage *o, FePresentableParent &p ):
 	m_blend_mode( o->m_blend_mode ),
 	m_preserve_aspect_ratio( o->m_preserve_aspect_ratio ),
 	m_force_aspect_ratio( o->m_force_aspect_ratio ),
-	m_cutout( nullptr ),
 	m_fft_data_zero( FeAudioVisualiser::FFT_BANDS_MAX, 0.0f ),
 	m_fft_zero_wrapper( &m_fft_data_zero ),
 	m_fft_array_wrapper( &m_fft_data_zero )
 {
-	if ( o->m_cutout && o->m_cutout->get_draw_target() == get_draw_target() )
-	{
-		set_cutout( o->m_cutout );
-		m_cutout_object = o->m_cutout_object;
-	}
 	m_mask = o->m_mask;
 	m_mask_entry = o->m_mask_entry;
 	m_mask_texture = o->m_mask_texture;
@@ -1757,16 +1750,8 @@ FeImage::FeImage( FeImage *o, FePresentableParent &p ):
 
 FeImage::~FeImage()
 {
-	while ( !m_clip_users.empty() ) m_clip_users.back()->set_clip( nullptr );
+	while ( !m_stencil_users.empty() ) m_stencil_users.back()->set_stencil( nullptr );
 	m_tex->unregister_image( this );
-	set_cutout( nullptr );
-	if ( !m_cutout_users.empty() )
-		FePresent::script_flag_redraw();
-	for ( FeImage *image : m_cutout_users )
-	{
-		image->m_cutout = nullptr;
-		image->m_cutout_object = Sqrat::Object();
-	}
 	if ( auto *present = FePresent::script_get_fep() ) present->m_masked_images.erase( this );
 	FeImageLoader::get_ref().release_entry( &m_mask_entry );
 	FeImageLoader::get_ref().reap( std::move( m_mask_texture ) );
@@ -1884,14 +1869,14 @@ bool FeImage::fix_masked_image()
 	return m_tex->fix_masked_image();
 }
 
-bool FeImage::supports_cutout() const
+bool FeImage::supports_stencil() const
 {
 	return m_subimg_set == 0 && m_blend_mode == FeBlend::Alpha
 		&& !m_tex->get_repeat() && !m_sprite_legacy.is_active()
 		&& m_sprite.getCrop() == FloatEdges();
 }
 
-bool FeImage::build_cutout_plane( FeRenderImagePlane &result, FeRenderImagePlane &mask_plane ) const
+bool FeImage::build_stencil_plane( FeRenderImagePlane &result, FeRenderImagePlane &mask_plane ) const
 {
 	const Vec2u texture_size = m_tex->get_texture_size();
 	if ( texture_size.x == 0 || texture_size.y == 0 )
@@ -1985,21 +1970,27 @@ bool FeImage::build_render_geometry( FeRenderGeometry &geometry ) const
 	const Vec2u texture_size = m_tex->get_texture_size();
 	if ( texture_size.x == 0 || texture_size.y == 0 )
 		return false;
-	if ( ( m_cutout || !m_cutout_users.empty() ) && supports_cutout() )
+	// Match the samples on both sides of a shared edge, including translucent outlines.
+	const FeImage *cutout = get_stencil_invert() ? get_stencil() : nullptr;
+	if ( ( cutout || !m_stencil_users.empty() ) && supports_stencil() )
 	{
-		if ( m_cutout && m_cutout->supports_cutout() )
+		if ( cutout && cutout->supports_stencil() )
 		{
-			if ( !m_cutout->build_cutout_plane( geometry.cutout_plane, geometry.cutout_mask_plane ) )
+			if ( !cutout->build_stencil_plane( geometry.cutout_plane, geometry.cutout_mask_plane ) )
 				return false;
 			geometry.cutout_mode |= FeRenderCutoutApply;
 		}
-		for ( const FeImage *image : m_cutout_users )
-			if ( image->supports_cutout() )
+		for ( const auto *user : m_stencil_users )
+		{
+			if ( !user->get_stencil_invert() ) continue;
+			const auto *image = dynamic_cast<const FeImage *>( user );
+			if ( image && image->supports_stencil() )
 			{
 				geometry.cutout_mode |= FeRenderCutoutSource;
 				break;
 			}
-		if ( geometry.cutout_mode != 0 && !build_cutout_plane( geometry.image_plane, geometry.image_mask_plane ) )
+		}
+		if ( geometry.cutout_mode != 0 && !build_stencil_plane( geometry.image_plane, geometry.image_mask_plane ) )
 			return false;
 	}
 
@@ -3210,59 +3201,6 @@ bool FeImage::get_smooth() const
 int FeImage::get_blend_mode() const
 {
 	return (FeBlend::Mode)m_blend_mode;
-}
-
-FeImage *FeImage::get_cutout() const
-{
-	return m_cutout;
-}
-
-void FeImage::set_cutout( FeImage *image )
-{
-	if ( image == m_cutout )
-		return;
-	if ( image && image->get_draw_target() != get_draw_target() )
-	{
-		Sqrat::Error::Instance().Throw( Sqrat::DefaultVM::Get(), "cutout requires an image in the same draw target" );
-		return;
-	}
-	for ( const FeImage *source = image; source; source = source->m_cutout )
-		if ( source == this )
-		{
-			Sqrat::Error::Instance().Throw( Sqrat::DefaultVM::Get(), "cutout cannot reference itself or form a cycle" );
-			return;
-		}
-	if ( m_cutout )
-	{
-		auto &users = m_cutout->m_cutout_users;
-		users.erase( std::remove( users.begin(), users.end(), this ), users.end() );
-	}
-	m_cutout = image;
-	m_cutout_object = Sqrat::Object();
-	if ( image ) image->m_cutout_users.push_back( this );
-	FePresent::script_flag_redraw();
-}
-
-Sqrat::Object FeImage::script_get_cutout( FeImage *image )
-{
-	if ( image->m_cutout && image->m_cutout_object.IsNull() )
-	{
-		Sqrat::Object object( image->m_cutout );
-		sq_pop( object.GetVM(), 1 );
-		image->m_cutout_object = object;
-	}
-	return image->m_cutout_object;
-}
-
-void FeImage::script_set_cutout( FeImage *image, Sqrat::Object value )
-{
-	FeImage *source = value.GetType() == OT_NULL ? nullptr : value.Cast<FeImage *>();
-	if ( !Sqrat::Error::Instance().Occurred( value.GetVM() ) )
-	{
-		image->set_cutout( source );
-		if ( !Sqrat::Error::Instance().Occurred( value.GetVM() ) )
-			image->m_cutout_object = value;
-	}
 }
 
 void FeImage::set_blend_mode( int b )

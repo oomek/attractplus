@@ -1,4 +1,5 @@
 #include "fe_renderer.hpp"
+#include "fe_util.hpp"
 
 #include <cmath>
 
@@ -282,9 +283,19 @@ FeRenderGeometry::FeRenderGeometry()
 	fe_render_set_identity3( normal_matrix );
 }
 
+std::uint64_t FeRenderGeometry::hash_stencils( std::uint64_t hash ) const
+{
+	for ( const auto &stencil : stencils )
+	{
+		hash = hash_combine( hash, reinterpret_cast<std::uint64_t>( stencil.source ) );
+		hash = hash_combine( hash, stencil.invert );
+	}
+	return hash;
+}
+
 void FeRenderGeometry::clear()
 {
-	clips.clear();
+	stencils.clear();
 	vertices.clear();
 	pbr_instances.clear();
 	external_vertices = nullptr;

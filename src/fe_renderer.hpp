@@ -192,13 +192,20 @@ struct FeRenderImagePlane
 
 struct FeRenderGeometry
 {
-	struct Clip
+	struct Stencil
 	{
 		const void *source;
+		bool invert;
 		FeRenderImagePlane image;
 		FeRenderImagePlane mask;
+
+		bool operator==( const Stencil &other ) const
+		{
+			return source == other.source && invert == other.invert;
+		}
 	};
-	std::vector<Clip> clips;
+	std::vector<Stencil> stencils;
+	std::uint64_t hash_stencils( std::uint64_t hash ) const;
 	std::vector<FeRenderVertex> vertices;
 	std::vector<FeRenderPbrInstance> pbr_instances;
 	const FeRenderVertex *external_vertices;

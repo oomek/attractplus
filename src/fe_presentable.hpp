@@ -142,7 +142,8 @@ private:
 	Color m_detached_color = Color::White;
 	std::shared_ptr<Sqrat::Object> m_script_object;
 	FeShader *m_shader;
-	FeImage *m_clip = nullptr;
+	FeImage *m_stencil = nullptr;
+	bool m_stencil_invert = false;
 	bool m_visible;
 	bool m_zbuffer;
 	float m_z;
@@ -212,11 +213,13 @@ public:
 	Sqrat::Object get_script_object();
 	static Sqrat::Object script_get_group( FeBasePresentable *item );
 	static void script_set_group( FeBasePresentable *item, Sqrat::Object value );
-	FeImage *get_clip() const;
-	void set_clip( FeImage *image );
-	static Sqrat::Object script_get_clip( FeBasePresentable *item );
-	static void script_set_clip( FeBasePresentable *item, Sqrat::Object value );
-	void apply_clip( FeRenderGeometry &geometry ) const;
+	FeImage *get_stencil() const;
+	void set_stencil( FeImage *image );
+	bool get_stencil_invert() const { return m_stencil_invert; }
+	void set_stencil_invert( bool invert );
+	static Sqrat::Object script_get_stencil( FeBasePresentable *item );
+	static void script_set_stencil( FeBasePresentable *item, Sqrat::Object value );
+	void apply_stencil( FeRenderGeometry &geometry ) const;
 
 	//
 	// Accessor functions used in scripting implementation

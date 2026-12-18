@@ -319,24 +319,25 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		return result;
 	}
 
-	void push_clip_uniforms( SDL_GPUCommandBuffer *command_buffer, const FeRenderGeometry &image,
+	void push_stencil_uniforms( SDL_GPUCommandBuffer *command_buffer, const FeRenderGeometry &image,
 		const FePerspectiveCamera &camera, int width, int height, float plane_distance )
 	{
-		if ( image.clips.empty() ) return;
-		std::vector<FeSdl3GpuCoverageUniforms> clips;
-		clips.reserve( image.clips.size() );
-		for ( const auto &clip : image.clips )
+		if ( image.stencils.empty() ) return;
+		std::vector<FeSdl3GpuCoverageUniforms> stencils;
+		stencils.reserve( image.stencils.size() );
+		for ( const auto &stencil : image.stencils )
 		{
 			FeRenderGeometry shape;
 			shape.cutout_mode = FeRenderCutoutSource;
-			shape.image_plane = clip.image;
-			shape.image_mask_plane = clip.mask;
+			shape.image_plane = stencil.image;
+			shape.image_mask_plane = stencil.mask;
 			auto uniforms = build_alpha_coverage_uniforms( shape, camera, width, height, plane_distance );
-			if ( clip.image.empty || !clip.image.texture.texture_id ) uniforms.control[3] = -1.f;
-			clips.push_back( uniforms );
+			uniforms.control[0] = stencil.invert ? 1.f : 0.f;
+			if ( stencil.image.empty || !stencil.image.texture.texture_id ) uniforms.control[3] = -1.f;
+			stencils.push_back( uniforms );
 		}
-		SDL_PushGPUFragmentUniformData( command_buffer, 3, clips.data(),
-			static_cast<Uint32>( clips.size() * sizeof( clips[0] ) ) );
+		SDL_PushGPUFragmentUniformData( command_buffer, 3, stencils.data(),
+			static_cast<Uint32>( stencils.size() * sizeof( stencils[0] ) ) );
 	}
 
 
@@ -1875,8 +1876,8 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 
 	auto sync_geometry = [&]( const FeRenderGeometry &image )
 	{
-		for ( const auto &clip : image.clips )
-			for ( const auto *plane : { &clip.image, &clip.mask } )
+		for ( const auto &stencil : image.stencils )
+			for ( const auto *plane : { &stencil.image, &stencil.mask } )
 			{
 				const auto &binding = plane->texture;
 				sync_binding( binding.texture_id, binding.texture_source_type, binding.width, binding.height,
@@ -2162,11 +2163,11 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 		for ( const auto *plane : { &image.image_mask_plane, &image.cutout_mask_plane } )
 			if ( plane->texture.texture_id && texture_status( plane->texture, true ) == TexturePending ) mask_pending = true;
 		if ( mask_pending ) continue;
-		if ( !image.clips.empty() )
+		if ( !image.stencils.empty() )
 		{
 			if ( !ensure_white_texture() ) continue;
-			for ( const auto &clip : image.clips )
-				for ( const auto *plane : { &clip.image, &clip.mask } )
+			for ( const auto &stencil : image.stencils )
+				for ( const auto *plane : { &stencil.image, &stencil.mask } )
 					if ( plane->texture.texture_id && m_surfaces.find( plane->texture.texture_id ) == m_surfaces.end() &&
 						texture_status( plane->texture, true ) == TexturePending ) mask_pending = true;
 			if ( mask_pending ) continue;
@@ -2228,14 +2229,14 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 			if ( !prepared.gpu_texture )
 				prepared.gpu_texture = ensure_white_texture() ? m_white_texture : nullptr;
 
-			if ( image.pbr_material.artwork_shader || !image.clips.empty() )
+			if ( image.pbr_material.artwork_shader || !image.stencils.empty() )
 				prepared.pbr_custom_shader = get_pbr_custom_shader_entry( image );
 		}
 
 		if ( image.letterbox && !image.mask_enabled && !ensure_white_texture() ) continue;
 		if ( !prepared.object_pbr && image.custom_shader )
 			prepared.custom_shader = get_custom_shader_entry( image );
-		if ( !prepared.object_pbr && ( image.uses_mask_shader() || !image.clips.empty() || uses_font_coverage( image ) ) && !prepared.custom_shader )
+		if ( !prepared.object_pbr && ( image.uses_mask_shader() || !image.stencils.empty() || uses_font_coverage( image ) ) && !prepared.custom_shader )
 			prepared.custom_shader = get_mask_shader_entry( image );
 		else if ( !prepared.object_pbr && !image.custom_shader && image.cutout_mode != 0 )
 			prepared.custom_shader = get_builtin_blend_shader_entry( image.blend_mode, image );
@@ -2249,7 +2250,7 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 				image.blend_mode == FeBlend::InvertRGB ) )
 			prepared.builtin_shader = get_fast_builtin_shader_entry( image.blend_mode );
 
-		if ( ( !image.clips.empty() || uses_font_coverage( image ) ) &&
+		if ( ( !image.stencils.empty() || uses_font_coverage( image ) ) &&
 			!( prepared.object_pbr ? prepared.pbr_custom_shader != nullptr : prepared.custom_shader != nullptr ) ) continue;
 		if ( image.geometry_kind == FeRenderGeometryObjectPbr && image.has_external_vertices() )
 		{
@@ -2289,9 +2290,7 @@ bool FeSdl3GpuContext::can_instance_pbr_images( const PreparedImage &lhs, const 
 {
 	if ( !lhs.geometry || !rhs.geometry )
 		return false;
-	if ( lhs.geometry->clips.size() != rhs.geometry->clips.size() ) return false;
-	for ( std::size_t i = 0; i < lhs.geometry->clips.size(); ++i )
-		if ( lhs.geometry->clips[i].source != rhs.geometry->clips[i].source ) return false;
+	if ( lhs.geometry->stencils != rhs.geometry->stencils ) return false;
 
 	if ( lhs.vertex_count != rhs.vertex_count
 		|| lhs.external_vertex_id != rhs.external_vertex_id
@@ -2420,7 +2419,7 @@ std::uint64_t FeSdl3GpuContext::compute_pbr_instance_batch_hash( const PreparedI
 	hash = hash_combine( hash, static_cast<std::uint64_t>( image.translucent_depth_prepass ? 1 : 0 ) );
 
 	const FeRenderGeometry &geometry = *image.geometry;
-	for ( const auto &clip : geometry.clips ) hash = hash_combine( hash, reinterpret_cast<std::uint64_t>( clip.source ) );
+	hash = geometry.hash_stencils( hash );
 	hash = hash_combine( hash, static_cast<std::uint64_t>( geometry.clip_enabled ? 1 : 0 ) );
 	hash = hash_combine( hash, static_cast<std::uint64_t>( geometry.clip_x ) );
 	hash = hash_combine( hash, static_cast<std::uint64_t>( geometry.clip_y ) );
@@ -4742,7 +4741,7 @@ void FeSdl3GpuContext::release_custom_shader( CustomShaderEntry &entry )
 
 void FeSdl3GpuContext::release_pbr_custom_shader( PbrCustomShaderEntry &entry )
 {
-	for ( auto &pipeline : entry.clip_prepass_pipelines )
+	for ( auto &pipeline : entry.stencil_prepass_pipelines )
 	{
 		if ( pipeline ) release_pipeline( pipeline );
 		pipeline = nullptr;
@@ -5117,7 +5116,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 				? std::string()
 				: std::string( "mem:" ) + std::to_string( std::hash<std::string>{}( vertex_source_code ) ) )
 			: vertex_source_path ) + ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
-		+ "|clip" + std::to_string( image.clips.size() );
+		+ "|stencil" + std::to_string( image.stencils.size() );
 
 	auto source_cache_it = m_custom_shader_sources.find( source_identity_key );
 	if ( source_cache_it != m_custom_shader_sources.end() )
@@ -5142,7 +5141,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 			? absolute_fragment_source
 			: absolute_vertex_source + "|" + absolute_fragment_source );
 	const std::string variant_key = cache_key + ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
-		+ "|clip" + std::to_string( image.clips.size() );
+		+ "|stencil" + std::to_string( image.stencils.size() );
 	const unsigned long long fragment_source_stamp =
 		fragment_source_path.empty()
 			? static_cast<unsigned long long>( std::hash<std::string>{}( fragment_source_code ) )
@@ -5187,7 +5186,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_mask_shader_entry( co
 	const std::string key = "__mask_builtin_" + std::to_string( clamp_blend_mode( image.blend_mode ) )
 		+ ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
 		+ ( uses_font_coverage( image ) ? "|font" : "" )
-		+ "|clip" + std::to_string( image.clips.size() );
+		+ "|stencil" + std::to_string( image.stencils.size() );
 	auto &entry = m_custom_shaders[key];
 	if ( !entry.fragment_shader && !entry.compile_failed )
 	{
@@ -5257,7 +5256,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_builtin_blend_shader_
 
 FeSdl3GpuContext::PbrCustomShaderEntry *FeSdl3GpuContext::get_pbr_custom_shader_entry( const FeRenderGeometry &image )
 {
-	if ( !m_device || !m_pbr_vertex_shader || ( !image.pbr_material.artwork_shader && image.clips.empty() ) )
+	if ( !m_device || !m_pbr_vertex_shader || ( !image.pbr_material.artwork_shader && image.stencils.empty() ) )
 		return nullptr;
 
 	const FeShader *shader = image.pbr_material.artwork_shader;
@@ -5280,7 +5279,7 @@ FeSdl3GpuContext::PbrCustomShaderEntry *FeSdl3GpuContext::get_pbr_custom_shader_
 			? static_cast<unsigned long long>( std::hash<std::string>{}( fragment_source_code ) )
 			: static_cast<unsigned long long>( get_file_mtime( fragment_source_path ) );
 
-	const std::string variant_key = cache_key + "|clip" + std::to_string( image.clips.size() );
+	const std::string variant_key = cache_key + "|stencil" + std::to_string( image.stencils.size() );
 	PbrCustomShaderEntry &entry = m_pbr_custom_shaders[ variant_key ];
 	if ( entry.source_stamp == source_stamp )
 	{
@@ -5428,11 +5427,11 @@ bool FeSdl3GpuContext::create_fast_builtin_shader_entry( int blend_mode, Builtin
 	return true;
 }
 
-void FeSdl3GpuContext::add_clip_shader( const FeRenderGeometry &image, std::string &source,
+void FeSdl3GpuContext::add_stencil_shader( const FeRenderGeometry &image, std::string &source,
 	std::vector<CustomSamplerBinding> &samplers, int first_slot )
 {
-	if ( image.clips.empty() ) return;
-	const std::string name = get_shader_identifier( source, "fe_clip" );
+	if ( image.stencils.empty() ) return;
+	const std::string name = get_shader_identifier( source, "fe_stencil" );
 	const auto main = source.rfind( "void main()" );
 	if ( main != std::string::npos ) source.replace( main, 11, "void " + name + "_main()" );
 	else source = std::regex_replace( source, std::regex( "\\bvoid\\s+main\\s*\\(" ), "void " + name + "_main(" );
@@ -5443,12 +5442,12 @@ void FeSdl3GpuContext::add_clip_shader( const FeRenderGeometry &image, std::stri
 	helpers.insert( begin,
 		"struct fe_coverage_Shape { vec4 control; vec4 masks; fe_coverage_Plane planes[4]; };\n"
 		"layout(set = 3, binding = 3, std140) uniform fe_coverage_Uniforms { fe_coverage_Shape shapes["
-		+ std::to_string( image.clips.size() ) + "]; } fe_coverage;\nint fe_coverage_index;\n" );
+		+ std::to_string( image.stencils.size() ) + "]; } fe_coverage;\nint fe_coverage_index;\n" );
 	replace_all( helpers, "fe_coverage.", "fe_coverage.shapes[fe_coverage_index]." );
 	replace_all( helpers, "fe_coverage", name );
 	std::ostringstream wrapper;
 	wrapper << "\nvoid main()\n{\n\tgl_SampleMask[0] = 1 << gl_SampleID;\n";
-	for ( std::size_t i = 0; i < image.clips.size(); ++i )
+	for ( std::size_t i = 0; i < image.stencils.size(); ++i )
 	{
 		const int slot = first_slot + static_cast<int>( samplers.size() );
 		for ( int j = 0; j < 2; ++j )
@@ -5456,24 +5455,25 @@ void FeSdl3GpuContext::add_clip_shader( const FeRenderGeometry &image, std::stri
 			CustomSamplerBinding binding;
 			binding.name = name + "_texture" + std::to_string( i * 2 + j );
 			binding.slot = slot + j;
-			binding.clip_texture = static_cast<int>( i * 2 + j + 1 );
+			binding.stencil_texture = static_cast<int>( i * 2 + j + 1 );
 			helpers += "layout(set = 2, binding = " + std::to_string( binding.slot ) + ") uniform sampler2D " + binding.name + ";\n";
 			samplers.push_back( binding );
 		}
 		wrapper << "\t" << name << "_index = " << i << ";\n"
-			<< "\tif (" << name << ".shapes[" << i << "].control.w < 0.0 || " << name << "_combined("
+			<< "\tif ((" << name << ".shapes[" << i << "].control.w >= 0.0 && " << name << "_combined("
 			<< samplers[samplers.size() - 2].name << ", " << samplers.back().name
-			<< ", floor(gl_FragCoord.xy) + gl_SamplePosition, 0, " << name << ".shapes[" << i << "].control.y) < 0.5) discard;\n";
+			<< ", floor(gl_FragCoord.xy) + gl_SamplePosition, 0, " << name << ".shapes[" << i << "].control.y) >= 0.5)"
+			<< " == (" << name << ".shapes[" << i << "].control.x > 0.0)) discard;\n";
 	}
 	wrapper << "\t" << name << "_main();\n}\n";
 	source.insert( source.find( '\n' ) + 1, helpers );
 	source += wrapper.str();
 }
 
-bool FeSdl3GpuContext::get_clip_sampler( const FeRenderGeometry &image, int index, SDL_GPUTextureSamplerBinding &result )
+bool FeSdl3GpuContext::get_stencil_sampler( const FeRenderGeometry &image, int index, SDL_GPUTextureSamplerBinding &result )
 {
-	const auto &clip = image.clips[( index - 1 ) / 2];
-	const auto &binding = ( index & 1 ) ? clip.image.texture : clip.mask.texture;
+	const auto &stencil = image.stencils[( index - 1 ) / 2];
+	const auto &binding = ( index & 1 ) ? stencil.image.texture : stencil.mask.texture;
 	result.texture = nullptr;
 	if ( binding.texture_id )
 	{
@@ -5499,7 +5499,7 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 	std::vector<CustomSamplerBinding> fragment_samplers;
 	if ( !build_custom_fragment_shader( image, fragment_source_code, fragment_uniforms, fragment_samplers ) )
 		return false;
-	add_clip_shader( image, fragment_source_code, fragment_samplers );
+	add_stencil_shader( image, fragment_source_code, fragment_samplers );
 
 	const std::string fragment_source_id =
 		image.shader && !image.shader->get_fragment_source_path().empty()
@@ -5553,7 +5553,7 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 	fragment_info.entrypoint = fragment_blob.entrypoint;
 	fragment_info.format = fragment_blob.format;
 	fragment_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-	fragment_info.num_uniform_buffers = !image.clips.empty() ? 4 : image.cutout_mode != 0 ? 3 : image.uses_mask_shader() ? 2 : fragment_uniforms.empty() ? 0 : 1;
+	fragment_info.num_uniform_buffers = !image.stencils.empty() ? 4 : image.cutout_mode != 0 ? 3 : image.uses_mask_shader() ? 2 : fragment_uniforms.empty() ? 0 : 1;
 	fragment_info.num_samplers = static_cast<Uint32>( fragment_samplers.size() );
 
 	entry.fragment_shader = SDL_CreateGPUShader( m_device, &fragment_info );
@@ -5632,7 +5632,7 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 		}
 	}
 
-	if ( !image.shader && ( image.uses_mask_shader() || !image.clips.empty() || uses_font_coverage( image ) ) && image.cutout_mode == 0 &&
+	if ( !image.shader && ( image.uses_mask_shader() || !image.stencils.empty() || uses_font_coverage( image ) ) && image.cutout_mode == 0 &&
 		( image.blend_mode == FeBlend::Alpha || image.blend_mode == FeBlend::Premultiplied ) )
 	{
 		if ( !image.uses_mask_shader() )
@@ -5653,7 +5653,7 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 			entry.prepass_fragment_shader = SDL_CreateGPUShader( m_device, &fragment_info );
 			if ( !entry.prepass_fragment_shader )
 			{
-				FeLog() << "SDL: failed to create clipped depth prepass shader: " << SDL_GetError() << std::endl;
+				FeLog() << "SDL: failed to create stencil depth prepass shader: " << SDL_GetError() << std::endl;
 				release_custom_shader( entry );
 				return false;
 			}
@@ -5804,7 +5804,7 @@ bool FeSdl3GpuContext::create_builtin_blend_shader_entry( int blend_mode, const 
 bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &image, PbrCustomShaderEntry &entry )
 {
 	entry.compiling = false;
-	if ( !image.pbr_material.artwork_shader && image.clips.empty() )
+	if ( !image.pbr_material.artwork_shader && image.stencils.empty() )
 		return false;
 
 	const FeShader *shader = image.pbr_material.artwork_shader;
@@ -5841,7 +5841,7 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 		return false;
 	}
 	if ( !shader ) fragment_source_code = raw_source;
-	add_clip_shader( image, fragment_source_code, fragment_samplers, FE_RENDER_PBR_TEXTURE_COUNT );
+	add_stencil_shader( image, fragment_source_code, fragment_samplers, FE_RENDER_PBR_TEXTURE_COUNT );
 
 	ShaderBlob fragment_blob = {};
 	if ( !compile_shader_blob( source_id, fragment_source_code, false, fragment_blob,
@@ -5855,7 +5855,7 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 	fragment_info.entrypoint = fragment_blob.entrypoint;
 	fragment_info.format = fragment_blob.format;
 	fragment_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-	fragment_info.num_uniform_buffers = image.clips.empty() ? 2 : 4;
+	fragment_info.num_uniform_buffers = image.stencils.empty() ? 2 : 4;
 	fragment_info.num_samplers =
 		static_cast<Uint32>( FE_RENDER_PBR_TEXTURE_COUNT + fragment_samplers.size() );
 
@@ -5971,11 +5971,11 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 		}
 	}
 
-	if ( !image.clips.empty() )
+	if ( !image.stencils.empty() )
 	{
 		std::string source = build_pbr_prepass_fragment_shader();
-		std::vector<CustomSamplerBinding> samplers( fragment_samplers.size() - image.clips.size() * 2 );
-		add_clip_shader( image, source, samplers, FE_RENDER_PBR_TEXTURE_COUNT );
+		std::vector<CustomSamplerBinding> samplers( fragment_samplers.size() - image.stencils.size() * 2 );
+		add_stencil_shader( image, source, samplers, FE_RENDER_PBR_TEXTURE_COUNT );
 		ShaderBlob blob = {};
 		if ( !compile_shader_blob( entry.source_path + "|prepass", source, false, blob ) )
 		{
@@ -5989,7 +5989,7 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 		entry.prepass_fragment_shader = SDL_CreateGPUShader( m_device, &fragment_info );
 		if ( !entry.prepass_fragment_shader )
 		{
-			FeLog() << "SDL: failed to create clipped model depth prepass shader: " << SDL_GetError() << std::endl;
+			FeLog() << "SDL: failed to create stencil model depth prepass shader: " << SDL_GetError() << std::endl;
 			release_pbr_custom_shader( entry );
 			return false;
 		}
@@ -6001,12 +6001,12 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 		for ( int sided = 0; sided < 2; ++sided )
 		{
 			pipeline_info.rasterizer_state.cull_mode = sided ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
-			entry.clip_prepass_pipelines[sided] = create_pipeline( pipeline_info );
-			success = success && entry.clip_prepass_pipelines[sided] != nullptr;
+			entry.stencil_prepass_pipelines[sided] = create_pipeline( pipeline_info );
+			success = success && entry.stencil_prepass_pipelines[sided] != nullptr;
 		}
 		if ( !success )
 		{
-			FeLog() << "SDL: failed to create clipped model depth prepass pipeline: " << SDL_GetError() << std::endl;
+			FeLog() << "SDL: failed to create stencil model depth prepass pipeline: " << SDL_GetError() << std::endl;
 			release_pbr_custom_shader( entry );
 			return false;
 		}
@@ -6202,7 +6202,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader(
 
 	if ( !image.shader )
 	{
-		if ( !image.uses_mask_shader() && image.cutout_mode == 0 && image.clips.empty() && !uses_font_coverage( image ) ) return false;
+		if ( !image.uses_mask_shader() && image.cutout_mode == 0 && image.stencils.empty() && !uses_font_coverage( image ) ) return false;
 		const char *raw_source = FeBlend::get_default_shader_source( image.blend_mode );
 		if ( !raw_source ) raw_source = FeBlend::get_default_shader_source( FeBlend::Alpha );
 		return build_custom_fragment_shader_from_source( image, "image-mask", raw_source, source_code, uniforms, samplers );
@@ -7076,15 +7076,15 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 				prepass = image.custom_shader->mask_prepass_pipeline;
 				push_mask_uniforms( command_buffer, *image.geometry, -1.f, camera, viewport_width, viewport_height );
 			}
-			if ( !image.geometry->clips.empty() )
+			if ( !image.geometry->stencils.empty() )
 			{
 				if ( !image.custom_shader || !image.custom_shader->mask_prepass_pipeline ) continue;
 				bool ready = true;
 				for ( const auto &sampler : image.custom_shader->fragment_samplers )
-					if ( sampler.clip_texture && !get_clip_sampler( *image.geometry, sampler.clip_texture, samplers[sampler.slot] ) ) ready = false;
+					if ( sampler.stencil_texture && !get_stencil_sampler( *image.geometry, sampler.stencil_texture, samplers[sampler.slot] ) ) ready = false;
 				if ( !ready ) continue;
 				prepass = image.custom_shader->mask_prepass_pipeline;
-				push_clip_uniforms( command_buffer, *image.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
+				push_stencil_uniforms( command_buffer, *image.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
 			}
 			prepass = get_pipeline_variant( prepass, target_format, sample_count, camera.flip_y );
 			if ( !prepass ) return false;
@@ -7240,7 +7240,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 
 		const PreparedImage &prototype = *images[0];
 		const bool use_custom_pbr_shader =
-			prototype.pbr_custom_shader && ( !depth_prepass || !prototype.geometry->clips.empty() );
+			prototype.pbr_custom_shader && ( !depth_prepass || !prototype.geometry->stencils.empty() );
 		SDL_GPUBuffer *draw_vertex_buffer = nullptr;
 		const bool uses_external_vertices =
 			( prototype.external_vertex_id != nullptr ) && ( prototype.external_vertices != nullptr );
@@ -7261,7 +7261,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 		const int double_sided_index = prototype.geometry->pbr_material.double_sided ? 1 : 0;
 		SDL_GPUGraphicsPipeline *pipeline = nullptr;
 		if ( depth_prepass )
-			pipeline = use_custom_pbr_shader ? prototype.pbr_custom_shader->clip_prepass_pipelines[ double_sided_index ]
+			pipeline = use_custom_pbr_shader ? prototype.pbr_custom_shader->stencil_prepass_pipelines[ double_sided_index ]
 				: m_pbr_prepass_pipelines[ double_sided_index ];
 		else if ( use_custom_pbr_shader )
 			pipeline = prototype.pbr_custom_shader->pbr_pipelines[ depth_pipeline ][ blend_index ][ double_sided_index ];
@@ -7292,9 +7292,9 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 
 			for ( const CustomSamplerBinding &sampler : prototype.pbr_custom_shader->fragment_samplers )
 			{
-				if ( sampler.clip_texture )
+				if ( sampler.stencil_texture )
 				{
-					if ( !get_clip_sampler( *prototype.geometry, sampler.clip_texture, sampler_bindings[sampler.slot] ) ) return true;
+					if ( !get_stencil_sampler( *prototype.geometry, sampler.stencil_texture, sampler_bindings[sampler.slot] ) ) return true;
 					continue;
 				}
 				SDL_GPUTexture *sampler_texture = nullptr;
@@ -7439,7 +7439,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 			0,
 			&fragment_uniforms,
 			static_cast<Uint32>( sizeof( fragment_uniforms ) ) );
-		push_clip_uniforms( command_buffer, *prototype.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
+		push_stencil_uniforms( command_buffer, *prototype.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
 		if ( use_custom_pbr_shader && !custom_fragment_uniform_data.empty() )
 		{
 			SDL_PushGPUFragmentUniformData(
@@ -7647,7 +7647,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 				camera, viewport_width, viewport_height, uniforms.plane_distance );
 			SDL_PushGPUFragmentUniformData( command_buffer, 2, &coverage, sizeof( coverage ) );
 		}
-		push_clip_uniforms( command_buffer, *image.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
+		push_stencil_uniforms( command_buffer, *image.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
 		if ( image.geometry->uses_mask_shader() )
 		{
 			push_mask_uniforms( command_buffer, *image.geometry,
@@ -7698,9 +7698,9 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 			bool samplers_ready = true;
 			for ( const CustomSamplerBinding &sampler : image.custom_shader->fragment_samplers )
 			{
-				if ( sampler.clip_texture )
+				if ( sampler.stencil_texture )
 				{
-					if ( !get_clip_sampler( *image.geometry, sampler.clip_texture, sampler_bindings[sampler.slot] ) ) { samplers_ready = false; break; }
+					if ( !get_stencil_sampler( *image.geometry, sampler.stencil_texture, sampler_bindings[sampler.slot] ) ) { samplers_ready = false; break; }
 					continue;
 				}
 				SDL_GPUTexture *sampler_texture = nullptr;
@@ -7889,7 +7889,7 @@ bool FeSdl3GpuContext::render_geometry_batch(
 		drew_anything );
 }
 
-bool FeSdl3GpuContext::has_pending_cutout( const FeRenderSurfaceFrame &surface ) const
+bool FeSdl3GpuContext::has_pending_textures( const FeRenderSurfaceFrame &surface ) const
 {
 	auto pending = [&]( const FeRenderTextureBinding &binding )
 	{
@@ -7902,8 +7902,8 @@ bool FeSdl3GpuContext::has_pending_cutout( const FeRenderSurfaceFrame &surface )
 	{
 		for ( const auto *binding_pointer : { &image.cutout_plane.texture, &image.image_mask_plane.texture, &image.cutout_mask_plane.texture, &image.mask_texture } )
 			if ( pending( *binding_pointer ) ) return true;
-		for ( const auto &clip : image.clips )
-			for ( const auto *plane : { &clip.image, &clip.mask } )
+		for ( const auto &stencil : image.stencils )
+			for ( const auto *plane : { &stencil.image, &stencil.mask } )
 				if ( pending( plane->texture ) ) return true;
 	}
 	return false;
@@ -8037,7 +8037,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 					SDL_GenerateMipmapsForGPUTexture( command_buffer, entry.color_texture );
 
 				entry.rendered_once = true;
-				entry.last_signature = has_pending_cutout( surface ) ? 0 : surface.content_signature;
+				entry.last_signature = has_pending_textures( surface ) ? 0 : surface.content_signature;
 			}
 
 			rendered[surface_index] = true;
@@ -8138,7 +8138,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 						SDL_GenerateMipmapsForGPUTexture( command_buffer, entry.color_texture );
 
 					entry.rendered_once = true;
-					entry.last_signature = has_pending_cutout( surface ) ? 0 : surface.content_signature;
+					entry.last_signature = has_pending_textures( surface ) ? 0 : surface.content_signature;
 				}
 
 				rendered[surface_index] = true;

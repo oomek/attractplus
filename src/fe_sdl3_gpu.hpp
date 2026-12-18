@@ -234,7 +234,7 @@ private:
 		int slot;
 		bool current_texture;
 		int coverage_texture = 0;
-		int clip_texture = 0;
+		int stencil_texture = 0;
 		bool mask_texture = false;
 		FeImage *image;
 
@@ -288,7 +288,7 @@ private:
 		std::shared_ptr<void> fragment_compile;
 		SDL_GPUShader *fragment_shader;
 		SDL_GPUGraphicsPipeline *pbr_pipelines[DepthPipelineCount][2][2];
-		SDL_GPUGraphicsPipeline *clip_prepass_pipelines[2] = {};
+		SDL_GPUGraphicsPipeline *stencil_prepass_pipelines[2] = {};
 		SDL_GPUShader *prepass_fragment_shader = nullptr;
 		std::vector<CustomUniformBinding> fragment_uniforms;
 		std::vector<CustomSamplerBinding> fragment_samplers;
@@ -386,9 +386,9 @@ private:
 	bool create_custom_shader_entry( const FeRenderGeometry &image, CustomShaderEntry &entry );
 	bool create_builtin_blend_shader_entry( int blend_mode, const FeRenderGeometry &image, CustomShaderEntry &entry );
 	bool create_pbr_custom_shader_entry( const FeRenderGeometry &image, PbrCustomShaderEntry &entry );
-	void add_clip_shader( const FeRenderGeometry &image, std::string &source,
+	void add_stencil_shader( const FeRenderGeometry &image, std::string &source,
 		std::vector<CustomSamplerBinding> &samplers, int first_slot = 0 );
-	bool get_clip_sampler( const FeRenderGeometry &image, int index, SDL_GPUTextureSamplerBinding &binding );
+	bool get_stencil_sampler( const FeRenderGeometry &image, int index, SDL_GPUTextureSamplerBinding &binding );
 	bool create_fast_builtin_shader_entry( int blend_mode, BuiltinShaderEntry &entry );
 	bool build_custom_fragment_shader_from_source(
 		const FeRenderGeometry &image,
@@ -418,7 +418,7 @@ private:
 		const std::vector<CustomUniformBinding> &uniforms,
 		std::vector<float> &data,
 		const FeShader *shader = nullptr ) const;
-	bool has_pending_cutout( const FeRenderSurfaceFrame &surface ) const;
+	bool has_pending_textures( const FeRenderSurfaceFrame &surface ) const;
 	bool render_surface_frames( SDL_GPUCommandBuffer *command_buffer, std::vector<SDL_GPUBuffer *> *temporary_pbr_buffers );
 	bool render_prepared_geometry_batch(
 		SDL_GPURenderPass *render_pass,
