@@ -333,7 +333,8 @@ private:
 	void release_texture( TextureEntry &entry );
 	void retire_texture( TextureEntry &entry );
 	bool use_image_texture( TextureEntry &entry, bool blocking );
-	bool upload_texture( const void *texture_id, int texture_source_type, TextureEntry &entry, SDL_GPUCommandBuffer *command_buffer = nullptr, bool blocking=false );
+	bool upload_texture( const void *texture_id, int texture_source_type, TextureEntry &entry,
+		SDL_GPUCommandBuffer *command_buffer = nullptr, bool blocking=false, bool premultiplied=false );
 	bool submit_texture_upload( TextureEntry &entry, unsigned int source_width, unsigned int source_height, SDL_GPUCommandBuffer *command_buffer );
 	bool flush_video_uploads();
 	bool submit_texture_commands( SDL_GPUCommandBuffer *command_buffer );
@@ -470,8 +471,21 @@ private:
 	unsigned long long m_texture_upload_frame = 0;
 	Uint64 m_texture_upload_time = 0;
 	FrameStats m_frame_stats;
-	std::map<std::tuple<const void *, bool, bool>, TextureEntry> m_textures;
-	std::map<std::tuple<const void *, bool, bool>, unsigned long long> m_texture_failures;
+	struct TextureKey
+	{
+		const void *id;
+		bool mipmap;
+		bool cube_map;
+		bool premultiplied = false;
+
+		bool operator<( const TextureKey &other ) const
+		{
+			return std::tie( id, mipmap, cube_map, premultiplied )
+				< std::tie( other.id, other.mipmap, other.cube_map, other.premultiplied );
+		}
+	};
+	std::map<TextureKey, TextureEntry> m_textures;
+	std::map<TextureKey, unsigned long long> m_texture_failures;
 	std::vector<TextureEntry> m_spare_textures;
 	std::size_t m_spare_texture_bytes = 0;
 	std::unordered_map<const void *, GeometryBufferEntry> m_geometry_buffers;
