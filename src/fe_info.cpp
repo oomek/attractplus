@@ -70,10 +70,10 @@ const char *FeRomInfo::indexStrings[] =
 	"PlayedCount",
 	"PlayedTime",
 	"PlayedLast",
-	"PlayedSession",
-	"PlayedLongest",
 	"Score",
 	"Votes",
+	"PlayedSession",
+	"PlayedLongest",
 	"FileIsAvailable",
 	"Shuffle",
 	NULL
@@ -113,10 +113,10 @@ const std::vector<FeRomInfo::Index> FeRomInfo::Stats = {
 	FeRomInfo::PlayedCount,
 	FeRomInfo::PlayedTime,
 	FeRomInfo::PlayedLast,
-	FeRomInfo::PlayedSession,
-	FeRomInfo::PlayedLongest,
 	FeRomInfo::Score,
-	FeRomInfo::Votes
+	FeRomInfo::Votes,
+	FeRomInfo::PlayedSession,
+	FeRomInfo::PlayedLongest
 };
 
 FeRomInfo::FeRomInfo():
@@ -144,10 +144,10 @@ const bool FeRomInfo::isNumeric( Index index )
 		|| ( index == FeRomInfo::PlayedCount )
 		|| ( index == FeRomInfo::PlayedTime )
 		|| ( index == FeRomInfo::PlayedLast )
-		|| ( index == FeRomInfo::PlayedSession )
-		|| ( index == FeRomInfo::PlayedLongest )
 		|| ( index == FeRomInfo::Score )
 		|| ( index == FeRomInfo::Votes )
+		|| ( index == FeRomInfo::PlayedSession )
+		|| ( index == FeRomInfo::PlayedLongest )
 		|| ( index == FeRomInfo::Shuffle );
 }
 
@@ -287,10 +287,10 @@ bool FeRomInfo::load_stats(
 	std::string played_count;
 	std::string played_time;
 	std::string played_last;
-	std::string played_session;
-	std::string played_longest;
 	std::string score;
 	std::string votes;
+	std::string played_session;
+	std::string played_longest;
 
 	if ( !path.empty() )
 	{
@@ -314,10 +314,10 @@ bool FeRomInfo::load_stats(
 	m_info[PlayedCount] = played_count.empty() ? "0" : played_count;
 	m_info[PlayedTime] = played_time.empty() ? "0" : played_time;
 	m_info[PlayedLast] = played_last.empty() ? "0" : played_last;
-	m_info[PlayedSession] = played_session.empty() ? "0" : played_session;
-	m_info[PlayedLongest] = played_longest.empty() ? "0" : played_longest;
 	m_info[Score] = score.empty() ? "0" : score;
 	m_info[Votes] = votes.empty() ? "0" : votes;
+	m_info[PlayedSession] = played_session.empty() ? "0" : played_session;
+	m_info[PlayedLongest] = played_longest.empty() ? "0" : played_longest;
 	return true;
 }
 

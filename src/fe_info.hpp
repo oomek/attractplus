@@ -125,10 +125,10 @@ public:
 		PlayedCount,
 		PlayedTime,
 		PlayedLast,
-		PlayedSession,
-		PlayedLongest,
 		Score,
 		Votes,
+		PlayedSession,
+		PlayedLongest,
 
 		FileIsAvailable, // this point and beyond is dynamically added
 		Shuffle,
