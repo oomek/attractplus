@@ -120,6 +120,10 @@ public:
 	static const char *startupTokens[];
 	static const char *startupDispTokens[];
 
+	enum SortDisplaysType { SortDisplaysNone=0, SortDisplaysName };
+	static const char *sortDisplaysTokens[];
+	static const char *sortDisplaysDispTokens[];
+
 	enum PrefixModeType { NoPrefix=0, SortPrefix, SortAndShowPrefix };
 	static const char *prefixTokens[];
 	static const char *prefixDispTokens[];
@@ -139,6 +143,7 @@ public:
 		UIColor,
 		ScreenSaverTimeout,
 		DisplaysMenuExit,
+		SortDisplays,
 		HideBrackets,
 		GroupClones,
 		StartupMode,
@@ -258,6 +263,7 @@ private:
 	int m_current_search_index; // used when custom searching
 	bool m_custom_languages;
 	bool m_displays_menu_exit;
+	SortDisplaysType m_sort_displays;
 	bool m_hide_brackets;
 	bool m_group_clones;
 	StartupModeType m_startup_mode;
@@ -316,6 +322,7 @@ private:
 	void load_layouts_configs();
 	void save_layouts_configs() const;
 
+	int display_position( int index, const std::vector<int> &order ) const;
 	void construct_display_maps();
 
 	void internal_gather_config_files(
@@ -570,6 +577,7 @@ public:
 	int get_anisotropic() const;
 	FilterWrapModeType get_filter_wrap_mode() const;
 	StartupModeType get_startup_mode() const;
+	SortDisplaysType get_sort_displays() const;
 	PrefixModeType get_prefix_mode() const;
 	std::string get_ui_color() const;
 	int get_screen_saver_timeout() const;

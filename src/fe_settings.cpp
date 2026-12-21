@@ -157,18 +157,6 @@ bool internal_resolve_config_file(
 	return false;
 }
 
-int find_idx_in_vec( int idx, const std::vector<int> &vec )
-{
-	int i=0;
-	for ( i=0; i < (int)vec.size() - 1; i++ )
-	{
-		if ( idx <= vec[i] )
-			break;
-	}
-
-	return i;
-}
-
 FeLanguage::FeLanguage(
 	const std::string &language,
 	const std::string &label):
@@ -285,6 +273,20 @@ const char *FeSettings::startupDispTokens[] =
 	NULL
 };
 
+const char *FeSettings::sortDisplaysTokens[] =
+{
+	"none",
+	"name",
+	NULL
+};
+
+const char *FeSettings::sortDisplaysDispTokens[] =
+{
+	"No Sort",
+	"Name",
+	NULL
+};
+
 const char *FeSettings::prefixTokens[] =
 {
 	"none",
@@ -371,6 +373,7 @@ FeSettings::FeSettings( const std::string &config_path ):
 	m_current_search_index( 0 ),
 	m_custom_languages( false ),
 	m_displays_menu_exit( true ),
+	m_sort_displays( SortDisplaysNone ),
 	m_hide_brackets( true ),
 	m_group_clones( true ),
 	m_startup_mode( ShowLastSelection ),
@@ -577,6 +580,7 @@ const char *FeSettings::configSettingStrings[] =
 	"ui_color",
 	"screen_saver_timeout",
 	"displays_menu_exit",
+	"sort_displays",
 	"hide_brackets",
 	"group_clones",
 	"startup_mode",
@@ -729,6 +733,10 @@ int FeSettings::process_setting( const std::string &setting,
 
 						case StartupMode:
 							valid = startupTokens;
+							break;
+
+						case SortDisplays:
+							valid = sortDisplaysTokens;
 							break;
 
 						default:
@@ -889,6 +897,46 @@ void FeSettings::init_display()
 
 }
 
+namespace
+{
+	class FeDisplayNameSorter
+	{
+	private:
+		const std::vector<FeDisplayInfo> &m_displays;
+
+	public:
+		explicit FeDisplayNameSorter( const std::vector<FeDisplayInfo> &displays )
+			: m_displays( displays )
+		{
+		}
+
+		bool operator()( int first, int second ) const
+		{
+			return icompare( m_displays[first].get_info( FeDisplayInfo::Name ),
+				m_displays[second].get_info( FeDisplayInfo::Name ) ) < 0;
+		}
+	};
+}
+
+int FeSettings::display_position( int index, const std::vector<int> &order ) const
+{
+	if ( index < 0 || order.empty() )
+		return 0;
+
+	std::vector<int>::const_iterator position = std::find( order.begin(), order.end(), index );
+	if ( position != order.end() )
+		return static_cast<int>( position - order.begin() );
+
+	bool by_name = m_sort_displays == SortDisplaysName && index < displays_count();
+	FeDisplayNameSorter sorter( m_displays );
+	for ( int i = 0; i < static_cast<int>( order.size() ) - 1; ++i )
+	{
+		if ( by_name ? !sorter( order[i], index ) : order[i] >= index )
+			return i;
+	}
+	return static_cast<int>( order.size() ) - 1;
+}
+
 void FeSettings::construct_display_maps()
 {
 	m_display_cycle.clear();
@@ -901,6 +949,13 @@ void FeSettings::construct_display_maps()
 
 		if ( m_displays[i].show_in_menu() )
 			m_display_menu.push_back( i );
+	}
+
+	if ( m_sort_displays == SortDisplaysName )
+	{
+		FeDisplayNameSorter sorter( m_displays );
+		std::stable_sort( m_display_cycle.begin(), m_display_cycle.end(), sorter );
+		std::stable_sort( m_display_menu.begin(), m_display_menu.end(), sorter );
 	}
 }
 
@@ -1437,7 +1492,7 @@ int FeSettings::get_rom_index( int filter_index, int offset ) const
 	{
 		retval = ( m_selected_display == -1 ) // if EXIT menu item is selected
 			? m_display_menu.size() // return index *after* all the display item list indexes
-			: find_idx_in_vec(m_selected_display, m_display_menu); // list index of the selected display
+			: display_position( m_selected_display, m_display_menu ); // list index of the selected display
 		rl_size = m_rl.filter_size( filter_index );
 	}
 	else if ( !m_current_search.empty()
@@ -2002,7 +2057,7 @@ bool FeSettings::set_display( int index, bool stack_previous )
 // return true if layout needs to be reloaded as a result
 bool FeSettings::navigate_display( int step, bool wrap_mode )
 {
-	int i = find_idx_in_vec( m_current_display, m_display_cycle );
+	int i = display_position( m_current_display, m_display_cycle );
 	i += step;
 
 	int idx=0;
@@ -3469,6 +3524,11 @@ FeSettings::StartupModeType FeSettings::get_startup_mode() const
 	return m_startup_mode;
 }
 
+FeSettings::SortDisplaysType FeSettings::get_sort_displays() const
+{
+	return m_sort_displays;
+}
+
 FeSettings::PrefixModeType FeSettings::get_prefix_mode() const
 {
 	return m_prefix_mode;
@@ -3505,8 +3565,7 @@ void FeSettings::get_displays_menu(
 		names.push_back(
 			m_displays[indices[i]].get_info( FeDisplayInfo::Name ) );
 
-	int temp = find_idx_in_vec( m_current_display, m_display_menu );
-	current_index = ( temp < 0 ) ? 0 : temp;
+	current_index = display_position( m_current_display, m_display_menu );
 }
 
 const std::string FeSettings::get_info( int index ) const
@@ -3549,6 +3608,8 @@ const std::string FeSettings::get_info( int index ) const
 		return as_str( m_cache_mbytes );
 	case StartupMode:
 		return startupTokens[ m_startup_mode ];
+	case SortDisplays:
+		return sortDisplaysTokens[ m_sort_displays ];
 	case PrefixMode:
 		return prefixTokens[ m_prefix_mode ];
 	case ThegamesdbKey:
@@ -3691,6 +3752,14 @@ bool FeSettings::set_info( int index, const std::string &value )
 
 	case DisplaysMenuExit:
 		m_displays_menu_exit = config_str_to_bool( value );
+		break;
+
+	case SortDisplays:
+		{
+			int i = get_token_index( sortDisplaysTokens, value );
+			if (i == -1) return false;
+			m_sort_displays = (SortDisplaysType)i;
+		}
 		break;
 
 	case HideBrackets:

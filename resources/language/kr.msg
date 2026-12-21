@@ -450,6 +450,7 @@ _help_display_edit_default;새 디스플레이에 사용할 기본 옵션을 구
 _help_displaysmenu_exit;목록 관리 메뉴에 '프로그램 종료' 항목을 넣을 지 여부를 설정합니다
 _help_displaysmenu_layout;목록 관리 메뉴에 사용할 레이아웃을 설정합니다
 _help_displaysmenu_prompt;목록 관리 메뉴의 이름을 지정합니다 (예: "기종 선택")
+_help_displaysmenu_sort;목록 관리 메뉴와 이전·다음 목록으로 이동할 때 목록을 이름순으로 정렬합니다
 _help_displaysmenu;목록 관리 메뉴를 설정합니다
 _help_emu_add;새로운 에뮬레이터를 등록합니다.
 _help_emu_args;에뮬레이터에 전달할 실행 인자를 설정합니다. 이하의 항목은 각각 알맞게 치환되어 전달됩니다 : [name], [romext], [rompath], [emulator], [romfilename], [system], [systemn]

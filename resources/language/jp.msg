@@ -450,6 +450,7 @@ _help_display_edit_default;新しいディスプレイで使用するデフォ�
 _help_displaysmenu_exit;ディスプレイメニューに"プログラム終了"項目を追加するか設定します
 _help_displaysmenu_layout;ディスプレイメニューで使用するレイアウトです。フロントエンドの組み込みメニューを使用する場合は「Default」に設定します
 _help_displaysmenu_prompt;ディスプレイメニューのプロンプト (「システムを選択」など）
+_help_displaysmenu_sort;ディスプレイメニューとディスプレイ切り替え時の表示順を名前順にします
 _help_displaysmenu;ディスプレイメニューのオプションを設定します
 _help_emu_add;新しいエミュレータを登録します
 _help_emu_args;エミュレータの実行パラメータを設定します. 以下のパラメータはその内容で置換されます : [name], [romext], [rompath], [emulator], [romfilename], [system], [systemn]

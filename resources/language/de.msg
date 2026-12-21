@@ -450,6 +450,7 @@ _help_display_edit_default;Standardoptionen für neue Displays konfigurieren
 _help_displaysmenu_exit;Lege fest, ob eine Beenden-Option im Bildschirm Menü verfügbar sein soll
 _help_displaysmenu_layout;Wähle das Thema für das Bildschirmmenü. Wähle "Standard", um das voreingestellte Menü des Frontends zu verwenden
 _help_displaysmenu_prompt;Die Bildschirmmenü Aufforderung (z.B. "Select System")
+_help_displaysmenu_sort;Sortiert die Bildschirme im Bildschirmmenü und beim Wechseln zwischen den Bildschirmen nach Namen
 _help_displaysmenu;Konfiguriere die Optionen für das Bildschirmmenü
 _help_emu_add;Neuen Emulator hinzufügen
 _help_emu_args;Die Kommandozeilenargumente für diesen Emulator. Folgende Einträge werden entsprechend ersetzt: [name], [romext], [rompath], [emulator], [romfilename], [system], [systemn]

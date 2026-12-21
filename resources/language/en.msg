@@ -450,6 +450,7 @@ _help_display_edit_default;Configure the default options to use for new Displays
 _help_displaysmenu_exit;Configure whether an Exit option should be provided in the Displays Menu
 _help_displaysmenu_layout;The layout to use for the Displays Menu. Set to "Default" to use the frontend's built-in menu
 _help_displaysmenu_prompt;The Displays Menu prompt (i.e. "Select System")
+_help_displaysmenu_sort;Sort displays by name in the menu and when cycling through displays
 _help_displaysmenu;Configure options for the Displays Menu
 _help_emu_add;Add a new emulator
 _help_emu_args;The command line arguments for this emulator.  The following get substituted appropriately: [name], [romext], [rompath], [emulator], [romfilename], [system], [systemn], [workdir], [nothing], as well as any valid magic tokens (see layout documentation)
