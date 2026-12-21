@@ -1203,6 +1203,9 @@ void FeDisplayMenuEditMenu::get_options( FeConfigContext &ctx )
 	ctx.add_opt( Opt::EDIT, _( "Menu Prompt" ), prompt_str, _( "_help_displaysmenu_prompt" ) );
 	ctx.add_opt( Opt::LIST, _( "Layout" ), layout, _( "_help_displaysmenu_layout" ) )->append_vlist( layouts );
 	ctx.add_opt( Opt::MENU, _( "Layout Options" ), "", _( "_help_display_layout_options" ), 1 );
+	std::vector<std::string> sort_modes = _( FeSettings::sortDisplaysDispTokens );
+	std::string sort_mode = value_at( sort_modes, ctx.fe_settings.get_sort_displays() );
+	ctx.add_opt( Opt::LIST, _( "Sort By" ), sort_mode, _( "_help_displaysmenu_sort" ) )->append_vlist( sort_modes );
 	ctx.add_opt( Opt::TOGGLE, _( "Allow Exit" ), ctx.fe_settings.get_info_bool( FeSettings::DisplaysMenuExit ), _( "_help_displaysmenu_exit" ) );
 	FeBaseConfigMenu::get_options( ctx );
 }
@@ -1225,8 +1228,9 @@ bool FeDisplayMenuEditMenu::on_option_select(
 bool FeDisplayMenuEditMenu::save( FeConfigContext &ctx )
 {
 	ctx.fe_settings.set_info( FeSettings::MenuPrompt, ctx.opt_list[0].get_value() );
+	ctx.fe_settings.set_info( FeSettings::SortDisplays, FeSettings::sortDisplaysTokens[ ctx.opt_list[3].get_vindex() ] );
 	ctx.fe_settings.set_info( FeSettings::MenuLayout, ( ctx.opt_list[1].get_vindex() == 0 ) ? "" : ctx.opt_list[1].get_value() );
-	ctx.fe_settings.set_info( FeSettings::DisplaysMenuExit, ctx.opt_list[3].get_bool() );
+	ctx.fe_settings.set_info( FeSettings::DisplaysMenuExit, ctx.opt_list[4].get_bool() );
 	return true;
 }
 

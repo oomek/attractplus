@@ -450,6 +450,7 @@ _help_display_edit_default;Configurer les options par défaut pour les nouveaux 
 _help_displaysmenu_exit;Indiquer si une option de sortie doit être prévue dans le menu des listes
 _help_displaysmenu_layout;Disposition du menu Affichage. Définir sur «Par défaut» pour utiliser le menu intégré de l'interface
 _help_displaysmenu_prompt;Invite du menu Affichage (ex.: «Sélectionner le système»)
+_help_displaysmenu_sort;Trie les listes d’affichage par nom dans le menu et lors du passage d’une liste à l’autre
 _help_displaysmenu;Configure les options du menu Affichage.
 _help_emu_add;Ajouter un nouvel émulateur
 _help_emu_args;Arguments de la ligne de commande de cet émulateur. Options de substitution: [name], [romext], [rompath], [emulator], [romfilename], [system], [systemn]

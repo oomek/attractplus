@@ -450,6 +450,7 @@ _help_display_edit_default;配置新显示器的默认选项
 _help_displaysmenu_exit;配置是否在显示菜单中提供“退出”选项
 _help_displaysmenu_layout;显示菜单的布局。设置为“默认”以使用前端的内置菜单
 _help_displaysmenu_prompt;显示菜单提示(例如“选择系统”)
+_help_displaysmenu_sort;在界面菜单和切换界面时按名称排序
 _help_displaysmenu;配置显示菜单的选项
 _help_emu_add;添加新的模拟器
 _help_emu_args;此模拟器的命令行参数。以下内容将被正确替换：[name]、[romext]、[rompath]、[emulator]、[romfilename]、[system]、[systemn]、[workdir]、[nothing], 以及任何有效的魔法标记(请参阅布局文档)。

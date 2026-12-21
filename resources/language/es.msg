@@ -450,6 +450,7 @@ _help_display_edit_default;Configura las opciones predeterminadas para las nueva
 _help_displaysmenu_exit;Configura si la opción de Salir debe ser provista en el "menú de pantallas"
 _help_displaysmenu_layout;El diseño del menú de visualización. Selecciona "Predeterminado" para usar el menú integrado del frontend.
 _help_displaysmenu_prompt;El mensaje del menú de pantallas (p. ej., "Seleccionar sistema")
+_help_displaysmenu_sort;Ordena las pantallas por nombre en el menú de pantallas y al pasar de una a otra
 _help_displaysmenu;Configura las opciones del menú de visualización.
 _help_emu_add;Agrega un nuevo emulador
 _help_emu_args;Argumento de linea de comandos usado por este emulador.  Los siguientes pueden ser propiamente sustituidos: [name], [romext], [rompath], [emulator], [romfilename], [system], [systemn]

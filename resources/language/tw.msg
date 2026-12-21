@@ -450,6 +450,7 @@ _help_display_edit_default;配置新顯示器的預設選項
 _help_displaysmenu_exit;設定結束項目是否顯示在主選單
 _help_displaysmenu_layout;設定主選單所使用的畫面佈局 (設為「Default」為使用程式內建的主選單)
 _help_displaysmenu_prompt;主選單的提示訊息 (例: 選擇系統)
+_help_displaysmenu_sort;在主選單和切換顯示介面時，依名稱排序顯示介面
 _help_displaysmenu;設定主選單的設定選項
 _help_emu_add;新增一個新的模擬器
 _help_emu_args;這個模擬器的命令行參數 (可用的變數: [name]、[romext]、[rompath]、[emulator]、[romfilename]、[system]、[systemn]、[workdir]、[nothing],以及任何有效的其它標記,詳情請參考 layout 文件)

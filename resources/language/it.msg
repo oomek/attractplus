@@ -450,6 +450,7 @@ _help_display_edit_default;Configura le opzioni predefinite da utilizzare per i 
 _help_displaysmenu_exit;Definisce se l'opzione di uscita dal programma deve essere presente nel menù dei display
 _help_displaysmenu_layout;Il tema da utilizzare per il Menù dei display. Imposta su 'Predefinito' per utilizzare quello interno del frontend.
 _help_displaysmenu_prompt;Il titolo del Menù dei display (es: "Scegli l'emulatore")
+_help_displaysmenu_sort;Ordina i display per nome nel menù dei display e quando si passa da un display all’altro
 _help_displaysmenu;Configura le opzioni per il Menù dei display
 _help_emu_add;Aggiungere un nuovo emulatore
 _help_emu_args;Gli argomenti della linea di comando di questo emulatore. I seguenti parametri verranno sostituiti appropriatamente: [name], [romext], [rompath], [emulator], [romfilename], [system], [systemn]
