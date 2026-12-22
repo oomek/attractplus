@@ -814,7 +814,6 @@ void FeSettings::init_display()
 		for ( unsigned int i=0; i<m_display_menu.size(); i++ )
 		{
 			FeDisplayInfo *p = &(m_displays[m_display_menu[i]]);
-			get_display_size( *p );
 
 			FeRomInfo rom( p->get_info( FeDisplayInfo::Name ) );
 			rom.set_info( FeRomInfo::Title, p->get_info( FeDisplayInfo::Name ) );
