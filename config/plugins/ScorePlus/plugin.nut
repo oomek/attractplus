@@ -117,6 +117,7 @@ class ScorePlus {
     show_anim = true
     select_time = 0
     change_time = 0
+    fromgame_time = 0
 
     // #endregion
     // #region Constructor ---------------------------------------------------------------------------------------------
@@ -170,6 +171,9 @@ class ScorePlus {
         create_overlay()
         set_score(get_score())
         set_focus(false)
+
+        // Special
+        override_transition_callback()
     }
 
     function print_log(value) {
@@ -606,12 +610,39 @@ class ScorePlus {
                 }
                 input.on_tick(ttime) // process inputs
                 refresh_dialog() // redraw the screen
-                if (get_visible()) return true // blocking until hidden
+                fromgame_time = get_visible() ? null : ttime
+                if (fromgame_time == null) return true // blocking until hidden
                 break
         }
     }
 
     // #endregion
+    // #region Override ------------------------------------------------------------------------------------------------
+
+    /**
+     * Override the `fe.add_transition_callback` method with our own
+     * - This allow us wrap each callback to ensure the FromGame transition is fired *after* the voting screen has completed
+     */
+    function override_transition_callback() {
+        local fe_add_transition_callback = fe.add_transition_callback
+        local self = this
+        fe.add_transition_callback = function (...) {
+            local name = vargv.top()
+            local env = vargv.len() == 2 ? vargv[0] : getroottable()
+            local temp = {
+                on_transition = function (ttype, var, ttime) {
+                    if (ttype == Transition.FromGame) {
+                        if (self.fromgame_time == null) return true
+                        ttime -= self.fromgame_time
+                    }
+                    return name in env && typeof env[name] == "function"
+                        ? env[name].call(env, ttype, var, ttime)
+                        : false
+                }
+            }
+            fe_add_transition_callback.call(fe, temp, "on_transition")
+        }
+    }
 }
 
 fe.plugin["ScorePlus"] <- ScorePlus()
