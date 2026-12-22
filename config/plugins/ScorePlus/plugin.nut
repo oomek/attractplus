@@ -2,7 +2,7 @@
  * ScorePlus Plugin
  *
  * @summary A five-star post-game rating system.
- * @version 1.0.4 2026-12-09
+ * @version 1.0.4 2026-12-22
  * @author Chadnaut
  * @url https://github.com/Chadnaut
  */
@@ -114,6 +114,7 @@ class ScorePlus {
     show_from = 0
     show_to = 0
     show_dur = 0
+    show_anim = true
     select_time = 0
     change_time = 0
 
@@ -169,9 +170,6 @@ class ScorePlus {
         create_overlay()
         set_score(get_score())
         set_focus(false)
-
-        // Special
-        override_transition_callback()
     }
 
     function print_log(value) {
@@ -351,7 +349,9 @@ class ScorePlus {
         local t = fe.layout.time
 
         // fade in/out the entire surface
-        master_surf.alpha = ease_out(t - toggle_time, show_from, show_to - show_from, show_dur)
+        local a = ease_out(t - toggle_time, show_from, show_to - show_from, show_dur)
+        master_surf.alpha = show_anim ? a : show_to
+        master_surf.set_rgb(a, a, a)
 
         // Count-down the timer
         local timeout = max(0, cfg.vote_timeout - (t - focus_time))
@@ -523,6 +523,7 @@ class ScorePlus {
         toggle_time = fe.layout.time
         show_from = master_surf.alpha
         show_to = next_focus ? 255 : 0
+        show_anim = true
         if (next_focus) {
             focus_time = fe.layout.time
             change_time = 0
@@ -595,55 +596,19 @@ class ScorePlus {
     function on_transition(ttype, var, ttime) {
         switch (ttype) {
             case Transition.ToGame:
-                launch_last = to_float(fe.game_info(Info.PlayedLast))
+                launch_last = to_float(fe.get_game_info(Info.PlayedLast))
                 launch_time = fe.layout.time
                 break
             case Transition.FromGame:
-                if (ttime == 0 && show_voting(fe.layout.time - launch_time)) set_focus(true)
+                if (ttime == 0 && show_voting(fe.layout.time - launch_time)) {
+                    set_focus(true)
+                    show_anim = false // show instantly to hide layout
+                }
                 input.on_tick(ttime) // process inputs
                 refresh_dialog() // redraw the screen
                 if (get_visible()) return true // blocking until hidden
                 break
         }
-
-        return call_transition_callbacks(ttype, var, ttime)
-    }
-
-    // #endregion
-    // #region Override ------------------------------------------------------------------------------------------------
-
-    /**
-     * Trigger a layout reload
-     * - Used when manually voting or resetting
-     */
-    function trigger_reload() {
-        fe.signal("reload_layout")
-    }
-
-    /**
-     * Override the `fe.add_transition_callback` method with our own
-     * - This allow us to fire the FromGame transition *after* the voting screen has completed
-     */
-    function override_transition_callback() {
-        ::fe_transition_callbacks <- []
-        fe.add_transition_callback = function (...) {
-            local name = vargv.top()
-            local env = vargv.len() == 2 ? vargv[0] : getroottable()
-            if (name in env && typeof env[name] == "function") {
-                ::fe_transition_callbacks.push(env[name].bindenv(env))
-            }
-        }
-    }
-
-    /**
-     * Run all registered transition callbacks
-     * - This MUST be done since we're handling the transitions now
-     */
-    function call_transition_callbacks(ttype, var, ttime) {
-        foreach (func in ::fe_transition_callbacks) {
-            if (func(ttype, var, ttime)) return true
-        }
-        return false
     }
 
     // #endregion
