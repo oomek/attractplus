@@ -196,8 +196,6 @@ void process_args( int argc, char *argv[],
 				FeLog() << "Error, no log level specified with --loglevel option." << std::endl;
 				exit(1);
 			}
-
-			next_arg++;
 		}
 		else if (( strcmp( argv[next_arg], "-b" ) == 0 )
 				|| ( strcmp( argv[next_arg], "--build-romlist" ) == 0 ))
