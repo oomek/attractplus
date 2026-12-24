@@ -597,6 +597,7 @@ class FeWizzard final : public FeWizzardMenu
 			Sqrat::RootTable root( vm );
 			Sqrat::Table fe( vm ), wizzard( vm ), torrent( vm );
 			wizzard.SetValue( "worker_context", true );
+			if ( m_local ) wizzard.SetValue( "refresh_mame", true );
 			wizzard.SquirrelFunc( "worker_update", &worker_update );
 			wizzard.SquirrelFunc( "worker_cancelled", &worker_cancelled );
 			wizzard.SquirrelFunc( "worker_wait", &worker_wait );
@@ -1415,7 +1416,9 @@ class FeWizzard final : public FeWizzardMenu
 		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
 		const SQChar *id = nullptr, *title = nullptr;
 		HSQOBJECT versions, rows;
-		if ( !self.m_allow_dialog || self.m_cancelled || sq_gettop( vm ) != 5
+		SQBool refresh = SQFalse;
+		if ( !self.m_allow_dialog || self.m_cancelled
+			|| ( sq_gettop( vm ) != 5 && ( sq_gettop( vm ) != 6 || !self.m_local || SQ_FAILED( sq_getbool( vm, 6, &refresh ) ) ) )
 			|| SQ_FAILED( sq_getstring( vm, 2, &id ) ) || SQ_FAILED( sq_getstring( vm, 3, &title ) )
 			|| !wizzard_id( id ) || !*title || !wizzard_line( title )
 			|| sq_gettype( vm, 4 ) != OT_ARRAY || sq_gettype( vm, 5 ) != OT_ARRAY )
@@ -1455,6 +1458,37 @@ class FeWizzard final : public FeWizzardMenu
 				record["versions"].PushBack( version, alloc );
 		}
 
+		// A refresh replaces only the imported MAME rows in the requested collections.
+		std::map<std::string, std::string> replaced;
+		if ( refresh )
+		{
+			if ( !updating || new_rows.Empty() ) return sq_throwerror( vm, "No MAME releases to update" );
+			std::set<std::string> collections;
+			for ( const auto &row : new_rows.GetArray() )
+			{
+				const auto key = wizzard_field( row, "version" );
+				if ( ( key != "arcade-merged" && key != "arcade-split"
+						&& !( ( key.find( "software-merged/" ) == 0 || key.find( "software-split/" ) == 0 )
+							&& wizzard_launch_token( key.substr( key.find( '/' ) + 1 ), "-" ) ) )
+					|| wizzard_field( row, "launch_profile" ) != "mame"
+					|| wizzard_field( row, "rom_file" ).find( "MAME/" + key + "/" ) != 0 )
+					return sq_throwerror( vm, "Invalid MAME collection update" );
+				collections.insert( key );
+			}
+			auto &old_rows = record["rows"];
+			auto end = std::remove_if( old_rows.Begin(), old_rows.End(), [&]( const auto &row ) {
+				const auto key = wizzard_field( row, "version" );
+				if ( !collections.count( key ) || wizzard_field( row, "launch_profile" ) != "mame" ) return false;
+				const auto version = wizzard_field( row, "mame_version" );
+				const auto folder = version + "/" + key;
+				const bool legacy = version.size() > 2 && version.find( "0." ) == 0
+					&& version.find_first_not_of( "0123456789", 2 ) == std::string::npos
+					&& wizzard_field( row, "rom_file" ).find( "MAME/" + folder + "/" ) == 0;
+				replaced.emplace( wizzard_field( row, "name" ), legacy ? folder : "" );
+				return true;
+			} );
+			old_rows.Erase( end, old_rows.End() );
+		}
 		std::set<std::string> names;
 		FeRomInfoListType romlist;
 		for ( auto &row : new_rows.GetArray() )
@@ -1517,7 +1551,7 @@ class FeWizzard final : public FeWizzardMenu
 		rapidjson::Writer<rapidjson::StringBuffer> writer( buffer );
 		index.Accept( writer );
 		std::string error;
-		if ( !self.m_settings.save_wizzard_system( id, title, updating, romlist, buffer.GetString(), error ) )
+		if ( !self.m_settings.save_wizzard_system( id, title, updating, romlist, buffer.GetString(), error, replaced ) )
 			return sq_throwerror( vm, error.c_str() );
 		self.m_settings_changed = true;
 		return 0;
@@ -3185,6 +3219,7 @@ public:
 			wizzard.SquirrelFunc( "read_chds", &read_chds );
 			wizzard.SquirrelFunc( "verify_roms", &verify_roms );
 			wizzard.SquirrelFunc( "mame_info", &mame_info );
+			wizzard.SetValue( "refresh_mame", true );
 			wizzard.SquirrelFunc( "set_launch_system", &set_launch_system );
 			wizzard.SquirrelFunc( "package_components", &package_components );
 			wizzard.SquirrelFunc( "package_architecture", &package_architecture );
@@ -3385,7 +3420,7 @@ namespace
 	struct WizzardOutput
 	{
 		fs::path path, temp, backup;
-		bool erase = false, backed_up = false, published = false;
+		bool erase = false, backed_up = false, published = false, move_folder = false;
 	};
 
 	bool prepare_wizzard_output( const std::string &filename, bool erase,
@@ -3412,6 +3447,20 @@ namespace
 		{
 			for ( auto &file : output )
 			{
+				if ( file.move_folder )
+				{
+					if ( fs::exists( fs::symlink_status( file.path, ec ) ) )
+						ec = std::make_error_code( std::errc::file_exists );
+					else if ( !ec || ec == std::errc::no_such_file_or_directory )
+						fs::rename( file.temp, file.path, ec );
+					if ( ec )
+					{
+						saved = false;
+						break;
+					}
+					file.published = true;
+					continue;
+				}
 				if ( fs::exists( file.path, ec ) && !ec )
 				{
 					fs::rename( file.path, file.backup, ec );
@@ -3432,6 +3481,12 @@ namespace
 			error = ec ? ec.message() : "Could not write Wizzard files";
 			for ( auto it = output.rbegin(); it != output.rend(); ++it )
 			{
+				if ( it->move_folder )
+				{
+					if ( it->published ) fs::rename( it->path, it->temp, ec );
+					if ( it->published && ec ) FeLog() << "Could not restore " << it->temp.u8string() << std::endl;
+					continue;
+				}
 				if ( it->published ) fs::remove( it->path, ec );
 				if ( it->backed_up )
 				{
@@ -3444,7 +3499,16 @@ namespace
 		}
 
 		for ( const auto &file : output )
+		{
 			if ( file.backed_up ) fs::remove( file.backup, ec );
+			if ( file.move_folder )
+			{
+				// Remove empty legacy parents only. Other collections may still use them.
+				const auto parent = file.temp.parent_path();
+				fs::remove( parent, ec );
+				if ( parent.filename().u8string().find( "software-" ) == 0 ) fs::remove( parent.parent_path(), ec );
+			}
+		}
 		return true;
 	}
 
@@ -3458,7 +3522,8 @@ namespace
 }
 
 bool FeSettings::save_wizzard_system( const std::string &id, const std::string &title, bool updating,
-	FeRomInfoListType &rows, const std::string &index, std::string &error )
+	FeRomInfoListType &rows, const std::string &index, std::string &error,
+	const std::map<std::string, std::string> &replaced )
 {
 	const std::string romlist = get_user_dir() + FE_ROMLIST_SUBDIR + id + FE_ROMLIST_FILE_EXTENSION;
 	const std::string config = get_user_dir() + FE_CFG_SUBDIR;
@@ -3478,9 +3543,10 @@ bool FeSettings::save_wizzard_system( const std::string &id, const std::string &
 		for ( std::string line, name, value; std::getline( input, line ); )
 		{
 			if ( !line_to_setting_and_value( line, name, value, ";" ) ) continue;
-			names.insert( lowercase( name ) );
 			FeRomInfo entry( name );
 			entry.process_setting( name, value, romlist );
+			if ( replaced.count( name ) && entry.get_info( FeRomInfo::LaunchProfile ) == "mame" ) continue;
+			names.insert( lowercase( name ) );
 			previous.push_back( std::move( entry ) );
 		}
 		if ( !input.eof() || input.bad() )
@@ -3506,11 +3572,37 @@ bool FeSettings::save_wizzard_system( const std::string &id, const std::string &
 		|| !prepare_wizzard_output( config + "wizzard.json", false, output, error ) )
 		return false;
 
+	// Move each old collection once, together with the romlist and Wizzard index.
+	std::set<std::string> folders;
+	for ( const auto &item : replaced )
+		if ( !item.second.empty() ) folders.insert( item.second );
+	try
+	{
+		for ( const auto &folder : folders )
+		{
+			const auto roms = fs::canonical( fs::u8path( get_user_dir() ) ) / "roms";
+			const auto root = roms / id / "MAME";
+			const auto source = root / fs::u8path( folder );
+			const auto target = root / fs::u8path( folder.substr( folder.find( '/' ) + 1 ) );
+			if ( !fs::exists( source ) ) continue;
+			for ( auto path = source; path != roms.parent_path(); path = path.parent_path() )
+				if ( !FeUtil::plain_directory( path ) ) throw std::runtime_error( "Cannot move a linked MAME folder" );
+			if ( target.parent_path() != root ) fs::create_directory( target.parent_path() );
+			if ( !FeUtil::plain_directory( target.parent_path() ) || fs::exists( fs::symlink_status( target ) ) )
+				throw std::runtime_error( "Cannot merge MAME folders: " + target.u8string() );
+			output.push_back( { target, source, {}, false, false, false, true } );
+		}
+	}
+	catch ( const std::exception &e )
+	{
+		error = e.what();
+		return false;
+	}
 	const int previous_display = m_current_display;
 	if ( !updating ) create_display( title )->set_info( FeDisplayInfo::Romlist, id );
 	bool saved = write_romlist( output.front().temp.u8string(), rows );
 	if ( saved && !updating ) saved = write_displays_configs( output[1].temp.u8string() );
-	if ( saved ) saved = write_wizzard_index( output.back().temp, index );
+	if ( saved ) saved = write_wizzard_index( output[updating ? 1 : 2].temp, index );
 
 	if ( !publish_wizzard_output( output, saved, error ) )
 	{

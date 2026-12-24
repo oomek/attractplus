@@ -650,7 +650,8 @@ public:
 	);
 	bool wizzard_system_exists( const std::string &id ) const;
 	bool save_wizzard_system( const std::string &id, const std::string &title, bool updating,
-		FeRomInfoListType &rows, const std::string &index, std::string &error );
+		FeRomInfoListType &rows, const std::string &index, std::string &error,
+		const std::map<std::string, std::string> &replaced );
 	using WizzardEmulatorRecipe = FeWizzardEmulatorRecipe;
 	bool resolve_wizzard_emulator( const WizzardEmulatorRecipe &recipe, const std::string &input,
 		std::string &executable, std::string &args, std::string &error ) const;

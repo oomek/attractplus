@@ -620,8 +620,10 @@ struct FeTorrent::Impl
 	SQInteger torrent_rom_scan( HSQUIRRELVM vm )
 	{
 		std::string emulator;
-		SQBool hash_disks = SQFalse;
-		if ( ( sq_gettop( vm ) != 3 && ( sq_gettop( vm ) != 4 || !m_local || SQ_FAILED( sq_getbool( vm, 4, &hash_disks ) ) ) )
+		SQBool hash_disks = SQFalse, hash_zips = SQFalse;
+		const auto argc = sq_gettop( vm );
+		if ( argc < 3 || argc > 5 || ( argc >= 4 && ( !m_local || SQ_FAILED( sq_getbool( vm, 4, &hash_disks ) ) ) )
+			|| ( argc == 5 && SQ_FAILED( sq_getbool( vm, 5, &hash_zips ) ) )
 			|| !torrent_string( vm, 2, emulator ) || !torrent_emulator_id( emulator )
 			|| sq_gettype( vm, 3 ) != OT_ARRAY )
 			return sq_throwerror( vm, "torrent.rom_scan requires an emulator and relative ROM names" );
@@ -645,20 +647,30 @@ struct FeTorrent::Impl
 			const FeEmulatorInfo *emu = find_emulator( emulator );
 			if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
 			RomScan scan;
-			scan.result = m_rom_scan_worker.submit( [emulator = *emu, names = std::move( names ), cancelled = scan.cancelled, hash_disks] {
+			scan.result = m_rom_scan_worker.submit( [emulator = *emu, names = std::move( names ), cancelled = scan.cancelled, hash_disks, hash_zips] {
 				std::vector<RomPresence> found;
 				found.reserve( names.size() );
 				for ( const std::string &name : names )
 				{
 					if ( cancelled->load() ) break;
-					if ( hash_disks && name.compare( 0, 5, "MAME/" ) == 0 && name.compare( name.size() - 4, 4, ".chd" ) == 0 )
+					const bool disk = name.size() > 4 && name.compare( name.size() - 4, 4, ".chd" ) == 0;
+					if ( name.compare( 0, 5, "MAME/" ) == 0 && ( disk ? hash_disks : hash_zips ) )
 					{
 						found.emplace_back( false );
 						for ( const auto &path : emulator.get_paths() )
 						{
-							const auto file = FeUtil::emulator_rom_root( emulator, path, name ) / std::filesystem::u8path( name );
+							const auto file = FeUtil::emulator_rom_root( emulator, path, name ) / std::filesystem::u8path( disk ? name : name + ".zip" );
 							if ( !FeUtil::plain_file( file ) ) continue;
-							found.back() = chd_file_hash( file, *cancelled, true );
+							if ( disk ) found.back() = chd_file_hash( file, *cancelled, true );
+							else
+							{
+#ifdef USE_LIBARCHIVE
+								std::set<std::string> missing;
+								found.back() = FeTorrent::check_zip( file.u8string(), missing, *cancelled );
+#else
+								throw std::runtime_error( "ZIP verification requires libarchive" );
+#endif
+							}
 							break;
 						}
 					}
