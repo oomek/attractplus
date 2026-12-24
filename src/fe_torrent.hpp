@@ -24,6 +24,9 @@
 #define FE_TORRENT_HPP
 
 #include <functional>
+#include <filesystem>
+#include <atomic>
+#include <set>
 #include <memory>
 #include <string>
 
@@ -40,9 +43,15 @@ class FeTorrent
 	std::unique_ptr<Impl> m_impl;
 
 public:
-	explicit FeTorrent( FeSettings &settings, std::function<bool( const std::string & )> confirm_install = {} );
-	explicit FeTorrent( const std::string &user_dir, std::function<bool( const std::string & )> confirm_install );
+	FeTorrent( FeSettings &settings, const std::filesystem::path &cache, std::function<bool( const std::string & )> confirm_install );
+	FeTorrent( const std::string &user_dir, const std::filesystem::path &cache, std::function<bool( const std::string & )> confirm_install );
 	~FeTorrent();
+	static std::string sha256( const char *data, int size );
+#ifdef USE_LIBARCHIVE
+	static std::string member_hash( const std::set<std::string> &members );
+	static std::string check_zip( const std::string &path, std::set<std::string> &missing,
+		const std::atomic<bool> &cancel, const std::string &expected = {} );
+#endif
 	void refresh_emulators();
 
 	void bind( Sqrat::Table &torrent, bool local = false );

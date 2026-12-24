@@ -168,6 +168,13 @@ Pass an external `.nut` file or HTTP/HTTPS URL with `--wizzard` or `-z`. AM+ run
 -  `fe.wizzard.torrent.rom_exists(emulator, name)` checks the given relative ROM name against that emulator's configured ROM paths and extensions. `publish(id, member, emulator, name, extension)` copies a ready, selected member to the first configured ROM folder (a fixed folder, not a `[name]` path), using an extension listed for that emulator. It creates needed subfolders, never overwrites an existing file, and leaves the staged copy until `close(id)`. This API never launches a game.
 -  For a locally loaded Wizzard, `fe.wizzard.get_selection(true)` includes the selected emulator's `executable`, `args` and `workdir` when configured. This includes per-game executable and argument overrides. Arguments still contain launch tokens. When an exact ROM match is available, `rom_path` contains its path.
 -  Locally loaded Wizzards can use `fe.wizzard.read_config(path)` to read an absolute `.cfg` or `.opt` file up to 1 MiB. It returns null when the file is absent.
+-  With libcurl and libarchive, local Wizzards can call `fe.wizzard.read_catalog(bytes, sha256, prefix)` to verify a gzip catalog and read its `source`, `assets` and `releases`. The prefix filters asset and release IDs.
+   Each asset includes `member_hash`, the SHA-256 of its sorted, unique SHA-1 strings joined without separators. Pass it as the optional last argument to `fe.wizzard.torrent.publish` or the `publish_missing` worker command to verify a ZIP before installation.
+   For a local Wizzard, `publish_missing` also accepts the previous member hash after the expected hash for a ZIP under `MAME/`. It replaces the old ZIP only if both hashes match their respective files.
+-  `fe.wizzard.mame_info()` returns the saved MAME executable and version, or null before setup. Pass a software list name for compatible machines and their filters, or an empty string for arcade ROM hashes. Pass a second argument with the release short name to get its sorted, unique SHA-1 values in `hashes`.
+   AM+ saves each Wizzard's cache under `user/cache/` using its lowercase name, for example `user/cache/minerva/`. MAME machine and software list data are reused until the MAME version changes.
+-  `fe.wizzard.set_launch_system(emulator, name, system)` sets `LaunchSystem` in memory for the selected release with a launch profile. An optional fourth argument sets `LaunchName`, returned as `launch_name` by `get_selection()`. For arcade games pass an empty system and the machine name.
+-  `fe.wizzard.verify_roms(emulator, names, hashes)` checks ZIP files under the emulator's ROM paths. Pass relative names without extensions. It returns true when all required SHA-1 hashes are present. With an optional fourth argument of true, a mismatch returns the member hash of each archive in input order instead of false.
 -  `fe.wizzard.torrent.rom_scan(emulator, names)` checks up to 256 relative ROM names on a worker. Poll `rom_scan_take(id)` for an ordered boolean array; `null` means pending. `rom_scan_close(id)` cancels without waiting.
 -  `fe.wizzard.torrent.submit(command, args)` schedules a command on a worker-owned torrent session. Poll `take(id)` for a table with a `value` field, or `null` when pending. `forget(id)` drops a result without cancelling the command. Worker job IDs belong to that session and must be used with subsequent worker commands.
 -  `fe.wizzard.torrent.focus(job, member)` prioritizes a torrent member, selecting it if necessary. Pass `null` to restore normal priorities without discarding progress. A member's `ready` flag from `torrent.status(job)` means its contents are hash-checked and flushed to disk, so it can be published before other members finish.
@@ -195,11 +202,28 @@ fe.overlay.list_dialog(["OK"], "Wizzard")
 A locally loaded Wizzard can call `fe.wizzard.configure_emulator(system_id, recipes)`
 from a menu action. The recipe table may contain `windows`, `macos`, and `linux`
 entries. Each entry provides `executable` (the basename), `args` (including
-`[romfilename]`), `romext`, and optional `system` and `required_file` fields.
+`[romfilename]`, or `[launchname]` with `[rompath]` or `[romdir]`), `romext`, and optional
+`system`, `required_file` and `profile` fields.
 A required file must be relative to the executable's folder. AM+ asks for
 the full executable path, substitutes `[exedir]` in the arguments, and shows
 the command for approval before saving. Existing ROM paths and artwork
 are kept. Wizzards loaded from a URL cannot configure executable commands.
+
+When `fe.wizzard.shared_rom_files` is present, imported rows can set four
+optional romlist fields. Layouts can read them with `fe.game_info()`.
+
+| Imported row | Romlist field | Use |
+| --- | --- | --- |
+| `rom_file` | `Info.RomFile` | Exact path relative to the emulator's ROM folder, without the extension. Defaults to `Name` for file lookup. |
+| `launch_name` | `Info.LaunchName` | Value of `[launchname]` in emulator arguments. Defaults to `[name]`. |
+| `launch_system` | `Info.LaunchSystem` | Value of `[launchsystem]` for this release. Empty if omitted. |
+| `launch_profile` | `Info.LaunchProfile` | Selects the emulator recipe's `profile` for ROM lookup and launch. Empty uses the default emulator. |
+
+For example, with `Emulator` set to `atari2600` and `LaunchProfile` set to
+`mame`, AM+ uses `emulators/atari2600--mame.cfg` for that release.
+`[romfilename]` resolves the physical file. `[romdir]` is its containing
+folder with a trailing separator. Statistics and artwork still
+use the original `Emulator` and `Name`, even when releases share a file.
 
 ### Module
 

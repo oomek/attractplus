@@ -982,8 +982,9 @@ void FeRomList::get_file_availability(
 
 	// Create map of emulator->[rominfo] since m_list may contain multiple emulators
 	for ( FeRomInfoListType::iterator itr=m_list.begin(); itr != m_list.end(); ++itr )
-		emu_map[ ((*itr).get_info( FeRomInfo::Emulator )) ].push_back( &(*itr) );
+		emu_map[ itr->get_launch_emulator() ].push_back( &(*itr) );
 
+	bool shared_files = false;
 	// Check each emulator list
 	for ( std::map<std::string,std::vector<FeRomInfo*>>::iterator ite=emu_map.begin(); ite != emu_map.end(); ++ite )
 	{
@@ -994,30 +995,57 @@ void FeRomList::get_file_availability(
 		// Get a list of rom names, re-use given emu_roms if available
 		// - emu_roms comes from validate_available check
 		// - using it saves a second gather (it will be empty if invalid)
-		std::vector<std::string> rom_names;
-		if ( emu_roms.find( emu_name ) != emu_roms.end() )
-			rom_names = emu_roms[ emu_name ];
-		else
+		std::set<std::string> rom_set;
+		bool gathered = false;
+		std::map<std::string, bool> checked_files;
+		for ( FeRomInfo *rom : ite->second )
 		{
-			emu->gather_rom_names( rom_names );
-			emu_roms.insert( std::pair( emu_name, rom_names ));
-		}
-
-		// convert to set for faster find
-		std::set<std::string> rom_set( rom_names.begin(), rom_names.end() );
-
-		// For each rom, check if it's in the romname set
-		for ( std::vector<FeRomInfo*>::iterator itr=(*ite).second.begin(); itr!=(*ite).second.end(); ++itr )
-		{
-			(*itr)->set_info(
-				FeRomInfo::FileIsAvailable,
-				( rom_set.find( (*itr)->get_info( FeRomInfo::Romname ) ) != rom_set.end() ) ? "1" : ""
-			);
+			const std::string &name = rom->get_info( FeRomInfo::Romname );
+			const std::string &rom_file = rom->get_rom_file();
+			bool available = false;
+			if ( rom->get_info( FeRomInfo::RomFile ).empty() && name.find( '/' ) == std::string::npos )
+			{
+				if ( !gathered )
+				{
+					auto [it, inserted] = emu_roms.try_emplace( emu_name );
+					if ( inserted ) emu->gather_rom_names( it->second );
+					rom_set.insert( it->second.begin(), it->second.end() );
+					gathered = true;
+				}
+				available = rom_set.count( name ) != 0;
+			}
+			else
+			{
+				shared_files = true;
+				for ( const std::string &path : emu->get_paths() )
+				{
+					std::string root = emu->clean_path_with_wd( path, true );
+					perform_substitution( root, "[name]", name );
+					std::string base = root + rom_file;
+					auto existing = checked_files.find( base );
+					if ( existing == checked_files.end() )
+					{
+						for ( const std::string &ext : emu->get_extensions() )
+						{
+							if ( ext == FE_DIR_TOKEN ? directory_exists( base ) : file_exists( base + ext ) )
+							{
+								available = true;
+								break;
+							}
+						}
+						checked_files.emplace( base, available );
+					}
+					else available = existing->second;
+					if ( available ) break;
+				}
+			}
+			rom->set_info( FeRomInfo::FileIsAvailable, available ? "1" : "" );
 		}
 	}
 
 	// Store roms for future checks
-	FeCache::save_available( *this, emu_roms );
+	// The flat directory cache cannot track changes to explicitly nested files.
+	if ( !shared_files ) FeCache::save_available( *this, emu_roms );
 
 	m_availability_checked = true;
 }
@@ -1033,36 +1061,30 @@ void FeRomList::get_played_stats()
 
 	std::string path = m_config_path + FE_STATS_SUBDIR;
 
-	// Find all unique emulator names
-	std::unordered_set<std::string> emu_names;
-	for ( auto &rom : m_list )
-		emu_names.insert( rom.get_info( FeRomInfo::Emulator ) );
-
-	// Get dir listing of all emulator stats
+	// Scan each stats directory once. Nested release names keep their relative folder.
 	std::unordered_map<std::string, std::unordered_set<std::string>> available_stats;
-	for ( auto &emu : emu_names )
+	for ( auto &rom : m_list )
 	{
-		std::string emu_dir = path + emu;
-		std::unordered_set<std::string> emu_stats;
-
-		if ( directory_exists( emu_dir ) )
+		const auto &name = rom.get_info( FeRomInfo::Romname );
+		std::string dir = rom.get_info( FeRomInfo::Emulator );
+		const auto slash = name.find_last_of( '/' );
+		if ( slash != std::string::npos )
+		{
+			if ( !FeUtil::safe_relative_path( name ) )
+			{
+				rom.clear_stats();
+				continue;
+			}
+			dir += "/" + name.substr( 0, slash );
+		}
+		auto [it, inserted] = available_stats.try_emplace( dir );
+		if ( inserted && directory_exists( path + dir ) )
 		{
 			std::vector<std::string> filenames;
-			get_basename_from_extension( filenames, emu_dir, FE_STAT_FILE_EXTENSION );
-			emu_stats = std::unordered_set<std::string>( filenames.begin(), filenames.end() );
+			get_basename_from_extension( filenames, path + dir, FE_STAT_FILE_EXTENSION );
+			it->second.insert( filenames.begin(), filenames.end() );
 		}
-
-		available_stats.insert({ emu, emu_stats });
-	}
-
-	// Load stats for each rom
-	for ( auto &rom : m_list )
-	{
-		std::string emu = rom.get_info( FeRomInfo::Emulator );
-		std::string name = rom.get_info( FeRomInfo::Romname );
-
-		// Check file is available to avoid costly file-open attempt in load_stats
-		if ( available_stats[emu].count( name ) )
+		if ( it->second.count( slash == std::string::npos ? name : path_filename( name ) ) )
 			rom.load_stats( path );
 		else
 			rom.clear_stats();

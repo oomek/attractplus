@@ -119,6 +119,10 @@ public:
 		Language,
 		Region,
 		Rating,
+		RomFile,
+		LaunchName,
+		LaunchSystem,
+		LaunchProfile,
 
 		Favourite,		// everything from Favourite on is NOT loaded from romlist
 		Tags,
@@ -181,6 +185,8 @@ public:
 	FeRomInfo( const std::string &romname );
 
 	const std::string &get_info( int ) const;
+	const std::string &get_rom_file() const;
+	std::string get_launch_emulator() const;
 	void set_info( enum Index, const std::string & );
 
 	const std::string get_id() const;

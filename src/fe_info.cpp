@@ -65,6 +65,10 @@ const char *FeRomInfo::indexStrings[] =
 	"Language",
 	"Region",
 	"Rating",
+	"RomFile",
+	"LaunchName",
+	"LaunchSystem",
+	"LaunchProfile",
 
 	"Favourite",
 	"Tags",
@@ -161,6 +165,16 @@ const bool FeRomInfo::isStat( Index index )
 const std::string &FeRomInfo::get_info( int i ) const
 {
 	return m_info[i];
+}
+
+const std::string &FeRomInfo::get_rom_file() const
+{
+	return m_info[RomFile].empty() ? m_info[Romname] : m_info[RomFile];
+}
+
+std::string FeRomInfo::get_launch_emulator() const
+{
+	return m_info[LaunchProfile].empty() ? m_info[Emulator] : m_info[Emulator] + "--" + m_info[LaunchProfile];
 }
 
 std::string FeRomInfo::get_info_escaped( int i ) const

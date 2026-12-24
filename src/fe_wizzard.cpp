@@ -48,6 +48,14 @@
 
 #if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
 #include "fe_wizzard_package.hpp"
+#include <cereal/archives/binary.hpp>
+#include <cereal/types/map.hpp>
+#include <cereal/types/set.hpp>
+#include <cereal/types/string.hpp>
+#include <cereal/types/utility.hpp>
+#include <cereal/types/vector.hpp>
+#include <expat.h>
+#include <SDL3/SDL_process.h>
 #ifdef SDL_PLATFORM_MACOS
 #include <sys/sysctl.h>
 #endif
@@ -194,13 +202,20 @@ namespace
 		return text.find_first_of( "\r\n" ) == std::string::npos && text.find( '\0' ) == std::string::npos;
 	}
 
+	bool wizzard_launch_token( const std::string &name, const char *extra )
+	{
+		const std::string chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+		return !name.empty() && name.size() <= 128 && chars.find( name.front() ) != std::string::npos
+			&& name.find_first_not_of( chars + extra ) == std::string::npos;
+	}
+
 	bool wizzard_filename( const std::string &filename, std::string &name )
 	{
 		if ( filename.size() <= 4 || lowercase( filename.substr( filename.size() - 4 ) ) != ".nut" )
 			return false;
 
 		name = filename.substr( 0, filename.size() - 4 );
-		return true;
+		return FeUtil::safe_relative_path( name ) && name.find( '/' ) == std::string::npos;
 	}
 
 	bool read_wizzard( FeSettings &settings, const std::string &source,
@@ -374,6 +389,8 @@ class FeWizzard final : public FeWizzardMenu
 	FeWindow &m_window;
 	FeSettings &m_settings;
 	const std::string m_name;
+	const std::filesystem::path m_cache = std::filesystem::absolute( std::filesystem::u8path( m_settings.get_user_dir() ) )
+		/ FE_CACHE_SUBDIR / std::filesystem::u8path( lowercase( m_name ) );
 	const bool m_local;
 	struct SignalHandler
 	{
@@ -406,7 +423,7 @@ class FeWizzard final : public FeWizzardMenu
 		return selection == 0;
 	}
 
-	FeTorrent m_torrent{ m_settings, [this]( const std::string &destination ) {
+	FeTorrent m_torrent{ m_settings, m_cache, [this]( const std::string &destination ) {
 		return confirm_firmware( destination );
 	} };
 
@@ -564,7 +581,7 @@ class FeWizzard final : public FeWizzardMenu
 			sqstd_register_mathlib( vm );
 			sqstd_register_stringlib( vm );
 			sq_pop( vm, 1 );
-			FeTorrent torrent_backend( user_dir, [this]( const std::string &destination ) {
+			FeTorrent torrent_backend( user_dir, m_cache, [this]( const std::string &destination ) {
 				std::unique_lock<std::mutex> lock( m_worker_mutex );
 				m_worker_confirmation = destination;
 				m_worker_approval.reset();
@@ -1103,11 +1120,17 @@ class FeWizzard final : public FeWizzardMenu
 		result.SetValue( "name", name.c_str() );
 		result.SetValue( "title", rom->get_info( FeRomInfo::Title ).c_str() );
 		result.SetValue( "emulator", emulator.c_str() );
+		if ( !rom->get_info( FeRomInfo::LaunchProfile ).empty() )
+		{
+			result.SetValue( "launch_profile", rom->get_info( FeRomInfo::LaunchProfile ) );
+			result.SetValue( "launch_name", rom->get_info( FeRomInfo::LaunchName ) );
+		}
 		result.SetValue( "romlist", settings.get_display( settings.get_current_display_index() )->get_romlist_name().c_str() );
 		result.SetValue( "paused", paused );
 		result.SetValue( "opens_clone_group", settings.selection_opens_clone_group() );
 
-		const FeEmulatorInfo *emu = emulator.empty() ? nullptr : settings.get_emulator( emulator );
+		const std::string launch_emulator = rom->get_launch_emulator();
+		const FeEmulatorInfo *emu = launch_emulator.empty() ? nullptr : settings.get_emulator( launch_emulator );
 		if ( emu && include_launch )
 		{
 			const auto &executable = settings.get_game_extra( FeSettings::Executable );
@@ -1116,14 +1139,15 @@ class FeWizzard final : public FeWizzardMenu
 			result.SetValue( "args", args.empty() ? emu->get_info( FeEmulatorInfo::Command ) : args );
 			result.SetValue( "workdir", clean_path( emu->get_info( FeEmulatorInfo::Working_dir ) ) );
 		}
-		if ( emu && !name.empty() && !emu->get_paths().empty() && !emu->get_extensions().empty() )
+		const std::string &rom_file = rom->get_rom_file();
+		if ( emu && !rom_file.empty() && !emu->get_paths().empty() && !emu->get_extensions().empty() )
 		{
 			bool available = false;
 			for ( const std::string &path : emu->get_paths() )
 			{
 				std::string root = emu->clean_path_with_wd( path, true );
 				perform_substitution( root, "[name]", name );
-				const std::string base = root + name;
+				const std::string base = root + rom_file;
 				for ( const std::string &extension : emu->get_extensions() )
 				{
 					available = extension == FE_DIR_TOKEN ? directory_exists( base ) : file_exists( base + extension );
@@ -1449,6 +1473,22 @@ class FeWizzard final : public FeWizzardMenu
 			game.set_info( FeRomInfo::Title, game_title );
 			game.set_info( FeRomInfo::Emulator, id );
 			game.set_info( FeRomInfo::Cloneof, clone );
+			const auto rom_file = wizzard_field( row, "rom_file" );
+			const auto launch_name = wizzard_field( row, "launch_name" );
+			const auto launch_system = wizzard_field( row, "launch_system" );
+			const auto launch_profile = wizzard_field( row, "launch_profile" );
+			if ( ( !rom_file.empty() && ( !FeUtil::safe_relative_path( rom_file ) || !wizzard_line( rom_file )
+					|| rom_file.find( '"' ) != std::string::npos ) )
+				|| ( !launch_name.empty() && !wizzard_launch_token( launch_name, ".-:" ) )
+				|| ( !launch_system.empty() && !wizzard_launch_token( launch_system, ".-" ) )
+				|| ( !launch_profile.empty() && ( launch_profile.size() > 32 || !wizzard_id( launch_profile )
+					|| launch_profile.find( "--" ) != std::string::npos
+					|| std::string_view( id ).size() + launch_profile.size() + 2 > 100 ) ) )
+				return sq_throwerror( vm, "Invalid Wizzard ROM file or launch identifier" );
+			game.set_info( FeRomInfo::RomFile, rom_file );
+			game.set_info( FeRomInfo::LaunchName, launch_name );
+			game.set_info( FeRomInfo::LaunchSystem, launch_system );
+			game.set_info( FeRomInfo::LaunchProfile, launch_profile );
 			const auto metadata = row.FindMember( "metadata" );
 			if ( metadata != row.MemberEnd() && metadata->value.IsObject() )
 			{
@@ -1672,6 +1712,423 @@ class FeWizzard final : public FeWizzardMenu
 				transfer.cancel = true;
 		}
 		return pending.get();
+	}
+
+	static SQInteger read_catalog( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const char *bytes, *digest, *prefix;
+		if ( sq_gettop( vm ) != 4 || SQ_FAILED( sq_getstring( vm, 2, &bytes ) )
+			|| SQ_FAILED( sq_getstring( vm, 3, &digest ) ) || SQ_FAILED( sq_getstring( vm, 4, &prefix ) )
+			|| sq_getsize( vm, 2 ) > 25 * 1024 * 1024 )
+			return sq_throwerror( vm, "Expected compressed catalog, SHA-256 and collection prefix" );
+		const int size = sq_getsize( vm, 2 );
+		try
+		{
+			std::string json;
+			rapidjson::Document data;
+			self.package_progress( "Reading ROM catalog...", [&]( FeWizzardPackage::Transfer &transfer ) {
+				if ( FeTorrent::sha256( bytes, size ) != digest )
+					throw std::runtime_error( "ROM catalog checksum mismatch" );
+				std::unique_ptr<archive, decltype( &archive_read_free )> input( archive_read_new(), archive_read_free );
+				archive_entry *entry = nullptr;
+				if ( !input || archive_read_support_format_raw( input.get() ) != ARCHIVE_OK
+					|| archive_read_support_filter_gzip( input.get() ) != ARCHIVE_OK
+					|| archive_read_open_memory( input.get(), bytes, size ) != ARCHIVE_OK
+					|| archive_read_next_header( input.get(), &entry ) != ARCHIVE_OK )
+					throw std::runtime_error( "Invalid compressed catalog" );
+				char buffer[65536];
+				while ( auto count = archive_read_data( input.get(), buffer, sizeof( buffer ) ) )
+				{
+					if ( transfer.cancel ) throw std::runtime_error( "Cancelled" );
+					if ( count < 0 || json.size() + count > 256 * 1024 * 1024 )
+						throw std::runtime_error( "Invalid ROM catalog size" );
+					json.append( buffer, count );
+				}
+				data.ParseInsitu<rapidjson::kParseIterativeFlag | rapidjson::kParseValidateEncodingFlag>( json.data() );
+				if ( data.HasParseError() || !data.IsObject() || !data.HasMember( "source" ) )
+					throw std::runtime_error( "Invalid ROM catalog" );
+				for ( const auto *field : { "assets", "releases" } )
+				{
+					if ( !data.HasMember( field ) || !data[field].IsObject() )
+						throw std::runtime_error( "Incomplete ROM catalog" );
+					auto &rows = data[field];
+					for ( auto it = rows.MemberBegin(); it != rows.MemberEnd(); )
+					{
+						if ( std::strncmp( it->name.GetString(), prefix, std::strlen( prefix ) ) )
+							it = rows.RemoveMember( it );
+						else ++it;
+					}
+				}
+				// Keep a compact identity for each ZIP, including shared clone archives.
+				for ( auto &asset : data["assets"].GetObject() )
+				{
+					auto &zip = asset.value;
+					if ( !zip.IsObject() || !zip.HasMember( "members" ) || !zip["members"].IsObject()
+						|| zip.HasMember( "member_hash" ) )
+						throw std::runtime_error( "Invalid ROM catalog archive" );
+					std::set<std::string> members;
+					for ( const auto &entry : zip["members"].GetObject() )
+					{
+						if ( !entry.value.IsString() || entry.value.GetStringLength() != 40 )
+							throw std::runtime_error( "Invalid ROM catalog member" );
+						members.insert( entry.value.GetString() );
+					}
+					const auto hash = FeTorrent::member_hash( members );
+					zip.AddMember( "member_hash", rapidjson::Value( hash.c_str(), data.GetAllocator() ), data.GetAllocator() );
+				}
+			} );
+			push_wizzard_json( vm, data, 0, true );
+			return 1;
+		}
+		catch ( const std::exception &error ) { return sq_throwerror( vm, error.what() ); }
+	}
+
+	// Cache machine definitions once and software lists as systems are added.
+	struct MameInfo
+	{
+		std::string executable, version, machine, software_list;
+		std::filesystem::file_time_type modified;
+		std::map<std::string, std::vector<std::pair<std::string, std::string>>> lists;
+		std::map<std::string, std::set<std::string>> roms;
+
+		static void start( void *context, const char *tag, const char **attributes )
+		{
+			auto &info = *static_cast<MameInfo *>( context );
+			const auto attr = [attributes]( const char *key ) -> std::string {
+				for ( auto a = attributes; *a; a += 2 )
+					if ( !std::strcmp( *a, key ) ) return a[1];
+				return {};
+			};
+			if ( !std::strcmp( tag, "softwarelist" ) && info.machine.empty() )
+				info.software_list = attr( "name" );
+			else if ( !std::strcmp( tag, "software" ) )
+				info.machine = attr( "name" );
+			else if ( !std::strcmp( tag, "mame" ) )
+			{
+				info.version = attr( "build" );
+				info.version = info.version.substr( 0, info.version.find( ' ' ) );
+			}
+			else if ( !std::strcmp( tag, "machine" ) )
+				info.machine = attr( "runnable" ) == "no" || attr( "isbios" ) == "yes" ? "" : attr( "name" );
+			else if ( !info.machine.empty() && !std::strcmp( tag, "softwarelist" ) )
+				info.lists[attr( "name" )].emplace_back( info.machine, attr( "filter" ) );
+			else if ( !info.machine.empty() && !std::strcmp( tag, "rom" ) && !attr( "sha1" ).empty() )
+				info.roms[info.machine].insert( attr( "sha1" ) );
+		}
+
+		void query( FeWizzardPackage::Transfer &transfer, const char *option, const char *filter = nullptr )
+		{
+			const char *args[] = { executable.c_str(), "-noreadconfig", option, filter, nullptr };
+			const auto props = SDL_CreateProperties();
+			SDL_SetPointerProperty( props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, args );
+			SDL_SetNumberProperty( props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP );
+			SDL_SetNumberProperty( props, SDL_PROP_PROCESS_CREATE_STDERR_NUMBER, SDL_PROCESS_STDIO_NULL );
+			SDL_SetStringProperty( props, SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING,
+				std::filesystem::u8path( executable ).parent_path().u8string().c_str() );
+			std::unique_ptr<SDL_Process, decltype( &SDL_DestroyProcess )> process(
+				SDL_CreateProcessWithProperties( props ), SDL_DestroyProcess );
+			SDL_DestroyProperties( props );
+			if ( !process ) throw std::runtime_error( "Could not start MAME" );
+			std::unique_ptr<XML_ParserStruct, decltype( &XML_ParserFree )> parser( XML_ParserCreate( nullptr ), XML_ParserFree );
+			XML_SetUserData( parser.get(), this );
+			XML_SetStartElementHandler( parser.get(), start );
+			auto *output = SDL_GetProcessOutput( process.get() );
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes( 2 );
+			char buffer[65536];
+			while ( output && !transfer.cancel && std::chrono::steady_clock::now() < deadline )
+			{
+				const auto count = SDL_ReadIO( output, buffer, sizeof( buffer ) );
+				if ( !count && SDL_GetIOStatus( output ) == SDL_IO_STATUS_NOT_READY )
+				{
+					std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+					continue;
+				}
+				if ( !std::strcmp( option, "-version" ) )
+				{
+					version.append( buffer, count );
+					if ( version.size() > 256 ) break;
+					if ( count ) continue;
+					version = version.substr( 0, version.find_first_of( " \r\n" ) );
+					if ( !version.empty() && version.find_first_not_of( "0123456789." ) == std::string::npos ) return;
+					break;
+				}
+				if ( XML_Parse( parser.get(), buffer, count, !count ) == XML_STATUS_ERROR ) break;
+				if ( !count && ( filter ? software_list == filter : !version.empty() && !lists.empty() ) ) return;
+				if ( !count ) break;
+			}
+			SDL_KillProcess( process.get(), true );
+			throw std::runtime_error( transfer.cancel ? "Cancelled" : "Could not read MAME definitions" );
+		}
+
+		void read_software( FeWizzardPackage::Transfer &transfer, const char *list )
+		{
+			const auto file = std::filesystem::u8path( executable ).parent_path() / "hash" / ( std::string( list ) + ".xml" );
+			nowide::ifstream input( file.u8string(), std::ios::binary );
+			if ( !input ) return query( transfer, "-getsoftlist", list );
+			std::unique_ptr<XML_ParserStruct, decltype( &XML_ParserFree )> parser( XML_ParserCreate( nullptr ), XML_ParserFree );
+			XML_SetUserData( parser.get(), this );
+			XML_SetStartElementHandler( parser.get(), start );
+			char buffer[65536];
+			while ( input && !transfer.cancel )
+			{
+				input.read( buffer, sizeof( buffer ) );
+				if ( XML_Parse( parser.get(), buffer, input.gcount(), input.eof() ) == XML_STATUS_ERROR ) break;
+				if ( input.eof() && software_list == list ) return;
+			}
+			throw std::runtime_error( transfer.cancel ? "Cancelled" : "Could not read " + file.u8string() );
+		}
+
+		bool load( const std::filesystem::path &file, const std::string &key )
+		{
+			try
+			{
+				if ( !FeUtil::plain_file( file ) || std::filesystem::file_size( file ) > 256 * 1024 * 1024 ) return false;
+				nowide::ifstream in( file.u8string(), std::ios::binary );
+				std::string header, digest;
+				if ( !std::getline( in, header ) || header != "AM+ MAME 1 " + key || !std::getline( in, digest ) ) return false;
+				const auto size = std::filesystem::file_size( file );
+				const auto offset = static_cast<std::size_t>( in.tellg() );
+				if ( offset >= size ) return false;
+				std::string data( size - offset, '\0' );
+				if ( !in.read( data.data(), data.size() ) || FeTorrent::sha256( data.data(), data.size() ) != digest ) return false;
+				std::istringstream stream( data, std::ios::binary );
+				cereal::BinaryInputArchive archive( stream );
+				archive( lists, roms );
+				FeDebug() << "Loaded MAME cache: " << file.u8string() << std::endl;
+				return true;
+			}
+			catch ( const std::exception &error )
+			{
+				lists.clear();
+				roms.clear();
+				FeDebug() << "Could not read MAME cache: " << error.what() << std::endl;
+				return false;
+			}
+		}
+
+		void save( const std::filesystem::path &file, const std::string &key ) const
+		{
+			namespace fs = std::filesystem;
+			try
+			{
+				const auto dir = file.parent_path();
+				fs::create_directory( dir.parent_path() );
+				if ( !FeUtil::plain_directory( dir.parent_path() ) ) throw std::runtime_error( "Invalid profile cache directory" );
+				fs::create_directory( dir );
+				if ( !FeUtil::plain_directory( dir ) ) throw std::runtime_error( "Invalid Wizzard cache directory" );
+				std::ostringstream stream( std::ios::binary );
+				cereal::BinaryOutputArchive archive( stream );
+				archive( lists, roms );
+				const auto data = stream.str();
+				auto temp = file;
+				temp += ".tmp";
+				if ( fs::is_symlink( temp ) || ( fs::exists( temp ) && !FeUtil::plain_file( temp ) ) )
+					throw std::runtime_error( "Invalid temporary cache file" );
+				nowide::ofstream out( temp.u8string(), std::ios::binary );
+				out << "AM+ MAME 1 " << key << '\n' << FeTorrent::sha256( data.data(), data.size() ) << '\n' << data;
+				out.close();
+				if ( !out ) throw std::runtime_error( "Could not write MAME cache" );
+				fs::rename( temp, file );
+				FeDebug() << "Saved MAME cache: " << file.u8string() << std::endl;
+			}
+			catch ( const std::exception &error )
+			{
+				FeLog() << "Could not save MAME cache: " << error.what() << std::endl;
+			}
+		}
+	} m_mame;
+	std::map<std::string, MameInfo> m_software;
+
+	static SQInteger mame_info( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const char *list = nullptr, *release = nullptr;
+		const auto argc = sq_gettop( vm );
+		if ( argc > 3 || ( argc >= 2 && ( SQ_FAILED( sq_getstring( vm, 2, &list ) )
+			|| ( *list && !wizzard_launch_token( list, "-" ) ) ) )
+			|| ( argc == 3 && ( SQ_FAILED( sq_getstring( vm, 3, &release ) ) || !wizzard_launch_token( release, ".-" ) ) ) )
+			return sq_throwerror( vm, "Expected a software list name or an empty string and an optional release" );
+		try
+		{
+#ifdef SDL_PLATFORM_WINDOWS
+			const std::string name = "mame.exe";
+#else
+			const std::string name = "mame";
+#endif
+			const auto saved = self.saved_emulator_path( name );
+			if ( saved.empty() ) { sq_pushnull( vm ); return 1; }
+			const auto path = std::filesystem::u8path( saved );
+			if ( !path.is_absolute() || lowercase( path.filename().u8string() ) != name )
+				return sq_throwerror( vm, "Invalid MAME executable" );
+			const auto modified = std::filesystem::last_write_time( path );
+			auto &info = self.m_mame;
+			if ( info.executable != saved || info.modified != modified )
+			{
+				MameInfo next;
+				next.executable = saved;
+				next.modified = modified;
+				self.package_progress( "Checking MAME...", [&]( FeWizzardPackage::Transfer &transfer ) {
+					next.query( transfer, "-version" );
+					const auto file = self.m_cache / "mame.bin";
+					if ( !next.load( file, next.version ) )
+					{
+						FeDebug() << "Scanning MAME " << next.version << " machines" << std::endl;
+						next.query( transfer, "-listxml" );
+						next.save( file, next.version );
+					}
+				} );
+				info = std::move( next );
+				self.m_software.clear();
+			}
+			if ( list && *list && !self.m_software.count( list ) && info.lists.count( list ) )
+			{
+				MameInfo software;
+				software.executable = saved;
+				self.package_progress( "Checking software list...", [&]( FeWizzardPackage::Transfer &transfer ) {
+					const auto file = self.m_cache / ( std::string( "mame-" ) + list + ".bin" );
+					if ( !software.load( file, info.version ) )
+					{
+						FeDebug() << "Scanning MAME software list: " << list << std::endl;
+						software.read_software( transfer, list );
+						software.save( file, info.version );
+					}
+				} );
+				self.m_software.emplace( list, std::move( software ) );
+			}
+			Sqrat::Table result( vm );
+			result.SetValue( "version", info.version );
+			result.SetValue( "executable", saved );
+			sq_pushobject( vm, result.GetObject() );
+			if ( !list ) return 1;
+			if ( release )
+			{
+				const auto &roms = *list ? self.m_software[list].roms : info.roms;
+				sq_pushstring( vm, "hashes", -1 );
+				sq_newarray( vm, 0 );
+				const auto it = roms.find( release );
+				if ( it != roms.end() )
+					for ( const auto &hash : it->second )
+					{
+						sq_pushstring( vm, hash.c_str(), -1 );
+						sq_arrayappend( vm, -2 );
+					}
+				sq_newslot( vm, -3, SQFalse );
+				if ( !*list ) return 1;
+			}
+			if ( *list )
+			{
+				sq_pushstring( vm, "machines", -1 );
+				sq_newarray( vm, 0 );
+				for ( const auto &machine : info.lists[list] )
+				{
+					sq_newarray( vm, 0 );
+					sq_pushstring( vm, machine.first.c_str(), -1 );
+					sq_arrayappend( vm, -2 );
+					sq_pushstring( vm, machine.second.c_str(), -1 );
+					sq_arrayappend( vm, -2 );
+					sq_arrayappend( vm, -2 );
+				}
+			}
+			else
+			{
+				sq_pushstring( vm, "roms", -1 );
+				sq_newtable( vm );
+				for ( const auto &machine : info.roms )
+				{
+					sq_pushstring( vm, machine.first.c_str(), -1 );
+					sq_newarray( vm, 0 );
+					for ( const auto &hash : machine.second )
+					{
+						sq_pushstring( vm, hash.c_str(), -1 );
+						sq_arrayappend( vm, -2 );
+					}
+					sq_newslot( vm, -3, SQFalse );
+				}
+			}
+			sq_newslot( vm, -3, SQFalse );
+			return 1;
+		}
+		catch ( const std::exception &error ) { return sq_throwerror( vm, error.what() ); }
+	}
+
+	static SQInteger verify_roms( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const char *id;
+		SQBool inspect = SQFalse;
+		if ( ( sq_gettop( vm ) != 4 && ( sq_gettop( vm ) != 5 || SQ_FAILED( sq_getbool( vm, 5, &inspect ) ) ) )
+			|| SQ_FAILED( sq_getstring( vm, 2, &id ) ) || !wizzard_id( id )
+			|| sq_gettype( vm, 3 ) != OT_ARRAY || sq_gettype( vm, 4 ) != OT_ARRAY )
+			return sq_throwerror( vm, "Expected emulator, ROM names and member hashes" );
+		const auto *emu = self.m_settings.get_emulator( id );
+		if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
+		try
+		{
+			std::vector<std::string> names;
+			std::set<std::string> missing;
+			for ( int slot : { 3, 4 } )
+			{
+				const auto count = sq_getsize( vm, slot );
+				if ( count < 1 || count > ( slot == 3 ? 256 : 65536 ) )
+					return sq_throwerror( vm, "Invalid ROM verification list" );
+				for ( SQInteger i = 0; i < count; ++i )
+				{
+					sq_pushinteger( vm, i );
+					const char *value;
+					if ( SQ_FAILED( sq_get( vm, slot ) ) || SQ_FAILED( sq_getstring( vm, -1, &value ) ) )
+						return sq_throwerror( vm, "Invalid ROM verification entry" );
+					if ( slot == 4 ) missing.insert( value );
+					else if ( FeUtil::safe_relative_path( value ) ) names.emplace_back( value );
+					else return sq_throwerror( vm, "Expected a relative ROM name" );
+					sq_pop( vm, 1 );
+				}
+			}
+			std::vector<std::string> archives;
+			self.package_progress( "Verifying ROMs...", [&]( FeWizzardPackage::Transfer &transfer ) {
+				namespace fs = std::filesystem;
+				for ( const auto &name : names )
+				{
+					std::string file;
+					for ( const auto &path : emu->get_paths() )
+					{
+						const auto zip = FeUtil::emulator_rom_root( *emu, path, name ) / fs::u8path( name + ".zip" );
+						if ( FeUtil::plain_file( zip ) ) { file = zip.u8string(); break; }
+					}
+					if ( file.empty() ) throw std::runtime_error( "Missing ROM archive: " + name );
+					archives.push_back( FeTorrent::check_zip( file, missing, transfer.cancel ) );
+				}
+			} );
+			if ( inspect && !missing.empty() )
+			{
+				sq_newarray( vm, 0 );
+				for ( const auto &hash : archives )
+				{
+					sq_pushstring( vm, hash.c_str(), -1 );
+					sq_arrayappend( vm, -2 );
+				}
+			}
+			else sq_pushbool( vm, missing.empty() );
+			return 1;
+		}
+		catch ( const std::exception &error ) { return sq_throwerror( vm, error.what() ); }
+	}
+
+	static SQInteger set_launch_system( HSQUIRRELVM vm )
+	{
+		auto &self = *static_cast<FeWizzard *>( sq_getforeignptr( vm ) );
+		const char *id, *name, *system, *launch = nullptr;
+		auto *rom = self.m_settings.get_present_state() == FeSettings::Layout_Showing
+			? self.m_settings.get_rom_offset( 0, 0 ) : nullptr;
+		if ( !rom || ( sq_gettop( vm ) != 4 && ( sq_gettop( vm ) != 5 || SQ_FAILED( sq_getstring( vm, 5, &launch ) )
+				|| !wizzard_launch_token( launch, ".-:" ) ) ) || SQ_FAILED( sq_getstring( vm, 2, &id ) )
+			|| SQ_FAILED( sq_getstring( vm, 3, &name ) ) || SQ_FAILED( sq_getstring( vm, 4, &system ) )
+			|| rom->get_info( FeRomInfo::Emulator ) != id || rom->get_info( FeRomInfo::Romname ) != name
+			|| rom->get_info( FeRomInfo::LaunchProfile ).empty() || ( ( !launch || *system ) && !wizzard_launch_token( system, ".-" ) ) )
+			return sq_throwerror( vm, "Invalid launch system or changed selection" );
+		rom->set_info( FeRomInfo::LaunchSystem, system );
+		if ( launch ) rom->set_info( FeRomInfo::LaunchName, launch );
+		return 0;
 	}
 
 	static SQInteger package_architecture( HSQUIRRELVM vm )
@@ -1949,9 +2406,17 @@ class FeWizzard final : public FeWizzardMenu
 			return valid && std::none_of( out.begin(), out.end(), []( unsigned char c ) { return c < 32 || c == 127; } );
 		};
 		FeSettings::WizzardEmulatorRecipe recipe;
+		std::string profile;
+		if ( !read_field( "profile", profile, 32, true )
+			|| ( !profile.empty() && ( !wizzard_id( profile ) || profile.find( "--" ) != std::string::npos
+				|| strlen( id ) + profile.size() + 2 > 100 ) ) )
+			return sq_throwerror( vm, "Invalid Wizzard emulator profile" );
 		if ( !read_field( "executable", recipe.executable_name, 128 ) || recipe.executable_name.empty()
 			|| recipe.executable_name.find_first_of( "/\\:\"" ) != std::string::npos
-			|| !read_field( "args", recipe.args, 384 ) || recipe.args.find( "[romfilename]" ) == std::string::npos
+			|| !read_field( "args", recipe.args, 384 )
+			|| ( recipe.args.find( "[romfilename]" ) == std::string::npos
+				&& ( ( recipe.args.find( "[rompath]" ) == std::string::npos && recipe.args.find( "[romdir]" ) == std::string::npos )
+					|| recipe.args.find( "[launchname]" ) == std::string::npos ) )
 			|| !read_field( "romext", recipe.extensions, 256 ) || recipe.extensions.empty()
 			|| !read_field( "system", recipe.system, 128, true )
 			|| !read_field( "required_file", recipe.required_file, 256, true ) )
@@ -1990,7 +2455,8 @@ class FeWizzard final : public FeWizzardMenu
 		if ( !self.m_settings.resolve_wizzard_emulator( recipe, input, executable, args, error ) )
 			return sq_throwerror( vm, error.c_str() );
 
-		const bool replace = self.m_settings.has_wizzard_emulator_config( id );
+		const std::string config_id = profile.empty() ? id : std::string( id ) + "--" + profile;
+		const bool replace = self.m_settings.has_wizzard_emulator_config( config_id );
 		if ( replace )
 		{
 			const std::string prompt = "Replace emulator configuration for " + title
@@ -2006,7 +2472,7 @@ class FeWizzard final : public FeWizzardMenu
 			}
 		}
 
-		if ( !self.m_settings.configure_wizzard_emulator( id, executable, args,
+		if ( !self.m_settings.configure_wizzard_emulator( id, config_id, executable, args,
 			recipe.system, recipe.extensions, replace, error ) )
 			return sq_throwerror( vm, error.c_str() );
 		self.m_settings_changed = true;
@@ -2097,10 +2563,15 @@ class FeWizzard final : public FeWizzardMenu
 			throw std::runtime_error( "Cannot identify this system's ROMs" );
 
 		std::set<std::string> names;
+		std::set<std::string> owned_emulators{ id };
 		for ( const auto &row : rows->value.GetArray() )
 		{
-			const auto name = wizzard_field( row, "name" );
+			const auto rom_file = wizzard_field( row, "rom_file" );
+			const auto name = rom_file.empty() ? wizzard_field( row, "name" ) : rom_file;
 			if ( FeUtil::safe_relative_path( name ) ) names.insert( name );
+			const auto profile = wizzard_field( row, "launch_profile" );
+			if ( wizzard_id( profile ) && profile.find( "--" ) == std::string::npos )
+				owned_emulators.insert( id + "--" + profile );
 		}
 		std::set<std::string> extensions{ ".zip", ".7z" };
 		if ( const auto *emu = settings.get_emulator( id ) )
@@ -2115,7 +2586,7 @@ class FeWizzard final : public FeWizzardMenu
 		settings.get_list_of_emulators( emulators );
 		for ( const auto &other : emulators )
 		{
-			if ( other == id ) continue;
+			if ( owned_emulators.count( other ) ) continue;
 			const auto *emu = settings.get_emulator( other );
 			if ( !emu ) continue;
 			for ( const auto &path : emu->get_paths() )
@@ -2213,8 +2684,25 @@ class FeWizzard final : public FeWizzardMenu
 				const auto roms = system_rom_files( self.m_settings, id, record->value,
 					[&]( std::size_t checked ) { progress( "Checking files... " + std::to_string( checked ) + " checked" ); } );
 				const auto profile = std::filesystem::canonical( std::filesystem::u8path( user_dir ) );
-				const auto emu = profile / "emulators" / ( std::string( id ) + ".cfg" );
-				const bool has_config = std::filesystem::exists( std::filesystem::symlink_status( emu ) );
+				std::set<std::string> configs{ id };
+				const auto rows = record->value.FindMember( "rows" );
+				if ( rows != record->value.MemberEnd() && rows->value.IsArray() )
+					for ( const auto &row : rows->value.GetArray() )
+					{
+						const auto suffix = wizzard_field( row, "launch_profile" );
+						if ( wizzard_id( suffix ) && suffix.find( "--" ) == std::string::npos )
+							configs.insert( std::string( id ) + "--" + suffix );
+					}
+				std::vector<std::filesystem::path> emulator_files;
+				for ( const auto &config : configs )
+				{
+					const auto path = profile / "emulators" / ( config + ".cfg" );
+					if ( !std::filesystem::exists( std::filesystem::symlink_status( path ) ) ) continue;
+					if ( !FeUtil::plain_directory( path.parent_path() ) || !FeUtil::plain_file( path ) )
+						throw std::runtime_error( "Emulator config is not a regular file in this profile" );
+					emulator_files.push_back( path );
+				}
+				const bool has_config = !emulator_files.empty();
 				if ( has_config )
 				{
 					const auto lists = profile / "romlists";
@@ -2235,17 +2723,15 @@ class FeWizzard final : public FeWizzardMenu
 							const auto second = line.find( ';', first + 1 );
 							if ( second == std::string::npos ) continue;
 							const auto third = line.find( ';', second + 1 );
-							if ( lowercase( line.substr( second + 1, third - second - 1 ) ) == id )
+							if ( configs.count( lowercase( line.substr( second + 1, third - second - 1 ) ) ) )
 								throw std::runtime_error( "Another romlist uses this emulator; no files were removed" );
 						}
 						if ( !input.eof() || input.bad() )
 							throw std::runtime_error( "Could not check whether another romlist uses this emulator" );
 					}
 				}
-				if ( has_config && ( !FeUtil::plain_directory( emu.parent_path() ) || !FeUtil::plain_file( emu ) ) )
-					throw std::runtime_error( "Emulator config is not a regular file in this profile" );
 				stash = std::make_unique<RemovalStash>( profile );
-				const std::size_t count = roms.size() + has_config;
+				const std::size_t count = roms.size() + emulator_files.size();
 				file_progress( "Preparing", 0, count );
 				std::size_t done = 0;
 				for ( const auto &rom : roms )
@@ -2253,9 +2739,9 @@ class FeWizzard final : public FeWizzardMenu
 					stash->add( rom );
 					if ( ++done % 32 == 0 || done == count ) file_progress( "Preparing", done, count );
 				}
-				if ( has_config )
+				for ( const auto &path : emulator_files )
 				{
-					stash->add( emu );
+					stash->add( path );
 					file_progress( "Preparing", ++done, count );
 				}
 			}
@@ -2442,12 +2928,17 @@ public:
 		wizzard.SquirrelFunc( "save_system", &save_system );
 		wizzard.SquirrelFunc( "remove_system", &remove_system );
 		wizzard.SetValue( "full_system_removal", true );
+		wizzard.SetValue( "shared_rom_files", true );
 		wizzard.SquirrelFunc( "configure_emulator", &configure_emulator );
 		wizzard.SquirrelFunc( "emulator_path", &emulator_path );
 		wizzard.SquirrelFunc( "emulator_components", &emulator_components );
 #if defined(USE_LIBCURL) && defined(USE_LIBARCHIVE)
 		if ( m_local )
 		{
+			wizzard.SquirrelFunc( "read_catalog", &read_catalog );
+			wizzard.SquirrelFunc( "verify_roms", &verify_roms );
+			wizzard.SquirrelFunc( "mame_info", &mame_info );
+			wizzard.SquirrelFunc( "set_launch_system", &set_launch_system );
 			wizzard.SquirrelFunc( "package_components", &package_components );
 			wizzard.SquirrelFunc( "package_architecture", &package_architecture );
 			wizzard.SquirrelFunc( "package_path", &package_path );
@@ -2846,11 +3337,11 @@ bool FeSettings::has_wizzard_emulator_config( const std::string &id )
 	return fs::exists( fs::symlink_status( fs::u8path( target ), ec ) ) || get_emulator( id );
 }
 
-bool FeSettings::configure_wizzard_emulator( const std::string &id, const std::string &executable,
+bool FeSettings::configure_wizzard_emulator( const std::string &id, const std::string &config_id, const std::string &executable,
 	const std::string &args, const std::string &system, const std::string &extensions,
 	bool replace, std::string &error )
 {
-	const std::string target = get_user_dir() + FE_EMULATOR_SUBDIR + id + FE_EMULATOR_FILE_EXTENSION;
+	const std::string target = get_user_dir() + FE_EMULATOR_SUBDIR + config_id + FE_EMULATOR_FILE_EXTENSION;
 	const std::string roms = ( fs::u8path( get_user_dir() ) / "roms" / id ).generic_u8string() + "/";
 	const auto workdir = fs::u8path( executable ).parent_path().u8string();
 	std::error_code ec;
@@ -2873,7 +3364,7 @@ bool FeSettings::configure_wizzard_emulator( const std::string &id, const std::s
 		error = "The emulator configuration must be a regular file in this profile";
 		return false;
 	}
-	auto *cached = get_emulator( id );
+	auto *cached = get_emulator( config_id );
 	if ( !replace && ( local || cached ) )
 	{
 		error = "This system already has an emulator configuration; replacement was not confirmed";
@@ -2927,7 +3418,7 @@ bool FeSettings::configure_wizzard_emulator( const std::string &id, const std::s
 	nowide::ofstream file( output.front().temp.u8string() );
 	file << config.str();
 	file.close();
-	FeEmulatorInfo updated( id );
+	FeEmulatorInfo updated( config_id );
 	if ( !publish_wizzard_output( output, !!file && updated.load_from_file( output.front().temp.u8string() ), error ) )
 		return false;
 	if ( cached ) *cached = std::move( updated );

@@ -655,7 +655,7 @@ public:
 	bool resolve_wizzard_emulator( const WizzardEmulatorRecipe &recipe, const std::string &input,
 		std::string &executable, std::string &args, std::string &error ) const;
 	bool has_wizzard_emulator_config( const std::string &id );
-	bool configure_wizzard_emulator( const std::string &id, const std::string &executable,
+	bool configure_wizzard_emulator( const std::string &id, const std::string &config_id, const std::string &executable,
 		const std::string &args, const std::string &system, const std::string &extensions,
 		bool replace, std::string &error );
 	bool remove_wizzard_system( const std::string &id, const std::string &title,

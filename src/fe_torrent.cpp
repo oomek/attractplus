@@ -25,7 +25,12 @@
 #include "fe_util.hpp"
 #include "fe_torrent_content.hpp"
 #include "nowide/fstream.hpp"
+#include "nowide/convert.hpp"
 #include "zip.hpp"
+#ifdef USE_LIBARCHIVE
+#include <archive.h>
+#include <archive_entry.h>
+#endif
 
 #include <sqrat.h>
 #include <sqstdblob.h>
@@ -139,13 +144,13 @@ struct FeTorrent::Impl
 {
 	std::function<bool( const std::string & )> m_confirm_install;
 
-	explicit Impl( FeSettings &settings, std::function<bool( const std::string & )> confirm_install )
+	Impl( FeSettings &settings, const std::filesystem::path &cache, std::function<bool( const std::string & )> confirm_install )
 		: m_confirm_install( std::move( confirm_install ) ), m_settings( &settings ),
-		  m_torrent_cache( torrent_cache( settings.get_user_dir() ) ) {}
+		  m_torrent_cache( cache ) {}
 
-	Impl( const std::string &user_dir, std::function<bool( const std::string & )> confirm_install )
+	Impl( const std::string &user_dir, const std::filesystem::path &cache, std::function<bool( const std::string & )> confirm_install )
 		: m_confirm_install( std::move( confirm_install ) ), m_worker_user_dir( user_dir ),
-		  m_torrent_cache( torrent_cache( user_dir ) ) {}
+		  m_torrent_cache( cache ) {}
 
 	explicit Impl( const std::filesystem::path &cache ) : m_torrent_cache( cache ) {}
 
@@ -168,14 +173,10 @@ struct FeTorrent::Impl
 	}
 
 	FeSettings *m_settings = nullptr;
+	bool m_local = false;
 	const std::string m_worker_user_dir;
 	const std::filesystem::path m_torrent_cache;
 
-	static std::filesystem::path torrent_cache( const std::string &user_dir )
-	{
-		if ( user_dir.empty() ) return {};
-		return std::filesystem::absolute( std::filesystem::u8path( user_dir ) ) / FE_CACHE_SUBDIR / "wizzard-torrent";
-	}
 	mutable std::optional<FeEmulatorInfo> m_worker_emulator;
 	std::optional<FeEmulatorInfo> m_command_emulator;
 	std::map<std::filesystem::path, FeTorrentContent::Probe> m_core_probes;
@@ -856,14 +857,21 @@ struct FeTorrent::Impl
 	{
 		namespace fs = std::filesystem;
 		SQInteger id;
-		std::string member, emulator, name, extension;
-		if ( sq_gettop( vm ) != 6 || SQ_FAILED( sq_getinteger( vm, 2, &id ) )
+		std::string member, emulator, name, extension, expected, previous;
+		const bool replace = sq_gettop( vm ) == 8;
+		const bool verify = replace || sq_gettop( vm ) == 7;
+		if ( ( !verify && sq_gettop( vm ) != 6 ) || SQ_FAILED( sq_getinteger( vm, 2, &id ) )
 			|| !torrent_string( vm, 3, member )
 			|| !torrent_string( vm, 4, emulator ) || !torrent_emulator_id( emulator )
 			|| !torrent_string( vm, 5, name ) || !FeUtil::safe_relative_path( name )
 			|| !torrent_string( vm, 6, extension ) || extension.size() < 2 || extension.front() != '.'
 			|| extension.find( '/' ) != std::string::npos || !FeUtil::safe_relative_path( extension ) )
 			return sq_throwerror( vm, "torrent.publish requires a job, member, emulator, ROM name and extension" );
+		if ( verify && ( extension != ".zip" || !torrent_string( vm, 7, expected ) || expected.size() != 64 ) )
+			return sq_throwerror( vm, "Invalid ROM archive member hash" );
+		if ( replace && ( !m_publish_cancelled || !torrent_string( vm, 8, previous ) || previous.size() != 64
+			|| previous == expected || name.compare( 0, 5, "MAME/" ) != 0 ) )
+			return sq_throwerror( vm, "Invalid MAME archive update" );
 		try
 		{
 			const auto it = m_torrents.jobs.find( id );
@@ -889,6 +897,16 @@ struct FeTorrent::Impl
 				throw std::runtime_error( "Staged torrent file is missing or incomplete: " + name );
 
 			if ( m_publish_cancelled && m_publish_cancelled->load() ) throw std::runtime_error( "Download cancelled" );
+			if ( verify )
+			{
+#ifdef USE_LIBARCHIVE
+				std::set<std::string> missing;
+				const std::atomic<bool> cancel{ false };
+				FeTorrent::check_zip( source.u8string(), missing, m_publish_cancelled ? *m_publish_cancelled : cancel, expected );
+#else
+				throw std::runtime_error( "ZIP verification requires libarchive" );
+#endif
+			}
 			if ( m_command_emulator && FeTorrentContent::lower( extension ) == ".zip" )
 			{
 				const auto core_path = FeTorrentContent::core_path( *m_command_emulator );
@@ -915,7 +933,20 @@ struct FeTorrent::Impl
 			std::error_code link_error;
 			fs::create_hard_link( source, temp.file, link_error );
 			if ( link_error ) fs::copy_file( source, temp.file );
-			temp.commit( destination );
+			if ( replace )
+			{
+#ifdef USE_LIBARCHIVE
+				// Only replace the exact outdated ZIP inspected before this download.
+				if ( !FeUtil::plain_file( destination ) ) throw std::runtime_error( "MAME archive changed during download" );
+				std::set<std::string> missing;
+				FeTorrent::check_zip( destination.u8string(), missing, *m_publish_cancelled, previous );
+				if ( m_publish_cancelled->load() ) throw std::runtime_error( "Download cancelled" );
+				fs::rename( temp.file, destination );
+#else
+				throw std::runtime_error( "ZIP verification requires libarchive" );
+#endif
+			}
+			else temp.commit( destination );
 
 			// All libtorrent paths remain in staging. Closing this job may
 			// safely delete every staged file without touching installed ROMs.
@@ -1568,14 +1599,14 @@ struct FeTorrent::Impl
 	SQInteger torrent_publish_missing( HSQUIRRELVM vm )
 	{
 		std::string emulator, name;
-		if ( sq_gettop( vm ) != 6 || !torrent_string( vm, 4, emulator ) || !torrent_emulator_id( emulator )
+		if ( ( sq_gettop( vm ) < 6 || sq_gettop( vm ) > 8 ) || !torrent_string( vm, 4, emulator ) || !torrent_emulator_id( emulator )
 			|| !torrent_string( vm, 5, name ) || !FeUtil::safe_relative_path( name ) )
 			return sq_throwerror( vm, "Invalid torrent ROM destination" );
 		try
 		{
 			const FeEmulatorInfo *emu = find_emulator( emulator );
 			if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
-			if ( rom_exists( *emu, name ) ) return 0;
+			if ( sq_gettop( vm ) != 8 && rom_exists( *emu, name ) ) return 0;
 			return torrent_publish( vm );
 		}
 		catch ( const std::exception &e )
@@ -1863,7 +1894,7 @@ struct FeTorrent::Impl
 			std::optional<FeEmulatorInfo> emulator;
 			if ( method == "publish_missing" || method == "rom_exists" )
 			{
-				const std::size_t count = method == "publish_missing" ? 5 : 2;
+				const std::size_t count = method == "publish_missing" ? ( m_local && args.size() == 7 ? 7 : args.size() == 6 ? 6 : 5 ) : 2;
 				const std::size_t slot = method == "publish_missing" ? 2 : 0;
 				const auto *id = args.size() == count ? std::get_if<std::string>( &args[slot].value ) : nullptr;
 				if ( !id || !torrent_emulator_id( *id ) ) return sq_throwerror( vm, "Invalid emulator id" );
@@ -1955,6 +1986,7 @@ struct FeTorrent::Impl
 
 	void bind( Sqrat::Table &torrent, bool local )
 	{
+		m_local = local;
 		add_callback<&Impl::torrent_start>( torrent, "start" );
 		add_callback<&Impl::torrent_submit>( torrent, "submit" );
 		add_callback<&Impl::torrent_take>( torrent, "take" );
@@ -1983,14 +2015,67 @@ struct FeTorrent::Impl
 	}
 };
 
-FeTorrent::FeTorrent( FeSettings &settings, std::function<bool( const std::string & )> confirm_install )
-	: m_impl( std::make_unique<Impl>( settings, std::move( confirm_install ) ) ) {}
+FeTorrent::FeTorrent( FeSettings &settings, const std::filesystem::path &cache, std::function<bool( const std::string & )> confirm_install )
+	: m_impl( std::make_unique<Impl>( settings, cache, std::move( confirm_install ) ) ) {}
 
-FeTorrent::FeTorrent( const std::string &user_dir,
+FeTorrent::FeTorrent( const std::string &user_dir, const std::filesystem::path &cache,
 	std::function<bool( const std::string & )> confirm_install )
-	: m_impl( std::make_unique<Impl>( user_dir, std::move( confirm_install ) ) ) {}
+	: m_impl( std::make_unique<Impl>( user_dir, cache, std::move( confirm_install ) ) ) {}
 
 FeTorrent::~FeTorrent() = default;
+
+std::string FeTorrent::sha256( const char *data, int size )
+{
+	return libtorrent::aux::to_hex( libtorrent::hasher256( data, size ).final().to_string() );
+}
+
+#ifdef USE_LIBARCHIVE
+std::string FeTorrent::member_hash( const std::set<std::string> &members )
+{
+	libtorrent::hasher256 digest;
+	for ( const auto &hash : members )
+		digest.update( hash.data(), static_cast<int>( hash.size() ) );
+	return libtorrent::aux::to_hex( digest.final().to_string() );
+}
+
+std::string FeTorrent::check_zip( const std::string &path, std::set<std::string> &missing,
+	const std::atomic<bool> &cancel, const std::string &expected )
+{
+	std::set<std::string> members;
+	std::unique_ptr<archive, decltype( &archive_read_free )> zip( archive_read_new(), archive_read_free );
+	if ( !zip || archive_read_support_format_zip( zip.get() ) != ARCHIVE_OK
+#ifdef SDL_PLATFORM_WINDOWS
+		|| archive_read_open_filename_w( zip.get(), nowide::widen( path ).c_str(), 65536 ) != ARCHIVE_OK )
+#else
+		|| archive_read_open_filename( zip.get(), path.c_str(), 65536 ) != ARCHIVE_OK )
+#endif
+		throw std::runtime_error( "Could not open ROM archive: " + path );
+
+	archive_entry *entry = nullptr;
+	std::uint64_t total = 0;
+	char buffer[65536];
+	for ( int status; ( status = archive_read_next_header( zip.get(), &entry ) ) != ARCHIVE_EOF; )
+	{
+		if ( status != ARCHIVE_OK ) throw std::runtime_error( "Invalid ROM archive: " + path );
+		if ( archive_entry_filetype( entry ) != AE_IFREG ) continue;
+		libtorrent::hasher hash;
+		while ( auto count = archive_read_data( zip.get(), buffer, sizeof( buffer ) ) )
+		{
+			if ( cancel ) throw std::runtime_error( "Cancelled" );
+			if ( count < 0 || ( total += count ) > 8ull * 1024 * 1024 * 1024 )
+				throw std::runtime_error( "Invalid or oversized ROM archive: " + path );
+			hash.update( buffer, static_cast<int>( count ) );
+		}
+		const auto sha1 = libtorrent::aux::to_hex( hash.final().to_string() );
+		missing.erase( sha1 );
+		members.insert( sha1 );
+	}
+	const auto hash = member_hash( members );
+	if ( !expected.empty() && hash != expected )
+		throw std::runtime_error( "ZIP contents do not match the MAME catalog" );
+	return hash;
+}
+#endif
 
 void FeTorrent::refresh_emulators()
 {

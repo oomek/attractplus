@@ -2784,7 +2784,7 @@ void FeSettings::prep_for_launch( std::string &command,
 	if ( !rom )
 		return;
 
-	emu = get_emulator( rom->get_info( FeRomInfo::Emulator ) );
+	emu = get_emulator( rom->get_launch_emulator() );
 	if ( !emu )
 		return;
 
@@ -2826,6 +2826,7 @@ void FeSettings::prep_for_launch( std::string &command,
 	else
 		m_last_launch_rom = rom_index;
 
+	const std::string &rom_file = rom->get_rom_file();
 	std::string rom_path, extension, romfilename;
 
 	std::vector<std::string>::const_iterator itr;
@@ -2862,14 +2863,13 @@ void FeSettings::prep_for_launch( std::string &command,
 		std::vector < std::string > in_list;
 		std::vector < std::string > out_list;
 
-		// Wizard romlists use media subdirectories for alternate releases.
-		// Resolve those paths exactly; never launch a different release with a similar name.
-		if ( rom_name.find( '/' ) != std::string::npos )
+		// An explicit file or nested release must never match a similarly named ROM.
+		if ( !rom->get_info( FeRomInfo::RomFile ).empty() || rom_file.find( '/' ) != std::string::npos )
 		{
 			for ( const auto &ext : exts )
 			{
 				if ( ext == FE_DIR_TOKEN ) continue;
-				const auto filename = path + rom_name + ext;
+				const auto filename = path + rom_file + ext;
 				if ( file_exists( filename ) )
 				{
 					in_list.push_back( filename );
@@ -2878,10 +2878,10 @@ void FeSettings::prep_for_launch( std::string &command,
 			}
 		}
 		else
-			get_filename_from_base( in_list, out_list, path, rom_name, my_filter );
+			get_filename_from_base( in_list, out_list, path, rom_file, my_filter );
 
-		if (( check_subdirs ) && ( directory_exists( path + rom_name ) ))
-			in_list.push_back( path + rom_name );
+		if (( check_subdirs ) && ( directory_exists( path + rom_file ) ))
+			in_list.push_back( path + rom_file );
 
 		if ( !in_list.empty() )
 		{
@@ -2921,7 +2921,7 @@ void FeSettings::prep_for_launch( std::string &command,
 		if ( !paths.empty() )
 			rom_path = clean_path( paths.front(), true );
 
-		romfilename = rom_path + rom_name + extension;
+		romfilename = rom_path + rom_file + extension;
 
 		FeLog() << "Warning: could not locate rom.  Best guess: "
 				<< romfilename << std::endl;
@@ -2934,8 +2934,12 @@ void FeSettings::prep_for_launch( std::string &command,
 	perform_substitution( args, "[nothing]", "" );
 	perform_substitution( args, "[name]", rom_name );
 	perform_substitution( args, "[rompath]", rom_path );
+	perform_substitution( args, "[romdir]", romfilename.substr( 0, romfilename.find_last_of( "/\\" ) + 1 ) );
 	perform_substitution( args, "[romext]", extension );
 	perform_substitution( args, "[romfilename]", romfilename );
+	const std::string &launch_name = rom->get_info( FeRomInfo::LaunchName );
+	perform_substitution( args, "[launchname]", launch_name.empty() ? rom_name : launch_name );
+	perform_substitution( args, "[launchsystem]", rom->get_info( FeRomInfo::LaunchSystem ) );
 	perform_substitution( args, "[emulator]",
 				emu->get_info( FeEmulatorInfo::Name ) );
 	perform_substitution( args, "[workdir]",
