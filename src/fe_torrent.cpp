@@ -41,6 +41,8 @@
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/hasher.hpp>
 #include <libtorrent/hex.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/bencode.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/settings_pack.hpp>
 
@@ -288,6 +290,7 @@ struct FeTorrent::Impl
 			lt::settings_pack settings;
 			// Private torrents cannot use peer discovery through DHT.
 			settings.set_bool( lt::settings_pack::enable_dht, needs_dht );
+			settings.set_int( lt::settings_pack::max_metadata_size, 64 * 1024 * 1024 );
 			// Explicit flushes and successful deletions always post alerts. Disable
 			// automatic storage flush alerts so they cannot acknowledge a later request.
 			settings.set_int( lt::settings_pack::alert_mask,
@@ -375,13 +378,73 @@ struct FeTorrent::Impl
 		}
 	}
 
+	static std::string magnet_metadata( const std::string &uri, const std::filesystem::path &cache,
+		const std::atomic_bool &cancelled )
+	{
+		namespace lt = libtorrent;
+		auto params = lt::parse_magnet_uri( uri );
+		if ( !params.info_hashes.has_v1() ) throw std::runtime_error( "Expected a v1 magnet" );
+		const auto file = cache / ( lt::aux::to_hex( params.info_hashes.v1.to_string() ) + ".torrent" );
+		if ( FeUtil::plain_file( file ) && std::filesystem::file_size( file ) <= 64 * 1024 * 1024 )
+		{
+			nowide::ifstream in( file.u8string(), std::ios::binary );
+			std::string bytes( std::filesystem::file_size( file ), '\0' );
+			if ( in.read( bytes.data(), bytes.size() ) )
+			{
+				lt::error_code error;
+				lt::torrent_info info( lt::span<const char>( bytes.data(), bytes.size() ), error, lt::from_span );
+				if ( !error && info.info_hashes().v1 == params.info_hashes.v1 ) return bytes;
+			}
+		}
+		Torrents metadata;
+		metadata.open( true, cache );
+		params.save_path = metadata.stage.u8string();
+		params.flags &= ~( lt::torrent_flags::auto_managed | lt::torrent_flags::paused );
+		// stop_when_ready would pause at metadata discovery. Keep every
+		// payload file deselected, including files learned from the magnet.
+		params.file_priorities.clear();
+		params.flags |= lt::torrent_flags::upload_mode | lt::torrent_flags::default_dont_download;
+		const auto handle = metadata.session->add_torrent( params );
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 45 );
+		while ( !cancelled && std::chrono::steady_clock::now() < deadline )
+		{
+			if ( const auto info = handle.torrent_file() )
+			{
+				const auto section = info->info_section();
+				lt::entry torrent;
+				torrent["info"] = lt::entry::preformatted_type( section.begin(), section.end() );
+				for ( const auto &tracker : params.trackers )
+				{
+					lt::entry tier;
+					tier.list().emplace_back( tracker );
+					torrent["announce-list"].list().push_back( std::move( tier ) );
+				}
+				std::string bytes;
+				lt::bencode( std::back_inserter( bytes ), torrent );
+				const auto temp = metadata.stage / "metadata.tmp";
+				nowide::ofstream out( temp.u8string(), std::ios::binary );
+				out.write( bytes.data(), bytes.size() );
+				out.close();
+				std::error_code error;
+				if ( out ) std::filesystem::rename( temp, file, error );
+				return bytes;
+			}
+			const auto status = handle.status( {} );
+			if ( status.errc ) throw std::runtime_error( status.errc.message() );
+			metadata.poll();
+			std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+		}
+		throw std::runtime_error( cancelled ? "Cancelled" : "Magnet metadata timed out" );
+	}
+
 	SQInteger torrent_fetch( HSQUIRRELVM vm )
 	{
 		const SQChar *url = nullptr;
 		if ( sq_gettop( vm ) != 2 || SQ_FAILED( sq_getstring( vm, 2, &url ) )
-			|| ( std::strncmp( url, "https://", 8 ) && std::strncmp( url, "http://", 7 ) )
+			|| ( std::strncmp( url, "https://", 8 ) && std::strncmp( url, "http://", 7 )
+				&& ( !m_local || std::strncmp( url, "magnet:?xt=urn:btih:", 20 ) ) )
 			|| std::strlen( url ) != static_cast<std::size_t>( sq_getsize( vm, 2 ) ) )
-			return sq_throwerror( vm, "torrent.fetch requires an HTTP URL" );
+			return sq_throwerror( vm, "Expected an HTTP URL or local Wizzard magnet" );
 
 		reap_torrent_fetches();
 		if ( m_torrent_fetches.size() >= 4 )
@@ -389,7 +452,9 @@ struct FeTorrent::Impl
 		try
 		{
 			TorrentFetch fetch;
-			fetch.pending = std::async( std::launch::async, [url = std::string( url ), cancelled = fetch.cancelled] {
+			fetch.pending = std::async( std::launch::async, [url = std::string( url ), cancelled = fetch.cancelled, cache = m_torrent_cache] {
+				if ( url.compare( 0, 7, "magnet:" ) == 0 )
+					return std::make_pair( true, magnet_metadata( url, cache, *cancelled ) );
 				FeNetTask task( url, 0 );
 				long code = 0;
 				const bool success = task.do_task( &code, 30, 64 * 1024 * 1024, cancelled.get() );
@@ -480,8 +545,14 @@ struct FeTorrent::Impl
 		for ( const std::string &path : emu.get_paths() )
 		{
 			const auto base = FeUtil::emulator_rom_root( emu, path, name ) / std::filesystem::u8path( name );
+			if ( name.compare( 0, 5, "MAME/" ) == 0 && name.size() > 4 && name.compare( name.size() - 4, 4, ".chd" ) == 0 )
+			{
+				if ( FeUtil::plain_file( base ) ) return true;
+				continue;
+			}
 			for ( const std::string &extension : emu.get_extensions() )
 			{
+				if ( extension == FE_DIR_TOKEN && name.compare( 0, 5, "MAME/" ) == 0 ) continue;
 				const bool available = extension == FE_DIR_TOKEN ? directory_exists( base.u8string() )
 					: file_exists( base.u8string() + extension );
 				if ( available ) return true;
@@ -490,10 +561,56 @@ struct FeTorrent::Impl
 		return false;
 	}
 
+	// A CHD's internal digest doesn't change if compressed hunks are damaged.
+	// Hash the actual file, sharing unchanged results between scans this session.
+	static std::string chd_file_hash( const std::filesystem::path &path, const std::atomic_bool &cancel,
+		bool reuse = false )
+	{
+		namespace fs = std::filesystem;
+		struct Result
+		{
+			fs::file_time_type modified;
+			std::uintmax_t size;
+			std::string hash;
+		};
+		static std::mutex mutex;
+		static std::map<fs::path, Result> cache;
+		const auto modified = fs::last_write_time( path );
+		const auto size = fs::file_size( path );
+		if ( reuse )
+		{
+			std::lock_guard<std::mutex> lock( mutex );
+			const auto it = cache.find( path );
+			if ( it != cache.end() && it->second.modified == modified && it->second.size == size )
+				return it->second.hash;
+		}
+		nowide::ifstream in( path.u8string(), std::ios::binary );
+		libtorrent::hasher digest;
+		char buffer[65536];
+		std::uintmax_t read = 0;
+		while ( in )
+		{
+			if ( cancel ) throw std::runtime_error( "Cancelled" );
+			in.read( buffer, sizeof( buffer ) );
+			read += in.gcount();
+			if ( in.gcount() ) digest.update( buffer, static_cast<int>( in.gcount() ) );
+		}
+		if ( !in.eof() || in.bad() || read != size || fs::last_write_time( path ) != modified || fs::file_size( path ) != size )
+			throw std::runtime_error( "Could not verify CHD: " + path.u8string() );
+		const auto hash = libtorrent::aux::to_hex( digest.final().to_string() );
+		if ( reuse )
+		{
+			std::lock_guard<std::mutex> lock( mutex );
+			cache[path] = { modified, size, hash };
+		}
+		return hash;
+	}
+
+	using RomPresence = std::variant<bool, std::string>;
 	struct RomScan
 	{
 		std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>( false );
-		std::future<std::vector<bool>> result;
+		std::future<std::vector<RomPresence>> result;
 	};
 
 	std::map<SQInteger, RomScan> m_rom_scans;
@@ -503,7 +620,9 @@ struct FeTorrent::Impl
 	SQInteger torrent_rom_scan( HSQUIRRELVM vm )
 	{
 		std::string emulator;
-		if ( sq_gettop( vm ) != 3 || !torrent_string( vm, 2, emulator ) || !torrent_emulator_id( emulator )
+		SQBool hash_disks = SQFalse;
+		if ( ( sq_gettop( vm ) != 3 && ( sq_gettop( vm ) != 4 || !m_local || SQ_FAILED( sq_getbool( vm, 4, &hash_disks ) ) ) )
+			|| !torrent_string( vm, 2, emulator ) || !torrent_emulator_id( emulator )
 			|| sq_gettype( vm, 3 ) != OT_ARRAY )
 			return sq_throwerror( vm, "torrent.rom_scan requires an emulator and relative ROM names" );
 		const SQInteger count = sq_getsize( vm, 3 );
@@ -526,13 +645,24 @@ struct FeTorrent::Impl
 			const FeEmulatorInfo *emu = find_emulator( emulator );
 			if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
 			RomScan scan;
-			scan.result = m_rom_scan_worker.submit( [emulator = *emu, names = std::move( names ), cancelled = scan.cancelled] {
-				std::vector<bool> found;
+			scan.result = m_rom_scan_worker.submit( [emulator = *emu, names = std::move( names ), cancelled = scan.cancelled, hash_disks] {
+				std::vector<RomPresence> found;
 				found.reserve( names.size() );
 				for ( const std::string &name : names )
 				{
 					if ( cancelled->load() ) break;
-					found.push_back( rom_exists( emulator, name ) );
+					if ( hash_disks && name.compare( 0, 5, "MAME/" ) == 0 && name.compare( name.size() - 4, 4, ".chd" ) == 0 )
+					{
+						found.emplace_back( false );
+						for ( const auto &path : emulator.get_paths() )
+						{
+							const auto file = FeUtil::emulator_rom_root( emulator, path, name ) / std::filesystem::u8path( name );
+							if ( !FeUtil::plain_file( file ) ) continue;
+							found.back() = chd_file_hash( file, *cancelled, true );
+							break;
+						}
+					}
+					else found.emplace_back( rom_exists( emulator, name ) );
 				}
 				return found;
 			} );
@@ -565,9 +695,11 @@ struct FeTorrent::Impl
 		{
 			const auto found = result.get();
 			sq_newarray( vm, 0 );
-			for ( const bool available : found )
+			for ( const auto &available : found )
 			{
-				sq_pushbool( vm, available );
+				if ( const auto *hash = std::get_if<std::string>( &available ) )
+					sq_pushstring( vm, hash->c_str(), -1 );
+				else sq_pushbool( vm, std::get<bool>( available ) );
 				sq_arrayappend( vm, -2 );
 			}
 			return 1;
@@ -867,9 +999,25 @@ struct FeTorrent::Impl
 			|| !torrent_string( vm, 6, extension ) || extension.size() < 2 || extension.front() != '.'
 			|| extension.find( '/' ) != std::string::npos || !FeUtil::safe_relative_path( extension ) )
 			return sq_throwerror( vm, "torrent.publish requires a job, member, emulator, ROM name and extension" );
-		if ( verify && ( extension != ".zip" || !torrent_string( vm, 7, expected ) || expected.size() != 64 ) )
+		const bool disk = extension == ".chd" && name.compare( 0, 5, "MAME/" ) == 0
+			&& name.size() > 4 && name.compare( name.size() - 4, 4, extension ) == 0;
+		if ( disk && !verify ) return sq_throwerror( vm, "Missing CHD digest" );
+		std::string file_hash;
+		if ( disk && sq_gettype( vm, 7 ) == OT_ARRAY )
+		{
+			if ( sq_getsize( vm, 7 ) != 2 ) return sq_throwerror( vm, "Expected CHD and file SHA-1 values" );
+			for ( int i = 0; i < 2; ++i )
+			{
+				sq_pushinteger( vm, i );
+				if ( SQ_FAILED( sq_get( vm, 7 ) ) || sq_getsize( vm, -1 ) != 40
+					|| !torrent_string( vm, -1, i ? file_hash : expected ) )
+					return sq_throwerror( vm, "Invalid CHD digest" );
+				sq_pop( vm, 1 );
+			}
+		}
+		else if ( verify && ( ( extension != ".zip" && !disk ) || !torrent_string( vm, 7, expected ) || expected.size() != ( disk ? 40 : 64 ) ) )
 			return sq_throwerror( vm, "Invalid ROM archive member hash" );
-		if ( replace && ( !m_publish_cancelled || !torrent_string( vm, 8, previous ) || previous.size() != 64
+		if ( replace && ( !m_publish_cancelled || !torrent_string( vm, 8, previous ) || previous.size() != expected.size()
 			|| previous == expected || name.compare( 0, 5, "MAME/" ) != 0 ) )
 			return sq_throwerror( vm, "Invalid MAME archive update" );
 		try
@@ -886,11 +1034,13 @@ struct FeTorrent::Impl
 				return sq_throwerror( vm, "Torrent member is not ready" );
 
 			const auto published = job.published.find( file->index );
+			if ( disk ) name.resize( name.size() - 4 );
 			if ( published != job.published.end() )
 			{
 				const auto expected = torrent_rom_destination( emulator, name, extension, false );
 				if ( published->second == expected && FeUtil::plain_file( expected ) ) return 0;
-				return sq_throwerror( vm, "This torrent member has already been installed" );
+				// Merged and split releases can share a verified disk in one batch.
+				if ( !disk ) return sq_throwerror( vm, "This torrent member has already been installed" );
 			}
 			const fs::path source = FeUtil::extended_path( job.path / fs::u8path( file->member ) );
 			if ( !FeUtil::plain_file( source ) || fs::file_size( source ) != static_cast<std::uintmax_t>( file->size ) )
@@ -902,7 +1052,8 @@ struct FeTorrent::Impl
 #ifdef USE_LIBARCHIVE
 				std::set<std::string> missing;
 				const std::atomic<bool> cancel{ false };
-				FeTorrent::check_zip( source.u8string(), missing, m_publish_cancelled ? *m_publish_cancelled : cancel, expected );
+				if ( disk ) FeTorrent::check_chd( source.u8string(), missing, expected );
+				else FeTorrent::check_zip( source.u8string(), missing, m_publish_cancelled ? *m_publish_cancelled : cancel, expected );
 #else
 				throw std::runtime_error( "ZIP verification requires libarchive" );
 #endif
@@ -933,13 +1084,26 @@ struct FeTorrent::Impl
 			std::error_code link_error;
 			fs::create_hard_link( source, temp.file, link_error );
 			if ( link_error ) fs::copy_file( source, temp.file );
+			if ( !file_hash.empty() )
+			{
+				const std::atomic_bool cancel{ false };
+				if ( chd_file_hash( temp.file, m_publish_cancelled ? *m_publish_cancelled : cancel ) != file_hash )
+					throw std::runtime_error( "CHD file checksum mismatch" );
+			}
+			if ( m_publish_cancelled && *m_publish_cancelled ) throw std::runtime_error( "Download cancelled" );
 			if ( replace )
 			{
 #ifdef USE_LIBARCHIVE
-				// Only replace the exact outdated ZIP inspected before this download.
+				// Only replace the outdated file inspected before this download.
 				if ( !FeUtil::plain_file( destination ) ) throw std::runtime_error( "MAME archive changed during download" );
 				std::set<std::string> missing;
-				FeTorrent::check_zip( destination.u8string(), missing, *m_publish_cancelled, previous );
+				if ( !file_hash.empty() )
+				{
+					if ( chd_file_hash( destination, *m_publish_cancelled ) != previous )
+						throw std::runtime_error( "CHD changed during download" );
+				}
+				else if ( disk ) FeTorrent::check_chd( destination.u8string(), missing, previous );
+				else FeTorrent::check_zip( destination.u8string(), missing, *m_publish_cancelled, previous );
 				if ( m_publish_cancelled->load() ) throw std::runtime_error( "Download cancelled" );
 				fs::rename( temp.file, destination );
 #else
@@ -1606,7 +1770,12 @@ struct FeTorrent::Impl
 		{
 			const FeEmulatorInfo *emu = find_emulator( emulator );
 			if ( !emu ) return sq_throwerror( vm, "Emulator is not configured" );
-			if ( sq_gettop( vm ) != 8 && rom_exists( *emu, name ) ) return 0;
+			if ( sq_gettop( vm ) != 8 && rom_exists( *emu, name ) )
+			{
+				if ( sq_gettop( vm ) == 7 && sq_gettype( vm, 7 ) == OT_ARRAY )
+					return sq_throwerror( vm, "CHD appeared during download. Retry to verify it." );
+				return 0;
+			}
 			return torrent_publish( vm );
 		}
 		catch ( const std::exception &e )
@@ -2036,6 +2205,25 @@ std::string FeTorrent::member_hash( const std::set<std::string> &members )
 	for ( const auto &hash : members )
 		digest.update( hash.data(), static_cast<int>( hash.size() ) );
 	return libtorrent::aux::to_hex( digest.final().to_string() );
+}
+
+std::string FeTorrent::check_chd( const std::string &path, std::set<std::string> &missing,
+	const std::string &expected )
+{
+	// MAME identifies a CHD by the SHA-1 stored in its header, not the compressed bytes.
+	nowide::ifstream in( path, std::ios::binary );
+	char header[124];
+	if ( !in.read( header, 16 ) || std::memcmp( header, "MComprHD", 8 )
+		|| std::memcmp( header + 8, "\0\0\0", 3 ) || std::memcmp( header + 12, "\0\0\0", 3 ) )
+		throw std::runtime_error( "Invalid CHD header: " + path );
+	const int version = header[15];
+	const int length = version == 5 ? 124 : version == 4 ? 108 : version == 3 ? 120 : 0;
+	if ( !length || header[11] != length || !in.read( header + 16, length - 16 ) )
+		throw std::runtime_error( "Unsupported or incomplete CHD header: " + path );
+	const auto hash = libtorrent::aux::to_hex( std::string( header + ( version == 5 ? 84 : version == 4 ? 48 : 80 ), 20 ) );
+	if ( !expected.empty() && hash != expected ) throw std::runtime_error( "CHD digest mismatch: " + path );
+	missing.erase( hash );
+	return hash;
 }
 
 std::string FeTorrent::check_zip( const std::string &path, std::set<std::string> &missing,

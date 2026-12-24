@@ -49,6 +49,8 @@ public:
 	static std::string sha256( const char *data, int size );
 #ifdef USE_LIBARCHIVE
 	static std::string member_hash( const std::set<std::string> &members );
+	static std::string check_chd( const std::string &path, std::set<std::string> &missing,
+		const std::string &expected = {} );
 	static std::string check_zip( const std::string &path, std::set<std::string> &missing,
 		const std::atomic<bool> &cancel, const std::string &expected = {} );
 #endif
