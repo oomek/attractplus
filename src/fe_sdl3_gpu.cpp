@@ -21,6 +21,7 @@
  */
 
 #include "fe_sdl3_gpu.hpp"
+#include "fe_glslang.hpp"
 #include "fe_resource_cache.hpp"
 #include "fe_image.hpp"
 #include "fe_font.hpp"
@@ -46,6 +47,158 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+
+namespace
+{
+	SDL_GPUShader *create_mipmap_shader( SDL_GPUDevice *device, const std::string &source, FeGlslStage stage )
+	{
+		std::vector<std::uint8_t> code;
+		std::string diagnostics;
+		if ( !fe_glslang_compile_to_spirv( "surface-mipmap", source, stage, code, diagnostics ) )
+		{
+			FeLog() << "SDL: surface mipmap shader failed: " << diagnostics << std::endl;
+			return nullptr;
+		}
+
+		SDL_GPUShaderCreateInfo info = {};
+		info.code = code.data();
+		info.code_size = code.size();
+		info.entrypoint = "main";
+		info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+		info.stage = stage == FeGlslStage::Vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+		info.num_samplers = stage == FeGlslStage::Fragment ? 1 : 0;
+		SDL_GPUShader *shader = SDL_CreateGPUShader( device, &info );
+		if ( !shader )
+			FeLog() << "SDL: surface mipmap shader creation failed: " << SDL_GetError() << std::endl;
+		return shader;
+	}
+
+	SDL_GPUGraphicsPipeline *create_mipmap_pipeline( SDL_GPUDevice *device )
+	{
+		if ( !SDL_GetBooleanProperty( SDL_GetGPUDeviceProperties( device ), "amp.vulkan.sample_previous_render_mip", false ) )
+			return nullptr;
+
+		std::string vertex_source = R"(#version 450
+void main()
+{
+	vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+		std::string fragment_source = R"(#version 450
+layout(set = 2, binding = 0) uniform sampler2D src;
+layout(location = 0) out vec4 color;
+
+void main()
+{
+	ivec2 at = ivec2(gl_FragCoord.xy);
+	ivec2 n = textureSize(src, 0);
+	ivec2 d = max(n / 2, ivec2(1));
+	// For n = 2d + 1 the three texels have weights (d-i, d, i+1) / n.
+	// Two weighted bilinear samples reproduce their area average.
+	vec2 inv = 1.0 / vec2(n);
+	vec2 center = vec2(2 * at + 1);
+	bvec2 odd = greaterThan(n, 2 * d);
+	vec2 uv = mix((vec2(at) + 0.5) / vec2(d), (center + (center + 0.5) * inv) * inv, odd);
+	vec2 delta = 0.5 * (1.0 + inv) * inv;
+	if (odd.x && odd.y)
+	{
+		vec2 b = vec2(delta.x, -delta.y);
+		color = (textureLod(src, uv - delta, 0.0) + textureLod(src, uv + delta, 0.0) +
+			textureLod(src, uv - b, 0.0) + textureLod(src, uv + b, 0.0)) * 0.25;
+	}
+	else
+	{
+		vec2 b = odd.x ? vec2(delta.x, 0.0) : vec2(0.0, delta.y);
+		color = (textureLod(src, uv - b, 0.0) + textureLod(src, uv + b, 0.0)) * 0.5;
+	}
+}
+)";
+		SDL_GPUShader *vertex_shader = create_mipmap_shader( device, vertex_source, FeGlslStage::Vertex );
+		if ( !vertex_shader ) return nullptr;
+
+		SDL_GPUShader *fragment_shader = create_mipmap_shader( device, fragment_source, FeGlslStage::Fragment );
+		if ( !fragment_shader )
+		{
+			SDL_ReleaseGPUShader( device, vertex_shader );
+			return nullptr;
+		}
+
+		SDL_GPUColorTargetDescription target = {};
+		target.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+
+		SDL_GPUGraphicsPipelineCreateInfo info = {};
+		info.vertex_shader = vertex_shader;
+		info.fragment_shader = fragment_shader;
+		info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+		info.rasterizer_state.enable_depth_clip = true;
+		info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+		info.target_info.num_color_targets = 1;
+		info.target_info.color_target_descriptions = &target;
+		info.props = SDL_CreateProperties();
+
+		SDL_GPUGraphicsPipeline *pipeline = nullptr;
+		if ( info.props && SDL_SetBooleanProperty( info.props, "amp.vulkan.sample_previous_render_mip", true ) )
+			pipeline = SDL_CreateGPUGraphicsPipeline( device, &info );
+		SDL_DestroyProperties( info.props );
+		SDL_ReleaseGPUShader( device, vertex_shader );
+		SDL_ReleaseGPUShader( device, fragment_shader );
+		if ( !pipeline )
+			FeLog() << "SDL: surface mipmap pipeline failed: " << SDL_GetError() << std::endl;
+		return pipeline;
+	}
+
+	void generate_surface_mipmaps( SDL_GPUCommandBuffer *command, SDL_GPUGraphicsPipeline *pipeline,
+		SDL_GPUSampler *sampler, SDL_GPUTexture *texture, Uint32 width, Uint32 height )
+	{
+		if ( width <= 1 && height <= 1 ) return;
+
+		if ( !pipeline || !sampler || ( ( width & ( width - 1 )) == 0 && ( height & ( height - 1 )) == 0 ))
+		{
+			SDL_GenerateMipmapsForGPUTexture( command, texture );
+			return;
+		}
+
+		SDL_GPUTextureSamplerBinding src = { texture, sampler };
+		SDL_GPUColorTargetInfo dst = {};
+		dst.texture = texture;
+		dst.load_op = SDL_GPU_LOADOP_DONT_CARE;
+		dst.store_op = SDL_GPU_STOREOP_STORE;
+
+		while ( width > 1 || height > 1 )
+		{
+			Uint32 next_width = std::max( 1u, width / 2 );
+			Uint32 next_height = std::max( 1u, height / 2 );
+			dst.mip_level++;
+
+			if (( width > 1 && width % 2 ) || ( height > 1 && height % 2 ))
+			{
+				SDL_GPURenderPass *pass = SDL_BeginGPURenderPass( command, &dst, 1, nullptr );
+				SDL_BindGPUGraphicsPipeline( pass, pipeline );
+				SDL_BindGPUFragmentSamplers( pass, 0, &src, 1 );
+				SDL_DrawGPUPrimitives( pass, 3, 1, 0, 0 );
+				SDL_EndGPURenderPass( pass );
+			}
+			else
+			{
+				SDL_GPUBlitInfo blit = {};
+				blit.source.texture = texture;
+				blit.source.mip_level = dst.mip_level - 1;
+				blit.source.w = width;
+				blit.source.h = height;
+				blit.destination.texture = texture;
+				blit.destination.mip_level = dst.mip_level;
+				blit.destination.w = next_width;
+				blit.destination.h = next_height;
+				blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+				blit.filter = SDL_GPU_FILTER_LINEAR;
+				SDL_BlitGPUTexture( command, &blit );
+			}
+			width = next_width;
+			height = next_height;
+		}
+	}
+}
 
 namespace
 {
@@ -3517,6 +3670,7 @@ bool FeSdl3GpuContext::initialize( bool debug_mode, const char *driver_name )
 		m_present_wait = SDL_GetBooleanProperty( SDL_GetGPUDeviceProperties( m_device ), SDL_PROP_GPU_DEVICE_VULKAN_PRESENT_WAIT_BOOLEAN, false );
 #endif
 		FeDebug() << "SDL: native presentation wait: " << ( m_present_wait ? "enabled" : "unavailable" ) << std::endl;
+		m_mipmap_pipeline = create_mipmap_pipeline( m_device );
 		FeImageLoader::get_ref().set_gpu_device( m_device );
 		std::ostringstream stream;
 		stream << "initialize: SDL_CreateGPUDevice succeeded";
@@ -3604,6 +3758,11 @@ void FeSdl3GpuContext::shutdown()
 
 	if ( m_device )
 	{
+		if ( m_mipmap_pipeline )
+		{
+			SDL_ReleaseGPUGraphicsPipeline( m_device, m_mipmap_pipeline );
+			m_mipmap_pipeline = nullptr;
+		}
 		FeImageLoader::get_ref().set_gpu_device( nullptr );
 		SDL_DestroyGPUDevice( m_device );
 		m_device = nullptr;
@@ -8055,7 +8214,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 					return false;
 
 				if ( surface.mipmapped && entry.color_texture )
-					SDL_GenerateMipmapsForGPUTexture( command_buffer, entry.color_texture );
+					generate_surface_mipmaps( command_buffer, m_mipmap_pipeline, m_linear_sampler, entry.color_texture, entry.width, entry.height );
 
 				entry.rendered_once = true;
 				entry.last_signature = has_pending_textures( surface ) ? 0 : surface.content_signature;
@@ -8156,7 +8315,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 						return false;
 
 					if ( surface.mipmapped && entry.color_texture )
-						SDL_GenerateMipmapsForGPUTexture( command_buffer, entry.color_texture );
+						generate_surface_mipmaps( command_buffer, m_mipmap_pipeline, m_linear_sampler, entry.color_texture, entry.width, entry.height );
 
 					entry.rendered_once = true;
 					entry.last_signature = has_pending_textures( surface ) ? 0 : surface.content_signature;

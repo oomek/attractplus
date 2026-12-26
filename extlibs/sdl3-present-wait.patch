@@ -57,7 +57,15 @@
  } WindowData;
  
  typedef struct SwapchainSupportDetails
-@@ -1127,6 +1131,8 @@
+@@ -831,6 +835,7 @@
+ 
+     VulkanShader *vertexShader;
+     VulkanShader *fragmentShader;
++    bool samplePreviousMip;
+ 
+     SDL_AtomicInt referenceCount;
+ } VulkanGraphicsPipeline;
+@@ -1127,6 +1132,8 @@
      bool requireHardwareAcceleration;
      SDL_PropertiesID props;
      Uint32 allowedFramesInFlight;
@@ -66,7 +74,7 @@
  
      VulkanExtensions supports;
      bool supportsDebugUtils;
-@@ -4734,6 +4740,8 @@
+@@ -4734,6 +4741,8 @@
          CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateSwapchainKHR, false);
      }
  
@@ -75,7 +83,77 @@
      vulkanResult = renderer->vkGetSwapchainImagesKHR(
          renderer->logicalDevice,
          windowData->swapchain,
-@@ -10089,6 +10097,11 @@
+@@ -6586,6 +6595,9 @@
+     graphicsPipeline->header.num_fragment_storage_textures = graphicsPipeline->resourceLayout->fragmentStorageTextureCount;
+     graphicsPipeline->header.num_fragment_uniform_buffers = graphicsPipeline->resourceLayout->fragmentUniformBufferCount;
+ 
++    graphicsPipeline->samplePreviousMip = createinfo->props &&
++        SDL_GetBooleanProperty(createinfo->props, "amp.vulkan.sample_previous_render_mip", false);
++
+     return (SDL_GPUGraphicsPipeline *)graphicsPipeline;
+ }
+ 
+@@ -7614,12 +7626,25 @@
+             vulkanCommandBuffer->needNewFragmentResourceDescriptorSet = true;
+         }
+ 
+-        if (vulkanCommandBuffer->fragmentSamplerTextureViewBindings[firstSlot + i] != textureContainer->activeTexture->fullView) {
++        VkImageView view = textureContainer->activeTexture->fullView;
++
++        // AM+ mip reduction samples only the preceding level of the same 2D image.
++        if (vulkanCommandBuffer->currentGraphicsPipeline &&
++            vulkanCommandBuffer->currentGraphicsPipeline->samplePreviousMip &&
++            vulkanCommandBuffer->colorAttachmentSubresourceCount == 1) {
++            VulkanTextureSubresource *dst = vulkanCommandBuffer->colorAttachmentSubresources[0];
++            if (dst->parent == textureContainer->activeTexture && dst->level > 0 &&
++                textureContainer->header.info.type == SDL_GPU_TEXTURETYPE_2D) {
++                view = dst->parent->subresources[dst->level - 1].renderTargetViews[0];
++            }
++        }
++
++        if (vulkanCommandBuffer->fragmentSamplerTextureViewBindings[firstSlot + i] != view) {
+             VULKAN_INTERNAL_TrackTexture(
+                 vulkanCommandBuffer,
+                 textureContainer->activeTexture);
+ 
+-            vulkanCommandBuffer->fragmentSamplerTextureViewBindings[firstSlot + i] = textureContainer->activeTexture->fullView;
++            vulkanCommandBuffer->fragmentSamplerTextureViewBindings[firstSlot + i] = view;
+             vulkanCommandBuffer->needNewFragmentResourceDescriptorSet = true;
+         }
+     }
+@@ -7823,8 +7848,8 @@
+     for (i = 0; i < numColorTargets; i += 1) {
+         VulkanTextureContainer *textureContainer = (VulkanTextureContainer *)colorTargetInfos[i].texture;
+ 
+-        w = textureContainer->header.info.width >> colorTargetInfos[i].mip_level;
+-        h = textureContainer->header.info.height >> colorTargetInfos[i].mip_level;
++        w = SDL_max(1u, textureContainer->header.info.width >> colorTargetInfos[i].mip_level);
++        h = SDL_max(1u, textureContainer->header.info.height >> colorTargetInfos[i].mip_level);
+ 
+         // The framebuffer cannot be larger than the smallest attachment.
+ 
+@@ -9185,16 +9210,16 @@
+             blit.srcOffsets[0].y = 0;
+             blit.srcOffsets[0].z = depth;
+ 
+-            blit.srcOffsets[1].x = container->header.info.width >> (level - 1);
+-            blit.srcOffsets[1].y = container->header.info.height >> (level - 1);
++            blit.srcOffsets[1].x = SDL_max(1u, container->header.info.width >> (level - 1));
++            blit.srcOffsets[1].y = SDL_max(1u, container->header.info.height >> (level - 1));
+             blit.srcOffsets[1].z = depth + 1;
+ 
+             blit.dstOffsets[0].x = 0;
+             blit.dstOffsets[0].y = 0;
+             blit.dstOffsets[0].z = depth;
+ 
+-            blit.dstOffsets[1].x = container->header.info.width >> level;
+-            blit.dstOffsets[1].y = container->header.info.height >> level;
++            blit.dstOffsets[1].x = SDL_max(1u, container->header.info.width >> level);
++            blit.dstOffsets[1].y = SDL_max(1u, container->header.info.height >> level);
+             blit.dstOffsets[1].z = depth + 1;
+ 
+             blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+@@ -10089,6 +10114,11 @@
          SDL_VideoDevice *videoDevice = SDL_GetVideoDevice();
          SDL_assert(videoDevice);
          SDL_assert(videoDevice->Vulkan_CreateSurface);
@@ -87,7 +165,7 @@
          renderer->vkDestroySurfaceKHR(
                  renderer->instance,
                  windowData->surface,
-@@ -10807,8 +10820,16 @@
+@@ -10807,8 +10837,16 @@
      for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
          presentData = &vulkanCommandBuffer->presentDatas[j];
  
@@ -105,7 +183,7 @@
          presentInfo.pWaitSemaphores =
              &presentData->windowData->renderFinishedSemaphore[presentData->swapchainImageIndex];
          presentInfo.waitSemaphoreCount = 1;
-@@ -10820,6 +10841,27 @@
+@@ -10820,6 +10858,27 @@
          presentResult = renderer->vkQueuePresentKHR(
              renderer->unifiedQueue,
              &presentInfo);
@@ -133,7 +211,7 @@
  
          if (presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR || presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
              // If presenting, the swapchain is using the in-flight fence
-@@ -11184,7 +11226,7 @@
+@@ -11184,7 +11243,7 @@
          supports->ext = 1;                   \
      }
          CHECK(KHR_swapchain)
@@ -142,7 +220,7 @@
  #undef CHECK
      }
  
-@@ -11200,7 +11242,9 @@
+@@ -11200,7 +11259,9 @@
          supports->KHR_driver_properties +
          supports->KHR_portability_subset +
          supports->MSFT_layered_driver +
@@ -153,7 +231,7 @@
  }
  
  static inline void CreateDeviceExtensionArray(
-@@ -11218,6 +11262,8 @@
+@@ -11218,6 +11279,8 @@
      CHECK(KHR_portability_subset)
      CHECK(MSFT_layered_driver)
      CHECK(EXT_texture_compression_astc_hdr)
@@ -162,7 +240,7 @@
  #undef CHECK
  }
  
-@@ -12400,6 +12446,8 @@
+@@ -12400,6 +12463,8 @@
      VkDeviceCreateInfo deviceCreateInfo;
      VkPhysicalDeviceFeatures haveDeviceFeatures;
      VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilityFeatures;
@@ -171,7 +249,7 @@
      const char **deviceExtensions;
  
      VkDeviceQueueCreateInfo queueCreateInfo;
-@@ -12430,6 +12478,22 @@
+@@ -12430,6 +12495,22 @@
          features->desiredVulkan10DeviceFeatures.multiDrawIndirect = VK_TRUE;
          renderer->supportsMultiDrawIndirect = true;
      }
@@ -194,7 +272,7 @@
  
      // creating the logical device
  
-@@ -12530,6 +12594,11 @@
+@@ -12530,6 +12611,11 @@
          deviceCreateInfo.pEnabledFeatures = &features->desiredVulkan10DeviceFeatures;
      }
  
@@ -206,7 +284,7 @@
      vulkanResult = renderer->vkCreateDevice(
          renderer->physicalDevice,
          &deviceCreateInfo,
-@@ -12546,6 +12615,8 @@
+@@ -12546,6 +12632,8 @@
                               renderer->logicalDevice,   \
                               #func);
  #include "SDL_gpu_vulkan_vkfuncs.h"
@@ -215,7 +293,7 @@
  
      renderer->vkGetDeviceQueue(
          renderer->logicalDevice,
-@@ -12698,6 +12769,8 @@
+@@ -12698,6 +12786,8 @@
      renderer->debugMode = debugMode;
      renderer->preferLowPower = preferLowPower;
      renderer->allowedFramesInFlight = 2;
@@ -224,11 +302,12 @@
  
      if (!VULKAN_INTERNAL_PrepareVulkan(renderer, &features, props)) {
          SET_STRING_ERROR("Failed to initialize Vulkan!");
-@@ -12813,6 +12886,8 @@
+@@ -12813,6 +12903,9 @@
          return NULL;
      }
  
 +    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_VULKAN_PRESENT_WAIT_BOOLEAN, renderer->presentWaitEnabled);
++    SDL_SetBooleanProperty(renderer->props, "amp.vulkan.sample_previous_render_mip", true);
 +
      // FIXME: just move this into this function
      result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(SDL_GPUDevice));
