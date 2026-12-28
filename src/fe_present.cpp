@@ -1126,8 +1126,10 @@ namespace
 					FeRenderGeometry background;
 					if ( image->build_letterbox( background, foreground ) )
 					{
-						image->apply_group_geometry( background );
-						geometry.push_back( std::move( background ) );
+						// Keep the letterbox triangles before the artwork in the same draw.
+						const FeRenderVertex *vertices = foreground.get_vertex_data();
+						background.vertices.insert( background.vertices.end(), vertices, vertices + foreground.get_vertex_count() );
+						foreground = std::move( background );
 					}
 					image->apply_group_geometry( foreground );
 					geometry.push_back( std::move( foreground ) );

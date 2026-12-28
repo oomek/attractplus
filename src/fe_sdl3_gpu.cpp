@@ -753,14 +753,27 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		return stream.str();
 	}
 
-	void get_geometry_size( const FeRenderGeometry &image, float &width, float &height )
+	std::size_t get_letterbox_vertex_count( const FeRenderGeometry &image )
+	{
+		std::size_t count = 0;
+		if ( image.letterbox )
+		{
+			const FeRenderVertex *vertices = image.get_vertex_data();
+			while ( count < image.get_vertex_count() && vertices[count].nx != 0.f ) ++count;
+		}
+		return count;
+	}
+
+	void get_geometry_size( const FeRenderGeometry &image, float &width, float &height, bool letterbox = false )
 	{
 		width = 0.0f;
 		height = 0.0f;
 		const FeRenderVertex *vertices = image.get_vertex_data();
-		const std::size_t vertex_count = image.get_vertex_count();
+		std::size_t letterbox_count = get_letterbox_vertex_count( image );
+		std::size_t vertex_count = letterbox ? letterbox_count : image.get_vertex_count() - letterbox_count;
 		if ( !vertices || vertex_count == 0 )
 			return;
+		if ( !letterbox ) vertices += letterbox_count;
 
 		float min_x = vertices[0].x;
 		float max_x = vertices[0].x;
@@ -899,13 +912,19 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		SDL_PushGPUFragmentUniformData( command_buffer, 1, data, sizeof( data ) );
 	}
 
-	std::string add_mask_vertex_shader( std::string source, bool custom=false )
+	std::string add_mask_vertex_shader( std::string source, bool custom=false, int image_size_slot = -1 )
 	{
 		const std::string name = get_shader_identifier( source, "fe_mask" );
 		const std::string ubo = custom ? "custom_ubo" : "ubo";
 		if ( custom )
 			replace_all( source, "gl_VertexIndex", "(" + name + "_fill.x != 0.0 ? int(" + name +
 				"_fill.z) + int(custom_ubo.vertex_offset) : gl_VertexIndex)" );
+		if ( image_size_slot >= 0 )
+		{
+			std::string value = "custom_ubo.values[" + std::to_string( image_size_slot ) + "]";
+			replace_all( source, value, "(" + name + "_fill.x != 0.0 && custom_ubo.letterbox_size.w != 0.0 ? "
+				"vec4(custom_ubo.letterbox_size.xy, 0.0, 0.0) : " + value + ")" );
+		}
 		const std::size_t start = source.find( '\n' ) + 1;
 		source.insert( start, "layout(location = 3) in vec2 " + name + "_point;\n"
 			"layout(location = 4) in vec3 " + name + "_fill;\n"
@@ -3525,6 +3544,7 @@ namespace
 		Uint32 vertex_offset;
 		float values[FE_MAX_CUSTOM_SHADER_UNIFORMS * 4];
 		float supplied[FE_MAX_CUSTOM_SHADER_UNIFORMS];
+		float letterbox_size[4];
 	};
 
 	struct FeSdl3GpuPbrVertexUniforms
@@ -6978,10 +6998,15 @@ bool FeSdl3GpuContext::build_custom_vertex_shader(
 	shader << "\tuint vertex_offset;\n";
 	shader << "\tvec4 values[" << FE_MAX_CUSTOM_SHADER_UNIFORMS << "];\n";
 	shader << "\tvec4 supplied[" << FE_MAX_CUSTOM_SHADER_UNIFORMS / 4 << "];\n";
+	shader << "\tvec4 letterbox_size;\n";
 	shader << "} custom_ubo;\n\n";
+	int image_size_slot = -1;
 	for ( const CustomUniformBinding &uniform : uniforms )
+	{
+		if ( uniform.name == "image_size" && uniform.default_value.empty() ) image_size_slot = uniform.slot;
 		shader << uniform.type << " " << uniform.name << " = " <<
 			build_custom_uniform_value( uniform.type, uniform.slot, uniform.components, uniform.default_value ) << ";\n";
+	}
 	shader << "#define fe_vertex vec4(in_position, 1.0)\n";
 	if ( uses_vertex_id )
 	{
@@ -6993,7 +7018,7 @@ bool FeSdl3GpuContext::build_custom_vertex_shader(
 	}
 	shader << "\n" << stripped_source;
 
-	source_code = image.uses_mask_shader() ? add_mask_vertex_shader( shader.str(), true ) : shader.str();
+	source_code = image.uses_mask_shader() ? add_mask_vertex_shader( shader.str(), true, image_size_slot ) : shader.str();
 	return true;
 }
 
@@ -7992,7 +8017,18 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 					custom_uniforms.viewport_width = uniforms.viewport_width;
 					custom_uniforms.viewport_height = uniforms.viewport_height;
 					custom_uniforms.plane_distance = uniforms.plane_distance;
-					custom_uniforms.vertex_offset = image.first_vertex;
+					// The letterbox uses the original artwork vertex indices.
+					std::size_t letterbox_count = get_letterbox_vertex_count( *image.geometry );
+					custom_uniforms.vertex_offset = image.first_vertex + letterbox_count;
+					if ( letterbox_count )
+					{
+						const std::vector<float> *size = image.geometry->shader->get_param( "image_size" );
+						if ( !size || size->empty() )
+						{
+							get_geometry_size( *image.geometry, custom_uniforms.letterbox_size[0], custom_uniforms.letterbox_size[1], true );
+							custom_uniforms.letterbox_size[3] = 1.f;
+						}
+					}
 					build_custom_uniform_data( *image.geometry, image.custom_shader->vertex_uniforms, vertex_uniform_data );
 					std::memcpy( custom_uniforms.values, vertex_uniform_data.data(), sizeof( custom_uniforms.values ) );
 					std::memcpy( custom_uniforms.supplied, vertex_uniform_data.data() + FE_MAX_CUSTOM_SHADER_UNIFORMS * 4, sizeof( custom_uniforms.supplied ) );
