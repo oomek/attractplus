@@ -2007,6 +2007,7 @@ bool FeImage::build_render_geometry( FeRenderGeometry &geometry ) const
 			if ( !cutout->build_stencil_plane( geometry.cutout_plane, geometry.cutout_mask_plane ) )
 				return false;
 			geometry.cutout_mode |= FeRenderCutoutApply;
+			geometry.cutout_id = cutout;
 		}
 		for ( const auto *user : m_stencil_users )
 		{
@@ -2039,6 +2040,7 @@ bool FeImage::build_render_geometry( FeRenderGeometry &geometry ) const
 	geometry.external_vertices = m_render_vertices.data();
 	geometry.external_vertex_count = m_render_vertices.size();
 
+	geometry.image_id = this;
 	geometry.texture_id = m_tex->get_texture_source_id();
 	geometry.texture_source_type = m_tex->get_texture_source_type();
 	geometry.texture_repeated = m_tex->get_repeat();

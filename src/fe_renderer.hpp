@@ -229,6 +229,9 @@ struct FeRenderGeometry
 	int clip_height;
 	int blend_mode;
 	int cutout_mode;
+	// Drawable identities, independent of shared textures or geometry.
+	const void *image_id = nullptr;
+	const void *cutout_id = nullptr;
 	FeRenderImagePlane image_plane;
 	FeRenderImagePlane cutout_plane;
 	FeRenderImagePlane image_mask_plane;

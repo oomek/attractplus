@@ -319,6 +319,8 @@ void FeRenderGeometry::clear()
 	clip_height = 0;
 	blend_mode = 0;
 	cutout_mode = 0;
+	image_id = nullptr;
+	cutout_id = nullptr;
 	image_plane = {};
 	cutout_plane = {};
 	image_mask_plane = {};
