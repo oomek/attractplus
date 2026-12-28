@@ -924,7 +924,148 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		return source;
 	}
 
-	std::string build_mask_fragment_shader( const std::string &name, int slot )
+
+	// Split coplanar letterboxed masks at the nine-patch boundaries, so the
+	// fragment shader can interpolate the mask coordinates directly.
+	bool can_build_mask_mesh( const FeRenderGeometry &image )
+	{
+		if ( !image.mask_enabled || !image.letterbox || !image.textured
+			|| image.custom_shader || image.cutout_mode || !image.stencils.empty() || image.zbuffer
+			|| image.geometry_kind != FeRenderGeometryLegacy2d || image.blend_mode != FeBlend::Alpha
+			|| !image.mask_texture.texture_id || image.mask_scale <= 0
+			|| image.texture_width <= 0 || image.texture_height <= 0
+			|| image.mask_texture.width <= 0 || image.mask_texture.height <= 0
+			|| image.get_vertex_count() == 0 || image.get_vertex_count() % 3 != 0 )
+			return false;
+
+		const float *points = image.mask_points;
+		float determinant = ( points[3] - points[0] ) * ( points[7] - points[1] )
+			- ( points[4] - points[1] ) * ( points[6] - points[0] );
+		if ( determinant == 0 || points[2] != points[5] || points[2] != points[8]
+			|| points[4] != points[1] || points[6] != points[0] )
+			return false;
+
+		for ( int axis = 0; axis < 2; axis++ )
+		{
+			float extent = image.mask_rect[axis + 2];
+			if ( !( extent > 0 ) || image.mask_size[axis] <= 0
+				|| ( image.mask_border[axis] + image.mask_border[axis + 2] ) * image.mask_scale > extent )
+				return false;
+		}
+
+		const FeRenderVertex *vertices = image.get_vertex_data();
+		for ( std::size_t i = 0; i < image.get_vertex_count(); i += 3 )
+			for ( int j = 0; j < 3; j++ )
+				if ( vertices[i+j].z != points[2] || vertices[i+j].r != vertices[i].r
+					|| vertices[i+j].g != vertices[i].g || vertices[i+j].b != vertices[i].b
+					|| vertices[i+j].a != vertices[i].a || vertices[i+j].nx != vertices[i].nx )
+					return false;
+
+		return true;
+	}
+
+	struct MaskMeshVertex
+	{
+		FeRenderVertex vertex;
+		float x, y;
+	};
+
+	MaskMeshVertex interpolate_mask_vertex( const MaskMeshVertex &first, const MaskMeshVertex &second, float t )
+	{
+		MaskMeshVertex result = first;
+		result.x += ( second.x - first.x ) * t;
+		result.y += ( second.y - first.y ) * t;
+		result.vertex.x += ( second.vertex.x - first.vertex.x ) * t;
+		result.vertex.y += ( second.vertex.y - first.vertex.y ) * t;
+		result.vertex.z += ( second.vertex.z - first.vertex.z ) * t;
+		result.vertex.u += ( second.vertex.u - first.vertex.u ) * t;
+		result.vertex.v += ( second.vertex.v - first.vertex.v ) * t;
+		return result;
+	}
+
+	void clip_mask_mesh( std::vector<MaskMeshVertex> &polygon, int axis, float line, bool greater )
+	{
+		if ( polygon.empty() ) return;
+		std::vector<MaskMeshVertex> next;
+		MaskMeshVertex first = polygon.back();
+		float first_dist = ( axis ? first.y : first.x ) - line;
+		for ( const MaskMeshVertex &second : polygon )
+		{
+			float second_dist = ( axis ? second.y : second.x ) - line;
+			bool first_inside = greater ? first_dist >= 0 : first_dist <= 0;
+			bool second_inside = greater ? second_dist >= 0 : second_dist <= 0;
+			if ( first_inside != second_inside )
+				next.push_back( interpolate_mask_vertex( first, second, first_dist / ( first_dist - second_dist ) ) );
+			if ( second_inside ) next.push_back( second );
+			first = second;
+			first_dist = second_dist;
+		}
+		polygon.swap( next );
+	}
+
+	void build_mask_mesh( const FeRenderGeometry &image, std::vector<FeRenderVertex> &stream, float texture_width, float texture_height )
+	{
+		const float *points = image.mask_points;
+		float ax = points[3] - points[0], ay = points[4] - points[1];
+		float bx = points[6] - points[0], by = points[7] - points[1];
+		float determinant = ax * by - ay * bx;
+		float dst[2][4], src[2][4];
+
+		for ( int axis = 0; axis < 2; axis++ )
+		{
+			float extent = image.mask_rect[axis + 2];
+			float size = axis ? image.mask_texture.height : image.mask_texture.width;
+			dst[axis][0] = 0;
+			dst[axis][1] = image.mask_border[axis] * image.mask_scale;
+			dst[axis][2] = extent - image.mask_border[axis + 2] * image.mask_scale;
+			dst[axis][3] = extent;
+			src[axis][0] = 0;
+			src[axis][1] = image.mask_border[axis] / size;
+			src[axis][2] = 1 - image.mask_border[axis + 2] / size;
+			src[axis][3] = 1;
+		}
+
+		const FeRenderVertex *vertices = image.get_vertex_data();
+		for ( std::size_t i = 0; i < image.get_vertex_count(); i += 3 )
+		{
+			std::vector<MaskMeshVertex> triangle;
+			for ( int j = 0; j < 3; j++ )
+			{
+				MaskMeshVertex vertex = { vertices[i+j], 0, 0 };
+				float x = vertex.vertex.x - points[0], y = vertex.vertex.y - points[1];
+				vertex.x = ( x * by - y * bx ) / determinant * image.mask_size[0] - image.mask_rect[0];
+				vertex.y = ( ax * y - ay * x ) / determinant * image.mask_size[1] - image.mask_rect[1];
+				vertex.vertex.u /= texture_width;
+				vertex.vertex.v /= texture_height;
+				triangle.push_back( vertex );
+			}
+			for ( int y = 0; y < 3; y++ )
+				for ( int x = 0; x < 3; x++ )
+				{
+					float dx = dst[0][x+1] - dst[0][x], dy = dst[1][y+1] - dst[1][y];
+					if ( dx <= 0 || dy <= 0 ) continue;
+					std::vector<MaskMeshVertex> polygon = triangle;
+					clip_mask_mesh( polygon, 0, dst[0][x], true );
+					clip_mask_mesh( polygon, 0, dst[0][x+1], false );
+					clip_mask_mesh( polygon, 1, dst[1][y], true );
+					clip_mask_mesh( polygon, 1, dst[1][y+1], false );
+					for ( MaskMeshVertex &vertex : polygon )
+					{
+						vertex.vertex.u1 = src[0][x] + ( vertex.x - dst[0][x] ) / dx * ( src[0][x+1] - src[0][x] );
+						vertex.vertex.v1 = src[1][y] + ( vertex.y - dst[1][y] ) / dy * ( src[1][y+1] - src[1][y] );
+						vertex.vertex.ny = 0;
+					}
+					for ( std::size_t j = 1; j + 1 < polygon.size(); j++ )
+					{
+						stream.push_back( polygon[0].vertex );
+						stream.push_back( polygon[j].vertex );
+						stream.push_back( polygon[j+1].vertex );
+					}
+				}
+		}
+	}
+
+	std::string build_mask_fragment_shader( const std::string &name, int slot, bool mesh )
 	{
 		std::string source = R"(
 layout(location = 9) centroid in vec3 fe_mask_coord;
@@ -938,6 +1079,18 @@ layout(set = 3, binding = 1, std140) uniform fe_mask_Uniforms
 	vec4 config;
 	vec4 mapping[3];
 } fe_mask_ubo;
+)";
+		if ( mesh )
+			source += R"(
+float fe_mask_coverage()
+{
+	vec2 halfpixel = vec2(0.5) / fe_mask_ubo.config.xy;
+	vec4 mask = texture(fe_mask_texture, clamp(fe_mask_center, halfpixel, vec2(1.0) - halfpixel));
+	return clamp(dot(mask.rgb, vec3(0.2126, 0.7152, 0.0722)) * mask.a, 0.0, 1.0);
+}
+)";
+		else
+			source += R"(
 float fe_mask_axis(float point, float extent, float size, float left, float right)
 {
 	float scale = fe_mask_ubo.config.z;
@@ -2427,7 +2580,12 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 		}
 		// Normalize once per vertex, rather than once per fragment. Builtin
 		// shaders use the bound texture size, including a resized font atlas.
-		if ( !prepared.object_pbr && image.textured && texture_width > 0.0f && texture_height > 0.0f )
+		if ( prepared.custom_shader && can_build_mask_mesh( image ) )
+		{
+			build_mask_mesh( image, vertex_stream, texture_width, texture_height );
+			prepared.vertex_count = vertex_stream.size() - prepared.first_vertex;
+		}
+		else if ( !prepared.object_pbr && image.textured && texture_width > 0.0f && texture_height > 0.0f )
 		{
 			for ( std::size_t vertex_index = 0; vertex_index < vertex_count; ++vertex_index )
 			{
@@ -3585,6 +3743,10 @@ bool FeSdl3GpuContext::execute_frame( const std::vector<FeRenderGeometry> *overl
 	}
 	release_temporary_pbr_buffers();
 
+	// On KMS/DRM, wait for GPU completion rather than scanout presentation.
+	if ( m_gpu_fence_pacing && !SDL_WaitForGPUSwapchain( m_device, m_window ) )
+		return false;
+
 	m_frame_stats.executed = true;
 	m_frame_stats.submitted_frames++;
 	return true;
@@ -3641,8 +3803,12 @@ bool FeSdl3GpuContext::initialize( bool debug_mode, const char *driver_name )
 	SDL_SetBooleanProperty( properties, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB_BOOLEAN, shader_formats & SDL_GPU_SHADERFORMAT_METALLIB );
 	SDL_SetBooleanProperty( properties, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug_mode );
 	SDL_SetStringProperty( properties, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, preferred_driver );
+	// All AM+ pipelines enable depth clipping; depth clamping is not required.
+	SDL_SetBooleanProperty( properties, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false );
+	const char *video_driver = SDL_GetCurrentVideoDriver();
+	m_gpu_fence_pacing = video_driver && SDL_strcmp( video_driver, "kmsdrm" ) == 0;
 #ifdef SDL_PROP_GPU_DEVICE_CREATE_VULKAN_PRESENT_WAIT_BOOLEAN
-	SDL_SetBooleanProperty( properties, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_PRESENT_WAIT_BOOLEAN, true );
+	SDL_SetBooleanProperty( properties, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_PRESENT_WAIT_BOOLEAN, !m_gpu_fence_pacing );
 #endif
 	m_device = SDL_CreateGPUDeviceWithProperties( properties );
 	if ( !m_device && preferred_driver )
@@ -3768,6 +3934,7 @@ void FeSdl3GpuContext::shutdown()
 		m_device = nullptr;
 	}
 	m_present_wait = false;
+	m_gpu_fence_pacing = false;
 
 	if ( m_sdl_ready && m_owns_sdl_video )
 	{
@@ -5353,7 +5520,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_mask_shader_entry( co
 	const std::string key = "__mask_builtin_" + std::to_string( clamp_blend_mode( image.blend_mode ) )
 		+ ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
 		+ ( uses_font_coverage( image ) ? "|font" : "" )
-		+ "|stencil" + std::to_string( image.stencils.size() );
+		+ "|stencil" + std::to_string( image.stencils.size() ) + ( can_build_mask_mesh( image ) ? "|mesh" : "" );
 	auto &entry = m_custom_shaders[key];
 	if ( !entry.fragment_shader && !entry.compile_failed )
 	{
@@ -6318,7 +6485,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 		binding.slot = static_cast<int>( samplers.size() );
 		binding.mask_texture = true;
 		samplers.push_back( binding );
-		std::string mask_source = build_mask_fragment_shader( mask_name, binding.slot );
+		std::string mask_source = build_mask_fragment_shader( mask_name, binding.slot, can_build_mask_mesh( image ) );
 		replace_all( mask_source, "texture(", texture_function + "(" );
 		shader << mask_source;
 		if ( !image.custom_shader ) shader << "vec4 " << mask_name << "_color;\n";
@@ -7086,7 +7253,11 @@ bool FeSdl3GpuContext::flush_vertex_uploads()
 		source.offset += destination.size;
 	}
 	SDL_EndGPUCopyPass( copy_pass );
-	const bool submitted = SDL_SubmitGPUCommandBuffer( m_vertex_upload_command_buffer );
+	// The render command buffer references these vertices. Ensure the upload
+	// has completed before submitting it.
+	SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( m_vertex_upload_command_buffer );
+	bool submitted = fence && SDL_WaitForGPUFences( m_device, true, &fence, 1 );
+	if ( fence ) SDL_ReleaseGPUFence( m_device, fence );
 	m_vertex_upload_command_buffer = nullptr;
 	if ( !submitted )
 		return false;

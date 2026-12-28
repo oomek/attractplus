@@ -504,6 +504,7 @@ private:
 	SDL_GPUDevice *m_device;
 	SDL_GPUGraphicsPipeline *m_mipmap_pipeline = nullptr;
 	bool m_present_wait = false;
+	bool m_gpu_fence_pacing = false;
 	SDL_GPUCommandBuffer *m_present_command_buffer = nullptr;
 	SDL_GPUTexture *m_swapchain_texture = nullptr;
 	Uint32 m_swapchain_width = 0;
