@@ -56,6 +56,9 @@ struct FeImageTexture
 	bool from_texture = false;
 	bool staged = false;
 	bool premultiplied = false;
+	enum SampleCoverage { SampleUnknown, SampleMixed, SampleTransparent, SampleOpaqueWhite };
+	SampleCoverage center_coverage = SampleUnknown;
+	SampleCoverage get_sample_coverage( int x, int y, int width, int height ) const;
 };
 
 class FeImageLoaderEntry : public std::enable_shared_from_this<FeImageLoaderEntry>

@@ -1003,7 +1003,37 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		polygon.swap( next );
 	}
 
-	void build_mask_mesh( const FeRenderGeometry &image, std::vector<FeRenderVertex> &stream, float texture_width, float texture_height )
+	bool is_opaque_mask_center( const FeRenderGeometry &image, const FeImageTexture *texture )
+	{
+		const FeRenderTextureBinding &mask = image.mask_texture;
+		if ( !texture || mask.texture_source_type != FeRenderTextureSourceImage || !mask.texture_id
+			|| mask.width <= 0 || mask.height <= 0
+			|| image.mask_border[0] + image.mask_border[2] != mask.width
+			|| image.mask_border[1] + image.mask_border[3] != mask.height )
+			return false;
+
+		int x = static_cast<int>( std::floor( image.mask_border[0] - 0.5f ) );
+		int y = static_cast<int>( std::floor( image.mask_border[1] - 0.5f ) );
+		return texture->get_sample_coverage( x, y, static_cast<int>( mask.width ), static_cast<int>( mask.height ) )
+			== FeImageTexture::SampleOpaqueWhite;
+	}
+
+	bool is_transparent_triangle( const FeRenderGeometry &image, const FeRenderVertex *vertices, const FeImageTexture &texture )
+	{
+		float u = vertices[0].u, v = vertices[0].v;
+		if ( u != vertices[1].u || u != vertices[2].u || v != vertices[1].v || v != vertices[2].v )
+			return false;
+		if ( !( u >= 0 && u <= image.texture_width && v >= 0 && v <= image.texture_height ) )
+			return false;
+
+		int x = static_cast<int>( std::floor( u - 0.5f ) );
+		int y = static_cast<int>( std::floor( v - 0.5f ) );
+		return texture.get_sample_coverage( x, y, static_cast<int>( image.texture_width ), static_cast<int>( image.texture_height ) )
+			== FeImageTexture::SampleTransparent;
+	}
+
+	void build_mask_mesh( const FeRenderGeometry &image, std::vector<FeRenderVertex> &stream,
+		std::vector<FeRenderVertex> &opaque, float texture_width, float texture_height, bool opaque_center )
 	{
 		const float *points = image.mask_points;
 		float ax = points[3] - points[0], ay = points[4] - points[1];
@@ -1055,11 +1085,14 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 						vertex.vertex.v1 = src[1][y] + ( vertex.y - dst[1][y] ) / dy * ( src[1][y+1] - src[1][y] );
 						vertex.vertex.ny = 0;
 					}
+					// A collapsed opaque centre requires no mask sampling.
+					std::vector<FeRenderVertex> &destination =
+						( opaque_center && x == 1 && y == 1 && triangle[0].vertex.nx == 0.f ) ? opaque : stream;
 					for ( std::size_t j = 1; j + 1 < polygon.size(); j++ )
 					{
-						stream.push_back( polygon[0].vertex );
-						stream.push_back( polygon[j].vertex );
-						stream.push_back( polygon[j+1].vertex );
+						destination.push_back( polygon[0].vertex );
+						destination.push_back( polygon[j].vertex );
+						destination.push_back( polygon[j+1].vertex );
 					}
 				}
 		}
@@ -2440,6 +2473,7 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 		prepared.pbr_instance_head = true;
 		float texture_width = 1.0f;
 		float texture_height = 1.0f;
+		const FeImageTexture *image_texture = nullptr;
 
 		if ( image.textured )
 		{
@@ -2460,6 +2494,7 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 				prepared.gpu_texture = ( it != m_textures.end() ) ? it->second.gpu_texture : nullptr;
 				if ( prepared.gpu_texture )
 				{
+					image_texture = it->second.image_texture.get();
 					texture_width = static_cast<float>( it->second.texture_info.width );
 					texture_height = static_cast<float>( it->second.texture_info.height );
 				}
@@ -2582,18 +2617,52 @@ void FeSdl3GpuContext::prepare_geometry_batch(
 		// shaders use the bound texture size, including a resized font atlas.
 		if ( prepared.custom_shader && can_build_mask_mesh( image ) )
 		{
-			build_mask_mesh( image, vertex_stream, texture_width, texture_height );
+			std::vector<FeRenderVertex> opaque;
+			const FeRenderTextureBinding &binding = image.mask_texture;
+			auto mask = m_textures.find( { binding.texture_id, binding.mipmap, false } );
+			bool opaque_center = mask != m_textures.end() && mask->second.gpu_texture
+				&& is_opaque_mask_center( image, mask->second.image_texture.get() );
+			build_mask_mesh( image, vertex_stream, opaque, texture_width, texture_height, opaque_center );
 			prepared.vertex_count = vertex_stream.size() - prepared.first_vertex;
+			if ( !opaque.empty() )
+			{
+				if ( prepared.vertex_count ) prepared_images.push_back( prepared );
+
+				PreparedImage center = prepared;
+				center.skip_mask = true;
+				center.custom_shader = nullptr;
+				center.builtin_shader = nullptr;
+				center.first_vertex = vertex_stream.size();
+				center.vertex_count = opaque.size();
+				vertex_stream.insert( vertex_stream.end(), opaque.begin(), opaque.end() );
+				prepared_images.push_back( center );
+				continue;
+			}
 		}
 		else if ( !prepared.object_pbr && image.textured && texture_width > 0.0f && texture_height > 0.0f )
 		{
+			// A collapsed transparent region cannot affect an alpha-blended
+			// colour target unless the draw also affects depth or stencils.
+			bool skip_transparent = !prepared.custom_shader && !prepared.builtin_shader && !image.custom_shader
+				&& !image.mask_enabled && !image.letterbox && !image.zbuffer && image.stencils.empty()
+				&& !image.cutout_mode && image.blend_mode == FeBlend::Alpha
+				&& image.texture_source_type == FeRenderTextureSourceImage
+				&& image_texture && !image.texture_repeated;
+
 			for ( std::size_t vertex_index = 0; vertex_index < vertex_count; ++vertex_index )
 			{
+				if ( skip_transparent && vertex_index % 3 == 0 && vertex_index + 2 < vertex_count
+					&& is_transparent_triangle( image, vertex_data + vertex_index, *image_texture ) )
+				{
+					vertex_index += 2;
+					continue;
+				}
 				FeRenderVertex vertex = vertex_data[vertex_index];
 				vertex.u /= texture_width;
 				vertex.v /= texture_height;
 				vertex_stream.push_back( vertex );
 			}
+			prepared.vertex_count = vertex_stream.size() - prepared.first_vertex;
 		}
 		else if ( vertex_count > 0 )
 			vertex_stream.insert( vertex_stream.end(), vertex_data, vertex_data + vertex_count );
@@ -7403,7 +7472,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 				image.geometry->texture_source_type == FeRenderTextureSourceFontPage );
 			SDL_GPUGraphicsPipeline *prepass = uses_font_coverage( *image.geometry )
 				? image.custom_shader->mask_prepass_pipeline : m_alpha_prepass_pipeline;
-			if ( image.geometry->uses_mask_shader() )
+			if ( image.geometry->uses_mask_shader() && !image.skip_mask )
 			{
 				if ( !image.custom_shader || !image.custom_shader->mask_prepass_pipeline ) continue;
 				const auto &binding = image.geometry->mask_texture;
@@ -7859,7 +7928,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 		const PreparedImage &image = prepared_images[image_index];
 		if ( !image.gpu_texture || image.vertex_count == 0 )
 			continue;
-		if ( image.geometry->uses_mask_shader() && !image.custom_shader ) continue;
+		if ( image.geometry->uses_mask_shader() && !image.custom_shader && !image.skip_mask ) continue;
 
 		if ( image.object_pbr )
 		{
@@ -7989,7 +8058,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 			SDL_PushGPUFragmentUniformData( command_buffer, 2, &coverage, sizeof( coverage ) );
 		}
 		push_stencil_uniforms( command_buffer, *image.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
-		if ( image.geometry->uses_mask_shader() )
+		if ( image.geometry->uses_mask_shader() && !image.skip_mask )
 		{
 			push_mask_uniforms( command_buffer, *image.geometry,
 				blend_mode == FeBlend::Overlay ? 2.f :

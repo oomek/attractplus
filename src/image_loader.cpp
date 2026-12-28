@@ -127,6 +127,30 @@ void main()
 		if ( !pipeline ) FeLog() << "SDL: image premultiply pipeline failed: " << SDL_GetError() << std::endl;
 		return pipeline;
 	}
+	FeImageTexture::SampleCoverage classify_center_sample( const unsigned char *pixels, int width, int height )
+	{
+		if ( !pixels || width <= 0 || height <= 0 )
+			return FeImageTexture::SampleUnknown;
+
+		int x = (width-1)/2, y = (height-1)/2;
+		bool transparent = true;
+		bool white = true;
+		// Check every possible contributor to a bilinear sample.
+		for ( int yy = 0; yy < 2; yy++ )
+			for ( int xx = 0; xx < 2; xx++ )
+			{
+				std::size_t offset = ( static_cast<std::size_t>( std::clamp( y+yy, 0, height-1 ) ) * width
+					+ std::clamp( x+xx, 0, width-1 ) ) * 4;
+				const unsigned char *pixel = pixels + offset;
+				transparent &= pixel[3] == 0;
+				white &= pixel[0] == 255 && pixel[1] == 255 && pixel[2] == 255 && pixel[3] == 255;
+			}
+
+		if ( transparent ) return FeImageTexture::SampleTransparent;
+		if ( white ) return FeImageTexture::SampleOpaqueWhite;
+		return FeImageTexture::SampleMixed;
+	}
+
 	void mask_pixels( unsigned char *pixels, std::size_t count )
 	{
 		unsigned char color[4];
@@ -477,6 +501,11 @@ private:
 			width /= 4;
 			height /= 3;
 		}
+		// Classify the actual uploaded pixels on the artwork upload worker.
+		// Conversions inherit coverage from their source texture.
+		if ( !job.video && !job.cube_map )
+			texture.center_coverage = job.source ? job.source->center_coverage
+				: classify_center_sample( job.pixels.get(), width, height );
 		info.type = job.cube_map ? SDL_GPU_TEXTURETYPE_CUBE : SDL_GPU_TEXTURETYPE_2D;
 		info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 		info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
@@ -1145,6 +1174,16 @@ bool FeImageLoaderEntry::copy_pixels( std::vector<unsigned char> &output ) const
 	if ( m_masked ) mask_pixels( data.get(), static_cast<std::size_t>( width ) * height );
 	output.assign( data.get(), data.get() + static_cast<std::size_t>( width ) * height * 4 );
 	return true;
+}
+
+FeImageTexture::SampleCoverage FeImageTexture::get_sample_coverage( int x, int y, int width, int height ) const
+{
+	// Coverage and texture metadata are published together by the upload worker.
+	if ( status.load( std::memory_order_acquire ) != Ready || width <= 0 || height <= 0
+		|| static_cast<unsigned int>( width ) != info.width || static_cast<unsigned int>( height ) != info.height
+		|| x != (width-1)/2 || y != (height-1)/2 )
+		return SampleUnknown;
+	return center_coverage;
 }
 
 size_t FeImageLoaderEntry::get_bytes()

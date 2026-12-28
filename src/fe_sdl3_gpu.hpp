@@ -173,6 +173,7 @@ private:
 		Uint32 pbr_instance_first;
 		Uint32 pbr_instance_count;
 		bool pbr_instance_head;
+		bool skip_mask = false;
 	};
 
 	struct PbrInstanceEntry
