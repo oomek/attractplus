@@ -78,6 +78,7 @@ Global Filter;Globaler Filter
 Group Clones;Gruppenklone
 Hide Game Title Brackets;Spieltitel-Klammern ausblenden
 Format Game Title;Spieltitel formatieren
+Frame Queue Size;Frame-Warteschlangengröße
 Hide Console;Konsole ausblenden
 Cache Size;Cache-Größe
 Insert Command Shortcut;füge eine Kommandoverknüpfung ein
@@ -512,6 +513,7 @@ _help_misc_custom_overlay;Layouts die Anpassung des Overlays für die Menüs „
 _help_misc_exit_command;Befehl der ausgeführt wird, wenn Beenden (Bestätigen) gewählt wird [z.B. "sudo shutdown"]
 _help_misc_exit_message;Alternative Abschiedsnachricht beim Beenden des Programms [z.B. "Erstmal"]
 _help_misc_filter_wrap_mode;Definiere was passieren soll wenn die "Nächster Filter" oder "Vorheriger Filter" Aktionen das Ende Filterliste erreichen
+_help_misc_frame_queue_size;Maximale Anzahl gepufferter Frames. Höhere Werte können die Leistung verbessern, aber die Eingabelatenz erhöhen.
 _help_misc_group_clones;Gruppieren Sie alle Klone eines Spiels unter einem einzigen Listeneintrag
 _help_misc_hide_brackets;Verberge bei der Anzeige der Spieletitel den Text in Klammern
 _help_misc_prefix_modes;Verschiebt „The“ und „Vs.“ Präfixe am Ende des Spieltitels

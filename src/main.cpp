@@ -333,6 +333,7 @@ int main(int argc, char *argv[])
 			//
 			int old_mode = feSettings.get_window_mode();
 			int old_aa = feSettings.get_antialiasing();
+			int old_queue_size = feSettings.get_frame_queue_size();
 			int old_multimon = feSettings.get_multimon();
 
 			if ( feOverlay.config_dialog( -1, FeInputMap::Configure ) )
@@ -345,6 +346,7 @@ int main(int argc, char *argv[])
 				// Recreate window if the window mode changed
 				if (( feSettings.get_window_mode() != old_mode )
 					|| ( feSettings.get_antialiasing() != old_aa )
+					|| ( feSettings.get_frame_queue_size() != old_queue_size )
 					|| ( feSettings.get_multimon() != old_multimon ))
 				{
 					window.on_exit();
@@ -745,6 +747,7 @@ int main(int argc, char *argv[])
 				{
 					int old_mode = feSettings.get_window_mode();
 					int old_aa = feSettings.get_antialiasing();
+					int old_queue_size = feSettings.get_frame_queue_size();
 					int old_multimon = feSettings.get_multimon();
 
 					feSettings.load();
@@ -756,6 +759,7 @@ int main(int argc, char *argv[])
 					// Recreate window if the window mode changed
 					if (( feSettings.get_window_mode() != old_mode )
 						|| ( feSettings.get_antialiasing() != old_aa )
+						|| ( feSettings.get_frame_queue_size() != old_queue_size )
 						|| ( feSettings.get_multimon() != old_multimon ))
 					{
 						window.on_exit();

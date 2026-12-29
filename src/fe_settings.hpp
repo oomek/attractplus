@@ -157,6 +157,7 @@ public:
 		ScreenRotation,
 		AntiAliasing,
 		Anisotropic,
+		FrameQueueSize,
 		FilterWrapMode,
 		LayoutPreview,
 		CustomOverlay,
@@ -299,6 +300,7 @@ private:
 	RotationState m_screen_rotation;
 	int m_antialiasing;
 	int m_anisotropic;
+	int m_frame_queue_size;
 	bool m_loaded_game_extras;
 	enum FePresentState m_present_state;
 	int m_ui_font_size;
@@ -575,6 +577,7 @@ public:
 	RotationState get_screen_rotation() const;
 	int get_antialiasing() const;
 	int get_anisotropic() const;
+	int get_frame_queue_size() const;
 	FilterWrapModeType get_filter_wrap_mode() const;
 	StartupModeType get_startup_mode() const;
 	SortDisplaysType get_sort_displays() const;

@@ -78,6 +78,7 @@ Global Filter;Filtro Global
 Group Clones;Agrupar Clones
 Hide Game Title Brackets;Ocultar corchetes del título del juego
 Format Game Title;Formato del título del juego
+Frame Queue Size;Tamaño de la cola de fotogramas
 Hide Console;Ocultar consola
 Cache Size;Tamaño de la caché
 Insert Command Shortcut;Insertar acceso directo a comandos
@@ -512,6 +513,7 @@ _help_misc_custom_overlay;Permitir que las plantillas personalicen la superposic
 _help_misc_exit_command;Comando seleccionado cuando Salir (con confirmación) es seleccionado [por ej. "sudo shutdown"]
 _help_misc_exit_message;Mensaje alternativo para salir de la interfaz [ej. "Apagar sistema"].
 _help_misc_filter_wrap_mode;Configura que pasa cuando el "Siguiente filtro" o "Filtro previo" alcanza el final del conjunto de filtros
+_help_misc_frame_queue_size;Número máximo de fotogramas en cola. Los valores más altos pueden mejorar el rendimiento, pero aumentar la latencia de entrada.
 _help_misc_group_clones;Agrupa todos los clones de un juego en una sola entrada de lista.
 _help_misc_hide_brackets;Esconde el texto en paréntesis cuando se muestran los títulos de los juegos
 _help_misc_prefix_modes;Mueve "The" y "Vs." Prefijos al final del título del juego

@@ -78,6 +78,7 @@ Global Filter;Filtre global
 Group Clones;Grouper les clones
 Hide Game Title Brackets;Masquer les parenthèses du titre du jeu
 Format Game Title;Format du titre du jeu
+Frame Queue Size;Taille de la file d’images
 Hide Console;Masquer la console
 Cache Size;Taille du cache
 Insert Command Shortcut;Insérer un raccourci de commande
@@ -512,6 +513,7 @@ _help_misc_custom_overlay;Autoriser les configurations à personnaliser l'interf
 _help_misc_exit_command;Commande à exécuter en quittant (Confirmer) [exemple "sudo shutdown"]
 _help_misc_exit_message;Message alternatif pour quitter l'interface [ex.: «Arrêter le système»].
 _help_misc_filter_wrap_mode;Définit l'action a mener lorsque "Filtre suivant" ou "Filtre précédent" arrivent à une  extrémité de la liste de filtre.
+_help_misc_frame_queue_size;Nombre maximal d’images en attente. Des valeurs plus élevées peuvent améliorer les performances, mais augmenter la latence de saisie.
 _help_misc_group_clones;Regrouper tous les clones d'un jeu sous une seule entrée de liste.
 _help_misc_hide_brackets;Cacher le texte entre crochets lors de l'affichage du titre du jeu
 _help_misc_prefix_modes;Déplacer «The» et «Vs». Préfixe à la fin du titre du jeu

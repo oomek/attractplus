@@ -67,6 +67,8 @@ public:
 	const FrameStats &get_frame_stats() const;
 	bool is_available() const;
 	bool uses_present_wait();
+	bool set_frame_queue_size( int size );
+	int get_frame_queue_size() const { return m_frame_queue_size; }
 	bool prepare_shader( const FeShader *, bool mask=false, int blend_mode=FeBlend::Alpha );
 	bool should_present() const;
 	bool has_submitted_frame() const;
@@ -506,6 +508,7 @@ private:
 	SDL_GPUGraphicsPipeline *m_mipmap_pipeline = nullptr;
 	bool m_present_wait = false;
 	bool m_gpu_fence_pacing = false;
+	int m_frame_queue_size = 1;
 	SDL_GPUCommandBuffer *m_present_command_buffer = nullptr;
 	SDL_GPUTexture *m_swapchain_texture = nullptr;
 	Uint32 m_swapchain_width = 0;

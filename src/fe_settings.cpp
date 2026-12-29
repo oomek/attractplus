@@ -417,6 +417,7 @@ FeSettings::FeSettings( const std::string &config_path ):
 	m_screen_rotation( RotateNone ),
 	m_antialiasing( 0 ),
 	m_anisotropic( 0 ),
+	m_frame_queue_size( 1 ),
 	m_loaded_game_extras( false ),
 	m_present_state( Layout_Showing ),
 	m_ui_font_size( 0 ),
@@ -454,6 +455,7 @@ void FeSettings::clear()
 
 void FeSettings::load()
 {
+	m_frame_queue_size = 1;
 	set_info( CacheMBytes, as_str( m_cache_mbytes ) );
 	m_cache_mbytes_configured = false;
 	clear();
@@ -594,6 +596,7 @@ const char *FeSettings::configSettingStrings[] =
 	"screen_rotation",
 	"anti_aliasing",
 	"anisotropic",
+	"frame_queue_size",
 	"filter_wrap_mode",
 	"layout_preview",
 	"custom_overlay",
@@ -3514,6 +3517,11 @@ int FeSettings::get_anisotropic() const
 	return m_anisotropic;
 }
 
+int FeSettings::get_frame_queue_size() const
+{
+	return m_frame_queue_size;
+}
+
 FeSettings::FilterWrapModeType FeSettings::get_filter_wrap_mode() const
 {
 	return m_filter_wrap_mode;
@@ -3596,6 +3604,8 @@ const std::string FeSettings::get_info( int index ) const
 		return as_str( m_antialiasing );
 	case Anisotropic:
 		return as_str( m_anisotropic );
+	case FrameQueueSize:
+		return as_str( m_frame_queue_size );
 	case FilterWrapMode:
 		return filterWrapTokens[ m_filter_wrap_mode ];
 	case SelectionMaxStep:
@@ -3860,6 +3870,10 @@ bool FeSettings::set_info( int index, const std::string &value )
 			break;
 
 		m_anisotropic = 0;
+		break;
+
+	case FrameQueueSize:
+		m_frame_queue_size = std::clamp( as_int( value ), 1, 3 );
 		break;
 
 	case FilterWrapMode:

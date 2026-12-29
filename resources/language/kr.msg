@@ -78,6 +78,7 @@ Global Filter;전역 필터 설정
 Group Clones;그룹 클론
 Hide Game Title Brackets;게임 제목 대괄호 숨기기
 Format Game Title;게임 제목 형식
+Frame Queue Size;프레임 큐 크기
 Hide Console;콘솔 숨기기
 Cache Size;캐시 크기
 Insert Command Shortcut;명령어 바로가기 추가
@@ -512,6 +513,7 @@ _help_misc_custom_overlay;레이아웃에서 디스플레이, 필터, 태그 및
 _help_misc_exit_command;확인 후 종료 명령으로 프로그램을 끌 때 실행할 외부 명령어 입니다. (예. "sudo shutdown")
 _help_misc_exit_message;프런트엔드를 종료하기 위한 대체 메시지 [예: "시스템 종료"]
 _help_misc_filter_wrap_mode;목록의 마지막 필터에서 '다음 필터' 키가 입력되었을 때 처리 방식을 결정합니다.
+_help_misc_frame_queue_size;큐에 대기할 수 있는 최대 프레임 수입니다. 값이 클수록 성능이 향상될 수 있지만 입력 지연이 늘어날 수 있습니다.
 _help_misc_group_clones;모든 게임 클론을 하나의 목록 항목으로 그룹화합니다.
 _help_misc_hide_brackets;게임 제목을 표시할 때에, 괄호로 둘러싸인 부분은 표시하지 않을 지 여부를 설정합니다
 _help_misc_prefix_modes;"The"와 "Vs."를 이동합니다. 게임 제목 끝에 접두사 추가

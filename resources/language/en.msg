@@ -78,6 +78,7 @@ Global Filter;Global Filter
 Group Clones;Group Clones
 Hide Game Title Brackets;Hide Game Title Brackets
 Format Game Title;Format Game Title
+Frame Queue Size;Frame Queue Size
 Hide Console;Hide Console
 Cache Size;Cache Size
 Insert Command Shortcut;Insert Command Shortcut
@@ -512,6 +513,7 @@ _help_misc_custom_overlay;Allow layouts to customise the overlay used for Displa
 _help_misc_exit_command;Command to execute when exiting the frontend [i.e. "sudo shutdown"]
 _help_misc_exit_message;Alternate message to exit the frontend [i.e. "Shut Down System"]
 _help_misc_filter_wrap_mode;Set what happens when the "Next Filter" or "Previous Filter" actions reach the end of the filter set
+_help_misc_frame_queue_size;Maximum number of queued frames. Larger values can improve performance but may increase input latency.
 _help_misc_group_clones;Group all clones of a game under one single list entry
 _help_misc_hide_brackets;Hide text in brackets when showing game titles
 _help_misc_prefix_modes;Move "The" and "Vs." prefixes to the end of the game title

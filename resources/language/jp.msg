@@ -78,6 +78,7 @@ Global Filter;グローバルフィルターの設定
 Group Clones;グループクローン
 Hide Game Title Brackets;ゲームタイトルの括弧を非表示にする
 Format Game Title;ゲームタイトルのフォーマット
+Frame Queue Size;フレームキューサイズ
 Hide Console;コンソールを非表示
 Cache Size;キャッシュサイズ
 Insert Command Shortcut;コマンドショートカットを挿入
@@ -512,6 +513,7 @@ _help_misc_custom_overlay;レイアウトで、表示、フィルター、タグ
 _help_misc_exit_command;終了 (Yes/No 確認) でプログラムを終了する時に実行する外部コマンドを設定します (例. "sudo shutdown")
 _help_misc_exit_message;フロントエンドを終了するための代替メッセージ (例： 「システムをシャットダウン」
 _help_misc_filter_wrap_mode;リストの最後のフィルターで"次のフィルター"が押された時, どのように反応するかを設定します.
+_help_misc_frame_queue_size;キューに保持する最大フレーム数。値を大きくすると性能が向上する場合がありますが、入力遅延が増えることがあります。
 _help_misc_group_clones;ゲームのクローンをすべて1つのリストエントリにグループ化します。
 _help_misc_hide_brackets;ゲームのタイトルを表示する時, ブラケットに囲まれた部分は隠すかを設定します
 _help_misc_prefix_modes;「The」と「Vs.」を移動しますゲームタイトルの末尾にプレフィックスを付けます

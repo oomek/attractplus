@@ -3912,7 +3912,7 @@ bool FeSdl3GpuContext::initialize( bool debug_mode, const char *driver_name )
 		FeLog() << "SDL: initialize: SDL_CreateGPUDevice failed" << std::endl;
 	else
 	{
-		// Keep only one rendered frame pending in every window mode.
+		// Default to the low-latency one-frame queue.
 		if ( !SDL_SetGPUAllowedFramesInFlight( m_device, 1 ) )
 		{
 			FeLog() << "SDL: initialize: SDL_SetGPUAllowedFramesInFlight failed: " << SDL_GetError() << std::endl;
@@ -3920,7 +3920,7 @@ bool FeSdl3GpuContext::initialize( bool debug_mode, const char *driver_name )
 			m_device = nullptr;
 			return false;
 		}
-		FeDebug() << "SDL: allowed frames in flight: 1" << std::endl;
+		FeDebug() << "SDL: frame queue size: 1" << std::endl;
 #ifdef SDL_PROP_GPU_DEVICE_VULKAN_PRESENT_WAIT_BOOLEAN
 		m_present_wait = SDL_GetBooleanProperty( SDL_GetGPUDeviceProperties( m_device ), SDL_PROP_GPU_DEVICE_VULKAN_PRESENT_WAIT_BOOLEAN, false );
 #endif
@@ -3935,6 +3935,26 @@ bool FeSdl3GpuContext::initialize( bool debug_mode, const char *driver_name )
 		FeDebug() << "SDL: " << stream.str() << std::endl;
 	}
 	return ( m_device != nullptr );
+}
+
+bool FeSdl3GpuContext::set_frame_queue_size( int size )
+{
+	size = std::clamp( size, 1, 3 );
+	if ( !m_device ) return false;
+	if ( size == m_frame_queue_size ) return true;
+
+	if ( !SDL_SetGPUAllowedFramesInFlight( m_device, size ) )
+	{
+		FeLog() << "SDL: failed to set frame queue size: " << SDL_GetError() << std::endl;
+		SDL_SetGPUAllowedFramesInFlight( m_device, m_frame_queue_size );
+		return false;
+	}
+
+	m_frame_queue_size = size;
+	const char *video_driver = SDL_GetCurrentVideoDriver();
+	m_gpu_fence_pacing = size == 1 && video_driver && SDL_strcmp( video_driver, "kmsdrm" ) == 0;
+	FeDebug() << "SDL: frame queue size: " << m_frame_queue_size << std::endl;
+	return true;
 }
 
 bool FeSdl3GpuContext::uses_present_wait()
@@ -4024,6 +4044,7 @@ void FeSdl3GpuContext::shutdown()
 	}
 	m_present_wait = false;
 	m_gpu_fence_pacing = false;
+	m_frame_queue_size = 1;
 
 	if ( m_sdl_ready && m_owns_sdl_video )
 	{

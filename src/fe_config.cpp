@@ -1813,6 +1813,9 @@ void FeMiscMenu::get_options( FeConfigContext &ctx )
 	std::string af_mode = value_at( af_modes, (int)std::max( log2( ctx.fe_settings.get_anisotropic() ), 0.0 ) );
 	ctx.add_opt( Opt::LIST, _( "Anisotropic Filtering" ), af_mode, _( "_help_misc_anisotropic_filtering" ) )->append_vlist( af_modes );
 
+	std::vector<std::string> queue_sizes = { "1", "2", "3" };
+	ctx.add_opt( Opt::LIST, _( "Frame Queue Size" ), ctx.fe_settings.get_info( FeSettings::FrameQueueSize ), _( "_help_misc_frame_queue_size" ) )->append_vlist( queue_sizes );
+
 	if ( fe_runtime_supports_multimon() )
 		ctx.add_opt( Opt::TOGGLE, _( "Multiple Monitors" ), ctx.fe_settings.get_multimon(), _( "_help_misc_multiple_monitors" ) );
 
@@ -1860,6 +1863,7 @@ bool FeMiscMenu::save( FeConfigContext &ctx )
 
 	ctx.fe_settings.set_info( FeSettings::AntiAliasing, FeSettings::antialiasingTokens[ ctx.opt_list[i++].get_vindex() ] );
 	ctx.fe_settings.set_info( FeSettings::Anisotropic, FeSettings::anisotropicTokens[ ctx.opt_list[i++].get_vindex() ] );
+	ctx.fe_settings.set_info( FeSettings::FrameQueueSize, ctx.opt_list[i++].get_value() );
 	if ( fe_runtime_supports_multimon() )
 		ctx.fe_settings.set_info( FeSettings::MultiMon, ctx.opt_list[i++].get_bool() );
 	ctx.fe_settings.set_info( FeSettings::ScreenRotation, FeSettings::screenRotationTokens[ ctx.opt_list[i++].get_vindex() ] );

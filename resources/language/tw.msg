@@ -78,6 +78,7 @@ Global Filter;全域過濾
 Group Clones;組克隆
 Hide Game Title Brackets;隱藏比賽標題括號
 Format Game Title;格式化遊戲標題
+Frame Queue Size;影格佇列大小
 Hide Console;隱藏控制台
 Cache Size;快取大小
 Insert Command Shortcut;插入命令捷徑
@@ -512,6 +513,7 @@ _help_misc_custom_overlay;允許佈局自訂用於顯示、篩選、標籤和退
 _help_misc_exit_command;設定當結束 Attract-Mode Plus 時所要執行的命令 [例: "sudo shutdown"]
 _help_misc_exit_message;設定當結束 Attract-Mode Plus 時所要顯示的訊息 [例: "關機"]
 _help_misc_filter_wrap_mode;設定當使用「下一個遊戲過濾」或「上一個遊戲過濾」切換至底時所要執行的動作
+_help_misc_frame_queue_size;設定允許排入佇列的最大影格數。較大的值可提升效能，但可能增加輸入延遲。
 _help_misc_group_clones;將同一遊戲的所有克隆版本分組到一個列表項目下
 _help_misc_hide_brackets;顯示遊戲標題時隱藏括號內容
 _help_misc_prefix_modes;移動“The”和“Vs”。遊戲標題末尾的前綴

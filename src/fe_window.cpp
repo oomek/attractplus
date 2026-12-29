@@ -1038,7 +1038,7 @@ void FeWindow::display()
 
 	// Complete presentation before sampling input for the next frame.
 #ifdef SDL_PLATFORM_WINDOWS
-	if ( ( used_sdl_gpu_present && !m_gpu_context.uses_present_wait() )
+	if ( ( used_sdl_gpu_present && m_gpu_context.get_frame_queue_size() == 1 && !m_gpu_context.uses_present_wait() )
 		|| ( !used_sdl_gpu_present && ( m_win_mode != FeSettings::Fullscreen ) ) )
 		DwmFlush();
 	check_for_sleep();
@@ -1141,6 +1141,11 @@ void FeWindow::initial_create()
 
 	if ( owns_sdl_window() )
 		m_gpu_context.release_window();
+
+	if ( !m_gpu_context.initialize() ) return;
+
+	if ( !m_gpu_context.set_frame_queue_size( m_fes.get_frame_queue_size() ) )
+		m_fes.set_info( FeSettings::FrameQueueSize, std::to_string( m_gpu_context.get_frame_queue_size() ) );
 
 	m_win_mode = m_fes.get_window_mode();
 	const bool use_sdl_owned_window = true;
