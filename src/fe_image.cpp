@@ -1956,9 +1956,10 @@ bool FeImage::build_stencil_plane( FeRenderImagePlane &result, FeRenderImagePlan
 		mask_plane.texture = mask.mask_texture;
 		if ( !m_mask.empty() && !mask_plane.texture.texture_id ) return false;
 		mask_plane.fill = m_letterbox ? m_letterbox_fill : 0;
+		bool padded = m_mask_padding.left > 0 || m_mask_padding.top > 0 || m_mask_padding.right > 0 || m_mask_padding.bottom > 0;
 		mask_plane.clip = !m_letterbox
-			? ( m_mask_padding.left > 0 || m_mask_padding.top > 0 || m_mask_padding.right > 0 || m_mask_padding.bottom > 0 ? 4 : 0 )
-			: ( mask_plane.fill == 0 && m_sprite.getPadding() != FloatEdges() ? 8 : 0 );
+			? ( padded ? 4 : 0 )
+			: ( mask_plane.fill == 0 && ( padded || m_sprite.getPadding() != FloatEdges() ) ? 8 : 0 );
 		mask_plane.empty = mask.mask_rect[2] <= 0.f || mask.mask_rect[3] <= 0.f;
 		if ( !mask_plane.empty )
 		{

@@ -386,6 +386,13 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		// evaluated in the same fragment as its dependent image.
 		std::string body;
 		if ( compositor ) body = R"(
+vec4 NAME_letterbox(vec4 image, float weight, float background_alpha)
+{
+	float image_alpha = image.a * weight;
+	float alpha = image_alpha + background_alpha * (1.0 - weight);
+	return vec4(image.rgb * (image_alpha / max(alpha, 1e-8)), alpha);
+}
+
 void main()
 {
 	vec2 pixel = gl_FragCoord.xy;
@@ -404,16 +411,18 @@ void main()
 	}
 	vec2 dx = dFdx(color_uv), dy = dFdy(color_uv);
 	vec2 local = (fast & 4) != 0 ? vec2(dot(NAME.planes[0].row0.xyz, p), dot(NAME.planes[0].row1.xyz, p)) : NAME_local(pixel, 0);
-	vec2 uv = (fast & 4) != 0 ? local : NAME_uv(local, 0);
-	int mode = premultiplied ? ((fast >> 5) & 7) : int(NAME.masks.z);
-	bool fill = ((mode & 1) != 0 && (uv.x < 0.0 || uv.x >= 1.0)) || ((mode & 2) != 0 && (uv.y < 0.0 || uv.y >= 1.0));
+	int mode = premultiplied ? ((fast >> 5) & 15) : int(NAME.masks.z);
+	bool letterbox = (mode & 3) != 0;
 	bool inside = all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)));
 	float rect_coverage = float(inside);
-	if (mode == 4)
+	float artwork_weight = 1.0;
+	if (mode != 0)
 	{
 		vec2 span = max(abs(dFdx(local)) + abs(dFdy(local)), vec2(1e-8));
 		vec2 edge = clamp(min(local, vec2(1.0) - local) / span + vec2(0.5), vec2(0.0), vec2(1.0));
-		rect_coverage = edge.x * edge.y;
+		// Filled axes blend artwork into black; unfilled axes share the outline coverage.
+		rect_coverage = ((mode & 1) != 0 ? 1.0 : edge.x) * ((mode & 2) != 0 ? 1.0 : edge.y);
+		artwork_weight = ((mode & 1) != 0 ? edge.x : 1.0) * ((mode & 2) != 0 ? edge.y : 1.0);
 		inside = rect_coverage > 0.0;
 	}
 	float mask = 0.0;
@@ -437,7 +446,7 @@ void main()
 			}
 		}
 	}
-	if (mode == 4) mask = min(mask, rect_coverage);
+	if (mode != 0) mask = min(mask, rect_coverage);
 	vec4 source_sample = premultiplied ? NAME_sample(REFERENCE_IMAGE, color_uv) : vec4(0.0);
 	// Direct cutouts require the complete, uncropped texture. Its native UVs
 	// therefore delimit the unexpanded frame, including perspective rotation.
@@ -451,7 +460,8 @@ void main()
 		out_color.a *= frame_coverage;
 		return;
 	}
-	vec4 artwork = fill ? vec4(0.0, 0.0, 0.0, 1.0) : inside ? (premultiplied ? source_sample : textureGrad(REFERENCE_IMAGE, color_uv, dx, dy)) : vec4(0.0);
+	vec4 artwork = inside && artwork_weight > 0.0 ? (premultiplied ? source_sample : textureGrad(REFERENCE_IMAGE, color_uv, dx, dy)) : vec4(0.0);
+	if (letterbox && inside) artwork = NAME_letterbox(artwork, artwork_weight, 1.0);
 	float coverage = clamp(mask * artwork.a, 0.0, 1.0);
 	float artwork_alpha = coverage * NAME.source_color.a;
 	ARTWORK_EVALUATION
@@ -535,7 +545,8 @@ void main()
 		replace_all( body, "ARTWORK_EVALUATION", compositor_name.empty()
 			? "artwork.rgb *= NAME.source_color.rgb;"
 			: "vec4 color = " + compositor_name + "_evaluate(color_uv, NAME.source_color);\n"
-			  "artwork = fill ? vec4(0.0, 0.0, 0.0, NAME.source_color.a) : inside ? color : vec4(0.0);\n"
+			  "artwork = inside ? color : vec4(0.0);\n"
+			  "if (letterbox && inside) artwork = NAME_letterbox(artwork, artwork_weight, NAME.source_color.a);\n"
 			  "artwork_alpha = min(coverage, mask * artwork.a);" );
 		replace_all( body, "NAME", name );
 		return result + body;
@@ -8702,7 +8713,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 					uniforms.plane_distance, coverage ) ) continue;
 			int flags = prepare_compositor_mapping( *frame.geometry, coverage );
 			if ( compositor_uses_premultiplied( *frame.geometry, *source.geometry ) )
-				flags |= 16 | ( ( static_cast<int>( coverage.masks[2] ) & 7 ) << 5 );
+				flags |= 16 | ( ( static_cast<int>( coverage.masks[2] ) & 15 ) << 5 );
 			compositor_shaders[i] = get_compositor_shader_entry( *frame.geometry, *source.geometry, flags );
 			if ( !compositor_shaders[i] ||
 				!compositor_samplers_ready( frame, source, *compositor_shaders[i] ) ) continue;
