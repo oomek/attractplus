@@ -2549,12 +2549,13 @@ bool FeSdl3GpuContext::sync_textures( const std::vector<FeRenderGeometry> *extra
 				{
 					auto *media = const_cast<FeMedia *>( static_cast<const FeMedia *>( texture_id ) );
 					unsigned int width = 0, height = 0;
-					auto pixels = media->pin_video_frame( width, height, texture_blocking );
+					auto transfer = media->pin_video_transfer( width, height );
+					auto pixels = transfer ? nullptr : media->pin_video_frame( width, height, texture_blocking );
 					// A busy producer or an unavailable first frame stays pending.
 					// It must not fall back to allocating/copying on the frontend.
-					if ( !pixels && ( !texture_blocking || media->get_video_frame_serial() != 0 ) ) return;
-					if ( pixels ) entry.image_texture = loader.prepare_video( std::move( pixels ), width, height,
-						texture_mipmap, texture_cube_map, content_version );
+					if ( !pixels && !transfer && ( !texture_blocking || media->get_video_frame_serial() != 0 ) ) return;
+					if ( pixels || transfer ) entry.image_texture = loader.prepare_video( std::move( pixels ), width, height,
+						texture_mipmap, texture_cube_map, content_version, std::move( transfer ) );
 				}
 				if ( entry.image_texture )
 				{
@@ -4803,9 +4804,10 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 		if ( !entry.image_texture )
 		{
 			unsigned int width = 0, height = 0;
-			auto pixels = media->pin_video_frame( width, height, blocking );
-			if ( pixels ) entry.image_texture = FeImageLoader::get_ref().prepare_video( std::move( pixels ), width, height,
-				entry.mipmapped, entry.cube_map, media->get_video_frame_serial() );
+			auto transfer = media->pin_video_transfer( width, height );
+			auto pixels = transfer ? nullptr : media->pin_video_frame( width, height, blocking );
+			if ( pixels || transfer ) entry.image_texture = FeImageLoader::get_ref().prepare_video( std::move( pixels ), width, height,
+				entry.mipmapped, entry.cube_map, media->get_video_frame_serial(), std::move( transfer ) );
 			else if ( !blocking || media->get_video_frame_serial() != 0 ) return false;
 		}
 		if ( entry.image_texture ) return use_image_texture( entry, blocking );
@@ -4962,6 +4964,17 @@ bool FeSdl3GpuContext::upload_texture( const void *texture_id, int texture_sourc
 	}
 	if ( !entry.gpu_texture )
 		return false;
+
+	if ( direct_media_upload )
+	{
+		unsigned int width = 0, height = 0;
+		auto transfer = media->pin_video_transfer( width, height );
+		if ( transfer && width == source_width && height == source_height && transfer->usable( m_device ) )
+			return transfer->record( m_device, [&]( SDL_GPUTransferBuffer *buffer )
+			{
+				return submit_texture_upload( entry, source_width, source_height, command_buffer, buffer );
+			} );
+	}
 
 	SDL_GPUTransferBufferCreateInfo transfer_info = {};
 	transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
@@ -5121,7 +5134,7 @@ bool FeSdl3GpuContext::flush_video_uploads()
 }
 
 bool FeSdl3GpuContext::submit_texture_upload( TextureEntry &entry, unsigned int source_width,
-	unsigned int source_height, SDL_GPUCommandBuffer *command_buffer )
+	unsigned int source_height, SDL_GPUCommandBuffer *command_buffer, SDL_GPUTransferBuffer *direct_transfer )
 {
 	const SDL_GPUTextureCreateInfo &texture_info = entry.texture_info;
 	const unsigned int upload_width = texture_info.width;
@@ -5145,10 +5158,10 @@ bool FeSdl3GpuContext::submit_texture_upload( TextureEntry &entry, unsigned int 
 		release_texture( entry );
 		return false;
 	}
-	entry.transfer_serial = m_texture_upload_serial + 1;
+	if ( !direct_transfer ) entry.transfer_serial = m_texture_upload_serial + 1;
 
 	SDL_GPUTextureTransferInfo source = {};
-	source.transfer_buffer = entry.transfer_buffer;
+	source.transfer_buffer = direct_transfer ? direct_transfer : entry.transfer_buffer;
 	source.offset = 0;
 	source.pixels_per_row = source_width;
 	source.rows_per_layer = source_height;

@@ -2,6 +2,7 @@
  *
  *  Attract-Mode frontend
  *  Copyright (C) 2013 Andrew Mickelson
+ *  Copyright (C) 2026 Radek Dutkiewicz
  *
  *  This file is part of Attract-Mode.
  *
@@ -36,6 +37,54 @@
 class FeMediaImp;
 class FeAudioImp;
 class FeVideoImp;
+struct SDL_GPUDevice;
+struct SDL_GPUTransferBuffer;
+
+// A converted frame owns its upload storage. Shared references prevent reuse
+// before a queued artwork upload has recorded its copy command.
+class FeVideoTransfer
+{
+	struct Storage;
+	struct State;
+	static State &state();
+
+	std::shared_ptr<Storage> m_storage;
+	explicit FeVideoTransfer( std::shared_ptr<Storage> storage );
+	int write_frame( const void *context, int (*convert)( const void *, unsigned char * ) );
+	bool record_frame( SDL_GPUDevice *device, const void *context,
+		bool (*record_copy)( const void *, SDL_GPUTransferBuffer * ) );
+
+public:
+	FeVideoTransfer( const FeVideoTransfer & ) = delete;
+	FeVideoTransfer &operator=( const FeVideoTransfer & ) = delete;
+	~FeVideoTransfer();
+
+	static void set_device( SDL_GPUDevice *device );
+	static std::shared_ptr<FeVideoTransfer> create( std::size_t size );
+	std::size_t size() const;
+	bool usable( SDL_GPUDevice *device );
+	bool copy_to( void *pixels, std::size_t size );
+	std::shared_ptr<const unsigned char> snapshot();
+
+	// Non-owning callbacks avoid an allocation on either the decoder or renderer.
+	template <typename Convert>
+	int write( const Convert &convert )
+	{
+		return write_frame( std::addressof( convert ), []( const void *context, unsigned char *pixels )
+		{
+			return (*static_cast<const Convert *>( context ))( pixels );
+		} );
+	}
+
+	template <typename Record>
+	bool record( SDL_GPUDevice *device, const Record &record_copy )
+	{
+		return record_frame( device, std::addressof( record_copy ), []( const void *context, SDL_GPUTransferBuffer *buffer )
+		{
+			return (*static_cast<const Record *>( context ))( buffer );
+		} );
+	}
+};
 
 class FeMedia
 {
@@ -84,6 +133,7 @@ public:
 	bool copy_video_frame_rgba( std::vector<unsigned char> &pixels, unsigned int &width, unsigned int &height );
 	bool copy_video_frame_rgba_to( void *pixels, std::size_t pixel_count, unsigned int &width, unsigned int &height );
 	std::shared_ptr<const unsigned char> pin_video_frame( unsigned int &width, unsigned int &height, bool blocking=false );
+	std::shared_ptr<FeVideoTransfer> pin_video_transfer( unsigned int &width, unsigned int &height );
 	void clear_video_frame();
 	unsigned long long get_video_frame_serial() const;
 

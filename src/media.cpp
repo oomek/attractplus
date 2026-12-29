@@ -2,6 +2,7 @@
  *
  *  Attract-Mode frontend
  *  Copyright (C) 2013 Andrew Mickelson
+ *  Copyright (C) 2026 Radek Dutkiewicz
  *
  *  This file is part of Attract-Mode.
  *
@@ -21,7 +22,6 @@
  */
 
 #include "media.hpp"
-#include "media_yuv444.hpp"
 #include "zip.hpp"
 #include "fe_base.hpp"
 #include "fe_file.hpp"
@@ -61,6 +61,8 @@ extern "C"
 #include <utility>
 #include <future>
 #include <map>
+#include <shared_mutex>
+#include <unordered_set>
 
 #if ( LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT( 59, 0, 100 ))
 typedef const AVCodec FeAVCodec;
@@ -76,6 +78,281 @@ typedef AVCodec FeAVCodec;
 
 #define HAVE_CH_LAYOUT ( LIBAVUTIL_VERSION_INT >= AV_VERSION_INT( 57, 28, 100 ))
 #define HAVE_DURATION ( LIBAVUTIL_VERSION_INT >= AV_VERSION_INT( 58, 2, 100 ))
+
+#if defined( __aarch64__ ) && defined( __ARM_NEON )
+#include <arm_neon.h>
+
+// Native-resolution, 8-bit, limited-range BT.601 to RGBA.
+// Use 13-bit fixed-point coefficients, preserving all three full-size planes.
+static inline void fe_yuv444_to_rgba_neon( const std::uint8_t *const data[3],
+	const int strides[3], std::uint8_t *dst, int width, int height )
+{
+	constexpr int y_coeff = 9539;
+	constexpr int vr_coeff = 13075;
+	constexpr int ug_coeff = -3209;
+	constexpr int vg_coeff = -6660;
+	constexpr int ub_coeff = 16525;
+	const int16x8_t y_offset = vdupq_n_s16( 16 );
+	const int16x8_t uv_offset = vdupq_n_s16( 128 );
+	const uint8x8_t alpha = vdup_n_u8( 255 );
+	for ( int row=0; row<height; row++ )
+	{
+		const std::uint8_t *y = data[0] + static_cast<std::ptrdiff_t>( row ) * strides[0];
+		const std::uint8_t *u = data[1] + static_cast<std::ptrdiff_t>( row ) * strides[1];
+		const std::uint8_t *v = data[2] + static_cast<std::ptrdiff_t>( row ) * strides[2];
+		int x = 0;
+		for ( ; x + 8 <= width; x+=8 )
+		{
+			int16x8_t yy = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vld1_u8( y+x ) ) ), y_offset );
+			int16x8_t uu = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vld1_u8( u+x ) ) ), uv_offset );
+			int16x8_t vv = vsubq_s16( vreinterpretq_s16_u16( vmovl_u8( vld1_u8( v+x ) ) ), uv_offset );
+			int32x4_t lo = vmull_n_s16( vget_low_s16( yy ), y_coeff );
+			int32x4_t hi = vmull_high_n_s16( yy, y_coeff );
+			int16x8_t red = vcombine_s16(
+				vqrshrn_n_s32( vmlal_n_s16( lo, vget_low_s16( vv ), vr_coeff ), 13 ),
+				vqrshrn_n_s32( vmlal_high_n_s16( hi, vv, vr_coeff ), 13 ) );
+			int16x8_t green = vcombine_s16(
+				vqrshrn_n_s32( vmlal_n_s16( vmlal_n_s16( lo, vget_low_s16( uu ), ug_coeff ), vget_low_s16( vv ), vg_coeff ), 13 ),
+				vqrshrn_n_s32( vmlal_high_n_s16( vmlal_high_n_s16( hi, uu, ug_coeff ), vv, vg_coeff ), 13 ) );
+			int16x8_t blue = vcombine_s16(
+				vqrshrn_n_s32( vmlal_n_s16( lo, vget_low_s16( uu ), ub_coeff ), 13 ),
+				vqrshrn_n_s32( vmlal_high_n_s16( hi, uu, ub_coeff ), 13 ) );
+			uint8x8x4_t rgba = { vqmovun_s16( red ), vqmovun_s16( green ), vqmovun_s16( blue ), alpha };
+			vst4_u8( dst, rgba );
+			dst += 32;
+		}
+		// Handle the final 1-7 pixels without accessing row padding.
+		for ( ; x<width; x++ )
+		{
+			int yy = ( y[x] - 16 ) * y_coeff;
+			int uu = u[x] - 128;
+			int vv = v[x] - 128;
+			dst[0] = std::clamp( ( yy + vr_coeff * vv + 4096 ) >> 13, 0, 255 );
+			dst[1] = std::clamp( ( yy + ug_coeff * uu + vg_coeff * vv + 4096 ) >> 13, 0, 255 );
+			dst[2] = std::clamp( ( yy + ub_coeff * uu + 4096 ) >> 13, 0, 255 );
+			dst[3] = 255;
+			dst += 4;
+		}
+	}
+}
+#endif
+
+#if defined( __x86_64__ ) && ( defined( __GNUC__ ) || defined( __clang__ ) )
+#define FE_YUV444_AVX2
+#include <immintrin.h>
+
+// Match the NEON fixed-point conversion without requiring AVX2 for the application.
+__attribute__((target("avx2")))
+static inline void fe_yuv444_to_rgba_avx2( const std::uint8_t *const data[3],
+	const int strides[3], std::uint8_t *dst, int width, int height )
+{
+	const __m256i y_offset = _mm256_set1_epi16( 16 );
+	const __m256i uv_offset = _mm256_set1_epi16( 128 );
+	// Signed 16-bit coefficient pairs for the multiply-add instructions.
+	const __m256i yv_coeff = _mm256_set1_epi32( ( 13075 << 16 ) | 9539 );
+	const __m256i yu_coeff = _mm256_set1_epi32( ( 16525 << 16 ) | 9539 );
+	const __m256i uv_coeff = _mm256_set1_epi32( static_cast<int>( ( static_cast<std::uint32_t>( static_cast<std::uint16_t>( -6660 ) ) << 16 ) | static_cast<std::uint16_t>( -3209 ) ) );
+	const __m256i y_coeff = _mm256_set1_epi32( 9539 );
+	const __m256i rounding = _mm256_set1_epi32( 4096 );
+	const __m256i zero = _mm256_setzero_si256();
+	const __m256i alpha = _mm256_set1_epi16( 255 );
+	for ( int row=0; row<height; row++ )
+	{
+		const std::uint8_t *y = data[0] + static_cast<std::ptrdiff_t>( row ) * strides[0];
+		const std::uint8_t *u = data[1] + static_cast<std::ptrdiff_t>( row ) * strides[1];
+		const std::uint8_t *v = data[2] + static_cast<std::ptrdiff_t>( row ) * strides[2];
+		int x = 0;
+		for ( ; x + 16 <= width; x+=16 )
+		{
+			__m256i yy = _mm256_sub_epi16( _mm256_cvtepu8_epi16( _mm_loadu_si128( reinterpret_cast<const __m128i *>( y+x ) ) ), y_offset );
+			__m256i uu = _mm256_sub_epi16( _mm256_cvtepu8_epi16( _mm_loadu_si128( reinterpret_cast<const __m128i *>( u+x ) ) ), uv_offset );
+			__m256i vv = _mm256_sub_epi16( _mm256_cvtepu8_epi16( _mm_loadu_si128( reinterpret_cast<const __m128i *>( v+x ) ) ), uv_offset );
+			__m256i red_lo = _mm256_madd_epi16( _mm256_unpacklo_epi16( yy, vv ), yv_coeff );
+			__m256i red_hi = _mm256_madd_epi16( _mm256_unpackhi_epi16( yy, vv ), yv_coeff );
+			__m256i blue_lo = _mm256_madd_epi16( _mm256_unpacklo_epi16( yy, uu ), yu_coeff );
+			__m256i blue_hi = _mm256_madd_epi16( _mm256_unpackhi_epi16( yy, uu ), yu_coeff );
+			__m256i green_lo = _mm256_add_epi32( _mm256_madd_epi16( _mm256_unpacklo_epi16( yy, zero ), y_coeff ), _mm256_madd_epi16( _mm256_unpacklo_epi16( uu, vv ), uv_coeff ) );
+			__m256i green_hi = _mm256_add_epi32( _mm256_madd_epi16( _mm256_unpackhi_epi16( yy, zero ), y_coeff ), _mm256_madd_epi16( _mm256_unpackhi_epi16( uu, vv ), uv_coeff ) );
+			__m256i red = _mm256_packs_epi32( _mm256_srai_epi32( _mm256_add_epi32( red_lo, rounding ), 13 ), _mm256_srai_epi32( _mm256_add_epi32( red_hi, rounding ), 13 ) );
+			__m256i green = _mm256_packs_epi32( _mm256_srai_epi32( _mm256_add_epi32( green_lo, rounding ), 13 ), _mm256_srai_epi32( _mm256_add_epi32( green_hi, rounding ), 13 ) );
+			__m256i blue = _mm256_packs_epi32( _mm256_srai_epi32( _mm256_add_epi32( blue_lo, rounding ), 13 ), _mm256_srai_epi32( _mm256_add_epi32( blue_hi, rounding ), 13 ) );
+			// Saturate to bytes, interleave RGBA and restore sequential pixel order.
+			__m256i rg = _mm256_packus_epi16( red, green );
+			__m256i ba = _mm256_packus_epi16( blue, alpha );
+			rg = _mm256_unpacklo_epi8( rg, _mm256_srli_si256( rg, 8 ) );
+			ba = _mm256_unpacklo_epi8( ba, _mm256_srli_si256( ba, 8 ) );
+			__m256i rgba_lo = _mm256_unpacklo_epi16( rg, ba );
+			__m256i rgba_hi = _mm256_unpackhi_epi16( rg, ba );
+			_mm256_storeu_si256( reinterpret_cast<__m256i *>( dst ), _mm256_permute2x128_si256( rgba_lo, rgba_hi, 0x20 ) );
+			_mm256_storeu_si256( reinterpret_cast<__m256i *>( dst+32 ), _mm256_permute2x128_si256( rgba_lo, rgba_hi, 0x31 ) );
+			dst += 64;
+		}
+		// Handle the final 1-15 pixels without accessing row padding.
+		for ( ; x<width; x++ )
+		{
+			int yy = ( y[x] - 16 ) * 9539;
+			int uu = u[x] - 128;
+			int vv = v[x] - 128;
+			dst[0] = std::clamp( ( yy + 13075 * vv + 4096 ) >> 13, 0, 255 );
+			dst[1] = std::clamp( ( yy - 3209 * uu - 6660 * vv + 4096 ) >> 13, 0, 255 );
+			dst[2] = std::clamp( ( yy + 16525 * uu + 4096 ) >> 13, 0, 255 );
+			dst[3] = 255;
+			dst += 4;
+		}
+	}
+}
+#endif
+
+struct FeVideoTransfer::Storage
+{
+	SDL_GPUTransferBuffer *buffer;
+	const std::size_t size;
+	bool valid = false;
+	std::mutex mutex;
+	std::vector<unsigned char> backup;
+
+	Storage( SDL_GPUTransferBuffer *buffer, std::size_t size )
+		: buffer( buffer ), size( size ) {}
+};
+
+struct FeVideoTransfer::State
+{
+	std::shared_mutex lifetime;
+	std::mutex registry_mutex;
+	SDL_GPUDevice *device = nullptr;
+	std::unordered_set<std::shared_ptr<Storage>> buffers;
+};
+
+FeVideoTransfer::State &FeVideoTransfer::state()
+{
+	// Resource deleters may run during shutdown of the media worker pool.
+	static auto *s = new State;
+	return *s;
+}
+
+FeVideoTransfer::FeVideoTransfer( std::shared_ptr<Storage> storage )
+	: m_storage( std::move( storage ) ) {}
+
+FeVideoTransfer::~FeVideoTransfer()
+{
+	auto &s = state();
+	std::shared_lock<std::shared_mutex> life( s.lifetime );
+	std::lock_guard<std::mutex> registry( s.registry_mutex );
+	s.buffers.erase( m_storage );
+	if ( m_storage->buffer ) SDL_ReleaseGPUTransferBuffer( s.device, m_storage->buffer );
+}
+
+void FeVideoTransfer::set_device( SDL_GPUDevice *device )
+{
+	auto &s = state();
+	std::unique_lock<std::shared_mutex> life( s.lifetime );
+	if ( device == s.device ) return;
+	std::lock_guard<std::mutex> registry( s.registry_mutex );
+	for ( const auto &frame : s.buffers )
+	{
+		if ( !frame->buffer ) continue;
+		// Preserve paused/displayed frames across a renderer/device reset.
+		// This rare read is performed during device teardown, never per frame.
+		if ( frame->valid )
+		{
+			if ( void *p = SDL_MapGPUTransferBuffer( s.device, frame->buffer, false ) )
+			{
+				try
+				{
+					frame->backup.resize( frame->size );
+					std::memcpy( frame->backup.data(), p, frame->size );
+				}
+				catch ( const std::bad_alloc & ) {}
+				SDL_UnmapGPUTransferBuffer( s.device, frame->buffer );
+			}
+		}
+		SDL_ReleaseGPUTransferBuffer( s.device, frame->buffer );
+		frame->buffer = nullptr;
+	}
+	s.device = device;
+}
+
+std::shared_ptr<FeVideoTransfer> FeVideoTransfer::create( std::size_t size )
+{
+	auto &s = state();
+	std::shared_lock<std::shared_mutex> life( s.lifetime );
+	if ( !s.device || !size || size > std::numeric_limits<Uint32>::max() - 64 ) return {};
+	SDL_GPUTransferBufferCreateInfo info = {};
+	info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+	info.size = static_cast<Uint32>( size + 64 );
+	auto *buffer = SDL_CreateGPUTransferBuffer( s.device, &info );
+	if ( !buffer ) return {};
+	auto storage = std::make_shared<Storage>( buffer, size );
+	auto frame = std::shared_ptr<FeVideoTransfer>( new FeVideoTransfer( storage ) );
+	{
+		std::lock_guard<std::mutex> registry( s.registry_mutex );
+		s.buffers.insert( storage );
+	}
+	return frame;
+}
+
+std::size_t FeVideoTransfer::size() const
+{ return m_storage->size; }
+
+int FeVideoTransfer::write_frame( const void *context, int (*convert)( const void *, unsigned char * ) )
+{
+	auto &s = state();
+	std::shared_lock<std::shared_mutex> life( s.lifetime );
+	std::lock_guard<std::mutex> lock( m_storage->mutex );
+	if ( !m_storage->buffer ) return -1;
+	// SDL cycles storage still referenced by a submitted GPU copy.
+	auto *mapped = static_cast<unsigned char *>( SDL_MapGPUTransferBuffer( s.device, m_storage->buffer, true ) );
+	if ( !mapped ) return -1;
+	const int rows = convert( context, mapped );
+	SDL_UnmapGPUTransferBuffer( s.device, m_storage->buffer );
+	m_storage->valid = rows > 0;
+	return rows;
+}
+
+bool FeVideoTransfer::usable( SDL_GPUDevice *device )
+{
+	auto &s = state();
+	std::shared_lock<std::shared_mutex> life( s.lifetime );
+	std::lock_guard<std::mutex> lock( m_storage->mutex );
+	return s.device == device && m_storage->buffer && m_storage->valid;
+}
+
+bool FeVideoTransfer::record_frame( SDL_GPUDevice *device, const void *context,
+	bool (*record_copy)( const void *, SDL_GPUTransferBuffer * ) )
+{
+	auto &s = state();
+	std::shared_lock<std::shared_mutex> life( s.lifetime );
+	std::lock_guard<std::mutex> lock( m_storage->mutex );
+	if ( s.device != device || !m_storage->buffer || !m_storage->valid ) return false;
+	return record_copy( context, m_storage->buffer );
+}
+
+bool FeVideoTransfer::copy_to( void *pixels, std::size_t size )
+{
+	if ( !pixels || size < m_storage->size ) return false;
+	auto &s = state();
+	std::shared_lock<std::shared_mutex> life( s.lifetime );
+	std::lock_guard<std::mutex> lock( m_storage->mutex );
+	if ( !m_storage->buffer )
+	{
+		if ( m_storage->backup.size() != m_storage->size ) return false;
+		std::memcpy( pixels, m_storage->backup.data(), m_storage->size );
+		return true;
+	}
+	if ( !m_storage->valid ) return false;
+	void *mapped = SDL_MapGPUTransferBuffer( s.device, m_storage->buffer, false );
+	if ( !mapped ) return false;
+	std::memcpy( pixels, mapped, m_storage->size );
+	SDL_UnmapGPUTransferBuffer( s.device, m_storage->buffer );
+	return true;
+}
+
+std::shared_ptr<const unsigned char> FeVideoTransfer::snapshot()
+{
+	auto pixels = std::shared_ptr<unsigned char>( new unsigned char[m_storage->size], std::default_delete<unsigned char[]>() );
+	if ( !copy_to( pixels.get(), m_storage->size ) ) return {};
+	return pixels;
+}
 
 int fe_media_interrupt( void *opaque );
 
@@ -350,6 +627,7 @@ private:
 	struct Frame
 	{
 		std::shared_ptr<std::uint8_t> pixels;
+		std::shared_ptr<FeVideoTransfer> transfer;
 		FeTime time;
 	};
 
@@ -673,7 +951,14 @@ bool FeVideoImp::copy_rgba_frame( std::vector<unsigned char> &pixels, unsigned i
 	// writes free buffers, so a display copy never needs its queue lock.
 	if ( m_displayed_frame < 0 || !get_rgba_frame_dimensions( width, height ) )
 		return false;
-	const std::uint8_t *source = m_frames[m_displayed_frame].pixels.get();
+	const Frame &frame = m_frames[m_displayed_frame];
+	if ( frame.transfer )
+	{
+		pixels.resize( static_cast<std::size_t>( width ) * height * 4 );
+		return frame.transfer->copy_to( pixels.data(), pixels.size() );
+	}
+	const std::uint8_t *source = frame.pixels.get();
+	if ( !source ) return false;
 	pixels.assign( source, source + static_cast<std::size_t>( width ) * height * 4 );
 	return true;
 }
@@ -685,7 +970,10 @@ bool FeVideoImp::copy_rgba_frame_to( void *pixels, std::size_t pixel_count, unsi
 	const std::size_t size = static_cast<std::size_t>( width ) * height * 4;
 	if ( pixel_count < size )
 		return false;
-	std::memcpy( pixels, m_frames[m_displayed_frame].pixels.get(), size );
+	const Frame &frame = m_frames[m_displayed_frame];
+	if ( frame.transfer ) return frame.transfer->copy_to( pixels, pixel_count );
+	if ( !frame.pixels ) return false;
+	std::memcpy( pixels, frame.pixels.get(), size );
 	return true;
 }
 
@@ -792,15 +1080,18 @@ bool FeVideoImp::queue_frame()
 	if ( next_frame_time < m_parent->get_video_time() - half_frame_offset && frame_serial.load( std::memory_order_acquire ) != 0 )
 		return true;
 
-	bool use_neon = false;
-#if defined( __aarch64__ ) && defined( __ARM_NEON )
+	bool use_simd = false;
+#if ( defined( __aarch64__ ) && defined( __ARM_NEON ) ) || defined( FE_YUV444_AVX2 )
 	// Keep the existing converter for scaling, other pixel formats and colour spaces.
-	use_neon = frame->format == AV_PIX_FMT_YUV444P &&
+	use_simd = frame->format == AV_PIX_FMT_YUV444P &&
 		frame->width == disptex_width && frame->height == disptex_height &&
 		( frame->color_range == AVCOL_RANGE_UNSPECIFIED || frame->color_range == AVCOL_RANGE_MPEG ) &&
 		( frame->colorspace == AVCOL_SPC_UNSPECIFIED || frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG );
+#if defined( FE_YUV444_AVX2 )
+	use_simd = use_simd && SDL_HasAVX2();
 #endif
-	if ( !use_neon && ( !sws_ctx || source_width != frame->width || source_height != frame->height || source_format != frame->format ) )
+#endif
+	if ( !use_simd && ( !sws_ctx || source_width != frame->width || source_height != frame->height || source_format != frame->format ) )
 	{
 		int sws_flags = SWS_BILINEAR;
 		if ( ( frame->width & 0x7 ) || ( frame->height & 0x7 ) )
@@ -812,7 +1103,7 @@ bool FeVideoImp::queue_frame()
 		source_height = frame->height;
 		source_format = static_cast<AVPixelFormat>( frame->format );
 	}
-	if ( !use_neon && !sws_ctx )
+	if ( !use_simd && !sws_ctx )
 	{
 		FeLog() << "Error allocating video colour converter." << std::endl;
 		return false;
@@ -825,28 +1116,43 @@ bool FeVideoImp::queue_frame()
 		m_free_frames.pop_front();
 	}
 	Frame &output = m_frames[index];
-	if ( !output.pixels || output.pixels.use_count() != 1 )
-		output.pixels.reset( static_cast<std::uint8_t *>( av_malloc( static_cast<std::size_t>( disptex_width ) * disptex_height * 4 ) ), av_free );
-	if ( !output.pixels )
+	const std::size_t size = static_cast<std::size_t>( disptex_width ) * disptex_height * 4;
+	const auto convert = [&]( std::uint8_t *destination )
 	{
-		std::lock_guard<std::mutex> lock( m_image_mutex );
-		m_free_frames.push_back( index );
-		FeLog() << "Error allocating video frame." << std::endl;
-		return false;
-	}
-	std::uint8_t *buffers[4] = { output.pixels.get(), NULL, NULL, NULL };
-	int linesize[4] = { disptex_width * 4, 0, 0, 0 };
-	int rows;
-#if defined( __aarch64__ ) && defined( __ARM_NEON )
-	if ( use_neon )
-	{
-		const std::uint8_t *planes[3] = { frame->data[0], frame->data[1], frame->data[2] };
-		fe_yuv444_to_rgba_neon( planes, frame->linesize, buffers[0], disptex_width, disptex_height );
-		rows = disptex_height;
-	}
-	else
+		std::uint8_t *buffers[4] = { destination, NULL, NULL, NULL };
+		int linesize[4] = { disptex_width * 4, 0, 0, 0 };
+		int rows;
+#if ( defined( __aarch64__ ) && defined( __ARM_NEON ) ) || defined( FE_YUV444_AVX2 )
+		if ( use_simd )
+		{
+			const std::uint8_t *planes[3] = { frame->data[0], frame->data[1], frame->data[2] };
+#if defined( FE_YUV444_AVX2 )
+			fe_yuv444_to_rgba_avx2( planes, frame->linesize, buffers[0], disptex_width, disptex_height );
+#else
+			fe_yuv444_to_rgba_neon( planes, frame->linesize, buffers[0], disptex_width, disptex_height );
 #endif
-		rows = sws_scale( sws_ctx, frame->data, frame->linesize, 0, frame->height, buffers, linesize );
+			rows = disptex_height;
+		}
+		else
+#endif
+			rows = sws_scale( sws_ctx, frame->data, frame->linesize, 0, frame->height, buffers, linesize );
+		return rows;
+	};
+	int rows = -1;
+	if ( !output.transfer || output.transfer.use_count() != 1 || output.transfer->size() != size )
+		output.transfer = FeVideoTransfer::create( size );
+	if ( output.transfer )
+		rows = output.transfer->write( convert );
+	if ( rows == disptex_height )
+		output.pixels.reset();
+	else
+	{
+		output.transfer.reset();
+		if ( !output.pixels || output.pixels.use_count() != 1 )
+			output.pixels.reset( static_cast<std::uint8_t *>( av_malloc( size ) ), av_free );
+		if ( output.pixels )
+			rows = convert( output.pixels.get() );
+	}
 	{
 		std::lock_guard<std::mutex> lock( m_image_mutex );
 		if ( rows != disptex_height )
@@ -1758,6 +2064,13 @@ std::shared_ptr<const unsigned char> FeMedia::pin_video_frame( unsigned int &wid
 	else lock.try_lock();
 	if ( !lock.owns_lock() || m_video->m_displayed_frame < 0 || !m_video->get_rgba_frame_dimensions( width, height ) ) return {};
 	return m_video->m_frames[m_video->m_displayed_frame].pixels;
+}
+
+std::shared_ptr<FeVideoTransfer> FeMedia::pin_video_transfer( unsigned int &width, unsigned int &height )
+{
+	// Displayed storage is pinned until the next frontend tick.
+	if ( !m_video || m_video->m_displayed_frame < 0 || !m_video->get_rgba_frame_dimensions( width, height ) ) return {};
+	return m_video->m_frames[m_video->m_displayed_frame].transfer;
 }
 
 void FeMedia::clear_video_frame()

@@ -341,7 +341,7 @@ private:
 	bool use_image_texture( TextureEntry &entry, bool blocking );
 	bool upload_texture( const void *texture_id, int texture_source_type, TextureEntry &entry,
 		SDL_GPUCommandBuffer *command_buffer = nullptr, bool blocking=false, bool premultiplied=false );
-	bool submit_texture_upload( TextureEntry &entry, unsigned int source_width, unsigned int source_height, SDL_GPUCommandBuffer *command_buffer );
+	bool submit_texture_upload( TextureEntry &entry, unsigned int source_width, unsigned int source_height, SDL_GPUCommandBuffer *command_buffer, SDL_GPUTransferBuffer *direct_transfer = nullptr );
 	bool flush_video_uploads();
 	bool submit_texture_commands( SDL_GPUCommandBuffer *command_buffer );
 	void reset_media_texture( const FeMedia *media, TextureEntry &entry );

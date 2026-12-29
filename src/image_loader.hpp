@@ -40,6 +40,7 @@ class FeImageUploadThread;
 class FeImageLoaderImp;
 class FeImageMemory;
 class FeMedia;
+class FeVideoTransfer;
 
 struct FeImageTexture
 {
@@ -134,7 +135,8 @@ public:
 	std::shared_ptr<FeImageTexture> prepare_image( const std::shared_ptr<FeImageLoaderEntry> &, bool mipmap, bool cube_map,
 		bool blocking=false, bool premultiply=false );
 	std::shared_ptr<FeImageTexture> prepare_video( std::shared_ptr<const unsigned char> pixels,
-		unsigned int width, unsigned int height, bool mipmap, bool cube_map, unsigned long long version );
+		unsigned int width, unsigned int height, bool mipmap, bool cube_map, unsigned long long version,
+		std::shared_ptr<FeVideoTransfer> transfer = {} );
 	std::shared_ptr<FeImageLoaderEntry> mask_image( const std::shared_ptr<FeImageLoaderEntry> &, bool mipmap, bool premultiply );
 
 	// release *e. Caller must do this for any *e returned by load_image()

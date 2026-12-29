@@ -341,14 +341,16 @@ public:
 	}
 
 	std::shared_ptr<FeImageTexture> video( std::shared_ptr<const unsigned char> pixels,
-		unsigned int width, unsigned int height, bool mipmap, bool cube_map, unsigned long long version )
+		unsigned int width, unsigned int height, bool mipmap, bool cube_map, unsigned long long version,
+		std::shared_ptr<FeVideoTransfer> transfer )
 	{
 		std::lock_guard<std::recursive_mutex> lock( g_mutex );
-		if ( !m_run || !pixels ) return {};
+		if ( !m_run || ( !pixels && !transfer ) ) return {};
 		auto texture = make_texture( version );
 		Job job;
 		job.texture = texture;
 		job.pixels = std::move( pixels );
+		job.transfer = std::move( transfer );
 		job.width = width;
 		job.height = height;
 		job.mipmap = mipmap;
@@ -378,6 +380,7 @@ private:
 		SDL_GPUTextureTransferInfo source = {};
 		SDL_GPUTextureRegion target = {};
 		SDL_GPUTextureLocation from = {};
+		std::shared_ptr<FeVideoTransfer> transfer;
 	};
 	struct Job
 	{
@@ -386,6 +389,7 @@ private:
 		std::shared_ptr<FeImageTexture> texture;
 		std::shared_ptr<FeImageTexture> source;
 		std::shared_ptr<const unsigned char> pixels;
+		std::shared_ptr<FeVideoTransfer> transfer;
 		unsigned int width = 0, height = 0, row = 0, layer = 0;
 		bool mipmap = false, cube_map = false, video = false;
 		unsigned long long epoch = 0;
@@ -579,6 +583,25 @@ private:
 		const std::uint64_t pitch = ( static_cast<std::uint64_t>( info.width ) * 4 + 255 ) & ~std::uint64_t( 255 );
 		static const unsigned int columns[6] = { 2, 0, 1, 1, 1, 3 };
 		static const unsigned int lines[6] = { 1, 1, 0, 2, 1, 1 };
+		if ( job.transfer )
+		{
+			for ( ; job.layer < info.layer_count_or_depth; ++job.layer )
+			{
+				Region region;
+				region.transfer = job.transfer;
+				region.source.pixels_per_row = job.width;
+				region.source.rows_per_layer = job.height;
+				if ( job.cube_map )
+					region.source.offset = ( lines[job.layer] * info.height * job.width + columns[job.layer] * info.width ) * 4;
+				region.target.texture = texture.texture;
+				region.target.layer = job.layer;
+				region.target.w = info.width;
+				region.target.h = info.height;
+				region.target.d = 1;
+				regions.push_back( region );
+			}
+			return;
+		}
 		while ( job.layer < info.layer_count_or_depth && offset + pitch <= buffer_size )
 		{
 			const Uint32 rows = std::min<Uint32>( info.height - job.row, std::min<Uint32>( chunk_size, buffer_size - offset ) / pitch );
@@ -633,6 +656,21 @@ private:
 				to.layer = region.target.layer;
 				to.y = region.target.y;
 				SDL_CopyGPUTextureToTexture( copy, &region.from, &to, region.target.w, region.target.h, 1, false );
+			}
+			else if ( region.transfer )
+			{
+				if ( !region.transfer->record( m_device, [&]( SDL_GPUTransferBuffer *buffer )
+				{
+					auto source = region.source;
+					source.transfer_buffer = buffer;
+					SDL_UploadToGPUTexture( copy, &source, &region.target, false );
+					return true;
+				} ) )
+				{
+					SDL_EndGPUCopyPass( copy );
+					SDL_CancelGPUCommandBuffer( command );
+					return false;
+				}
 			}
 			else SDL_UploadToGPUTexture( copy, &region.source, &region.target, false );
 		}
@@ -748,12 +786,12 @@ private:
 					continue;
 				}
 			}
-			if ( !( job.pixels || job.source ) )
+			if ( !( job.pixels || job.source || job.transfer ) )
 			{
 				finish( job, false, false );
 				continue;
 			}
-			bool success = job.epoch == m_epoch && ( job.pixels || job.source ) && buffers[0].buffer && buffers[1].buffer;
+			bool success = job.epoch == m_epoch && ( job.pixels || job.source || job.transfer ) && buffers[0].buffer && buffers[1].buffer;
 			if ( success )
 			{
 				Buffer *available = nullptr;
@@ -781,7 +819,12 @@ private:
 				std::vector<Region> regions;
 				for ( ;; )
 				{
-					if ( job.epoch != m_epoch || !( job.pixels || job.source ) ) finish( job, false, false );
+					if ( job.transfer && !job.transfer->usable( m_device ) )
+					{
+						job.pixels = job.transfer->snapshot();
+						job.transfer.reset();
+					}
+					if ( job.epoch != m_epoch || !( job.pixels || job.source || job.transfer ) ) finish( job, false, false );
 					else if ( !( job.texture->texture || allocate( job ) ) || static_cast<std::uint64_t>( job.texture->info.width ) * 4 > chunk_size ) finish( job, false );
 					else
 					{
@@ -1247,6 +1290,7 @@ void FeImageLoader::set_gpu_device( SDL_GPUDevice *device )
 		m_imp->m_bg_loader.set_gpu( false );
 	}
 	if ( old ) old->stop();
+	FeVideoTransfer::set_device( device );
 	std::lock_guard<std::recursive_mutex> lock( g_mutex );
 	const auto limit = m_imp->m_cache->get_max_size();
 	delete m_imp->m_cache;
@@ -1298,10 +1342,11 @@ void FeImageLoader::image_loaded( const std::shared_ptr<FeImageLoaderEntry> &ima
 }
 
 std::shared_ptr<FeImageTexture> FeImageLoader::prepare_video( std::shared_ptr<const unsigned char> pixels,
-	unsigned int width, unsigned int height, bool mipmap, bool cube_map, unsigned long long version )
+	unsigned int width, unsigned int height, bool mipmap, bool cube_map, unsigned long long version,
+	std::shared_ptr<FeVideoTransfer> transfer )
 {
 	std::lock_guard<std::recursive_mutex> lock( g_mutex );
-	return m_imp->m_gpu ? m_imp->m_gpu->video( std::move( pixels ), width, height, mipmap, cube_map, version ) : nullptr;
+	return m_imp->m_gpu ? m_imp->m_gpu->video( std::move( pixels ), width, height, mipmap, cube_map, version, std::move( transfer ) ) : nullptr;
 }
 
 std::shared_ptr<FeImageLoaderEntry> FeImageLoader::mask_image( const std::shared_ptr<FeImageLoaderEntry> &image, bool mipmap, bool premultiply )
