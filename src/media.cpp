@@ -43,11 +43,6 @@ extern "C"
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 
-#define FE_HWACCEL ( LIBAVUTIL_VERSION_INT >= AV_VERSION_INT( 55, 78, 100 ))
-
-#if FE_HWACCEL
-#include <libavutil/hwcontext.h>
-#endif
 }
 
 #include <queue>
@@ -82,7 +77,6 @@ typedef AVCodec FeAVCodec;
 #define HAVE_CH_LAYOUT ( LIBAVUTIL_VERSION_INT >= AV_VERSION_INT( 57, 28, 100 ))
 #define HAVE_DURATION ( LIBAVUTIL_VERSION_INT >= AV_VERSION_INT( 58, 2, 100 ))
 
-void try_hw_accel( AVCodecContext *&codec_ctx, FeAVCodec *&dec );
 int fe_media_interrupt( void *opaque );
 
 namespace
@@ -237,14 +231,6 @@ namespace
 
 		return stream->attached_pic.size > 0;
 	}
-
-	std::string g_decoder;
-	std::mutex g_decoder_mutex;
-
-#if FE_HWACCEL
-	AVBufferRef *g_hw_device_ctx = NULL;
-	AVHWDeviceType g_hw_device_type = AV_HWDEVICE_TYPE_NONE;
-#endif
 }
 
 //
@@ -385,10 +371,6 @@ private:
 	int source_width = 0;
 	int source_height = 0;
 	AVPixelFormat source_format = AV_PIX_FMT_NONE;
-#if FE_HWACCEL
-	AVPixelFormat hwaccel_output_format;
-	bool hw_retrieve_data( AVFrame *f );
-#endif
 
 public:
 	int disptex_width;
@@ -636,9 +618,6 @@ FeVideoImp::FeVideoImp( FeMedia *parent )
 	start_time( 0 ),
 	frame_duration( fe_seconds( 1.0 / 30.0 ) ),
 	sws_ctx( NULL ),
-#if FE_HWACCEL
-	hwaccel_output_format( AV_PIX_FMT_NONE ),
-#endif
 	disptex_width( 0 ),
 	disptex_height( 0 ),
 	frame_serial( 0 )
@@ -655,73 +634,6 @@ FeVideoImp::~FeVideoImp()
 {
 	stop();
 }
-
-#if FE_HWACCEL
-
-enum AVPixelFormat hw_get_output_format( AVBufferRef *hw_frames_ctx )
-{
-	enum AVPixelFormat retval = AV_PIX_FMT_NONE;
-
-	enum AVPixelFormat *p=NULL;
-	int e = av_hwframe_transfer_get_formats(
-			hw_frames_ctx,
-			AV_HWFRAME_TRANSFER_DIRECTION_FROM,
-			&p, 0 );
-
-	if ( e < 0 )
-		FeLog() << "Error getting supported hardware formats." << std::endl;
-	else
-		retval = *p;
-
-	av_free( p );
-
-	return retval;
-}
-
-bool FeVideoImp::hw_retrieve_data( AVFrame *f )
-{
-	if ( f->format == AV_PIX_FMT_NONE )
-		return false;
-
-	if ( !( av_pix_fmt_desc_get( (AVPixelFormat)f->format )->flags & AV_PIX_FMT_FLAG_HWACCEL ))
-		return false;
-
-	AVFrame *sw_frame = av_frame_alloc();
-	if ( !sw_frame )
-	{
-		FeLog() << "Error allocating hardware video transfer frame." << std::endl;
-		return false;
-	}
-	if ( hwaccel_output_format == AV_PIX_FMT_NONE )
-	{
-		hwaccel_output_format = hw_get_output_format( codec_ctx->hw_frames_ctx );
-
-		FeDebug() << "HWAccel output pixel format: "
-			<< av_pix_fmt_desc_get( hwaccel_output_format )->name << std::endl;
-	}
-
-	sw_frame->format = hwaccel_output_format;
-
-	int err = av_hwframe_transfer_data( sw_frame, f, 0 );
-	if ( err < 0 )
-	{
-		FeLog() << "Error transferring hardware frame data." << std::endl;
-		av_frame_free( &sw_frame );
-		return false;
-	}
-
-	err = av_frame_copy_props( sw_frame, f );
-	if ( err < 0 )
-		FeLog() << "Error copying hardware frame properties." << std::endl;
-
-	av_frame_unref( f );
-	av_frame_move_ref( f, sw_frame );
-	av_frame_free( &sw_frame );
-
-	return true;
-}
-
-#endif
 
 void FeVideoImp::stop()
 {
@@ -880,11 +792,6 @@ bool FeVideoImp::queue_frame()
 	if ( next_frame_time < m_parent->get_video_time() - half_frame_offset && frame_serial.load( std::memory_order_acquire ) != 0 )
 		return true;
 
-#if FE_HWACCEL
-	hw_retrieve_data( frame );
-	if ( av_pix_fmt_desc_get( static_cast<AVPixelFormat>( frame->format ) )->flags & AV_PIX_FMT_FLAG_HWACCEL )
-		return false;
-#endif
 	bool use_neon = false;
 #if defined( __aarch64__ ) && defined( __ARM_NEON )
 	// Keep the existing converter for scaling, other pixel formats and colour spaces.
@@ -1352,7 +1259,6 @@ bool FeMedia::open( const std::string &archive,
 
 	if ( m_imp->m_type & Video )
 	{
-		std::string prev_dec_name;
 		int av_result( -1 );
 		int stream_id( -1 );
 		FeAVCodec *dec;
@@ -1401,44 +1307,12 @@ bool FeMedia::open( const std::string &archive,
 			// Note also: http://trac.ffmpeg.org/ticket/4404
 			codec_ctx->thread_count=1;
 
-			if ( dec )
-				prev_dec_name = std::string( dec->name );
-
-			try_hw_accel( codec_ctx, dec );
-
 			av_result = avcodec_open2( codec_ctx, dec, NULL );
 			if ( av_result < 0 )
 			{
-				if ( !prev_dec_name.empty() && ( get_current_decoder().compare( "mmal" ) == 0 ))
-				{
-					switch( dec->id )
-					{
-
-
-					case AV_CODEC_ID_VC1:
-					case AV_CODEC_ID_MPEG2VIDEO:
-					case AV_CODEC_ID_H264:
-					case AV_CODEC_ID_MPEG4:
-						FeLog() << "mmal video decoding (" << dec->name
-							<< ") not supported for file (trying software): "
-							<< FORMAT_CTX_URL << std::endl;
-
-						dec = avcodec_find_decoder_by_name( prev_dec_name.c_str() );
-
-						av_result = avcodec_open2( codec_ctx, dec, NULL );
-						break;
-
-					default:
-						break;
-					}
-				}
-
-				if ( av_result < 0 )
-				{
-					FeLog() << "Could not open video decoder for file: "
-							<< FORMAT_CTX_URL << std::endl;
-					avcodec_free_context( &codec_ctx );
-				}
+				FeLog() << "Could not open video decoder for file: "
+					<< FORMAT_CTX_URL << std::endl;
+				avcodec_free_context( &codec_ctx );
 			}
 
 			if ( av_result >=0 )
@@ -1942,163 +1816,6 @@ float FeMedia::get_aspect_ratio() const
 FeTime FeMedia::get_duration() const
 {
 	return m_imp->m_duration;
-}
-
-#if FE_HWACCEL
-//
-// A list of the 'HWDEVICE' ffmpeg hwaccels that we support
-//
-enum AVHWDeviceType fe_hw_accels[] =
-{
-#ifdef FE_HWACCEL_VAAPI
-	AV_HWDEVICE_TYPE_VAAPI,
-#endif
-#ifdef FE_HWACCEL_VDPAU
-	AV_HWDEVICE_TYPE_VDPAU,
-#endif
-
-#ifdef SDL_PLATFORM_WINDOWS
-	AV_HWDEVICE_TYPE_DXVA2,
- #if ( LIBAVUTIL_VERSION_INT >= AV_VERSION_INT( 56, 67, 100 ))
-	AV_HWDEVICE_TYPE_D3D11VA,
- #endif
-#endif
-
-#ifdef SDL_PLATFORM_MACOS
- #if ( LIBAVUTIL_VERSION_INT >= AV_VERSION_INT( 57, 63, 100 ))
-	AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
- #endif
-#endif
-
-	AV_HWDEVICE_TYPE_NONE
-};
-#endif
-
-void FeMedia::get_decoder_list( std::vector< std::string > &l )
-{
-	l.clear();
-
-	l.push_back( "software" );
-
-#if defined( USE_MMAL )
-	//
-	// Raspberry Pi specific - check for mmal
-	//
-	if ( avcodec_find_decoder_by_name( "mpeg4_mmal" ))
-		l.push_back( "mmal" );
-#endif
-
-#if FE_HWACCEL
-	for ( int i=0; fe_hw_accels[i] != AV_HWDEVICE_TYPE_NONE; i++ )
-	{
-		const char *name = av_hwdevice_get_type_name( fe_hw_accels[i] );
-		if ( name != NULL )
-			l.push_back( name );
-	}
-#endif
-}
-
-std::string FeMedia::get_current_decoder()
-{
-	std::lock_guard<std::mutex> lock( g_decoder_mutex );
-	return g_decoder;
-}
-
-void FeMedia::set_current_decoder( const std::string &l )
-{
-	std::lock_guard<std::mutex> lock( g_decoder_mutex );
-	g_decoder = l;
-
-#if FE_HWACCEL
-	if ( g_hw_device_ctx )
-	{
-		av_buffer_unref( &g_hw_device_ctx );
-		FeDebug() << "Closed hardware video decoder context: "
-			<< av_hwdevice_get_type_name( g_hw_device_type ) << std::endl;
-		g_hw_device_ctx = NULL;
-		g_hw_device_type = AV_HWDEVICE_TYPE_NONE;
-	}
-
-	if ( !l.empty() && ( l.compare( "software" ) != 0 ) && ( l.compare( "mmal" ) != 0 ))
-	{
-		for ( int i=0; fe_hw_accels[i] != AV_HWDEVICE_TYPE_NONE; i++ )
-		{
-			if ( l.compare( av_hwdevice_get_type_name( fe_hw_accels[i] )) != 0 )
-				continue;
-
-			int ret = av_hwdevice_ctx_create( &g_hw_device_ctx, fe_hw_accels[i], NULL, NULL, 0 );
-
-			if ( ret < 0 )
-			{
-				FeLog() << "Error creating hardware video decoder context: "
-					<< av_hwdevice_get_type_name( fe_hw_accels[i] ) << std::endl;
-				g_hw_device_ctx = NULL;
-				g_hw_device_type = AV_HWDEVICE_TYPE_NONE;
-				return;
-			}
-
-			g_hw_device_type = fe_hw_accels[i];
-
-			FeDebug() << "Created hardware video decoder context: "
-				<< av_hwdevice_get_type_name( fe_hw_accels[i] ) << std::endl;
-			break;
-		}
-	}
-#endif
-}
-
-
-//
-// Try to use a hardware accelerated decoder where readily available...
-//
-void try_hw_accel( AVCodecContext *&codec_ctx, FeAVCodec *&dec )
-{
-	std::lock_guard<std::mutex> lock( g_decoder_mutex );
-	if ( g_decoder.empty() || ( g_decoder.compare( "software" ) == 0 ))
-		return;
-
-#if defined( USE_MMAL )
-	if ( g_decoder.compare( "mmal" ) == 0 )
-	{
-		switch( dec->id )
-		{
-
-		case AV_CODEC_ID_MPEG4:
-			dec = avcodec_find_decoder_by_name( "mpeg4_mmal" );
-			return;
-
-
-		case AV_CODEC_ID_H264:
-			dec = avcodec_find_decoder_by_name( "h264_mmal" );
-			return;
-
-
-		case AV_CODEC_ID_MPEG2VIDEO:
-			dec = avcodec_find_decoder_by_name( "mpeg2_mmal" );
-			return;
-
-		case AV_CODEC_ID_VC1:
-			dec = avcodec_find_decoder_by_name( "vc1_mmal" );
-			return;
-
-		default:
-			break;
-		};
-
-		return;
-	}
-#endif
-
-#if FE_HWACCEL
-	if ( g_hw_device_ctx && g_hw_device_type != AV_HWDEVICE_TYPE_NONE )
-	{
-		if ( g_decoder.compare( av_hwdevice_get_type_name( g_hw_device_type )) == 0 )
-		{
-			codec_ctx->hw_device_ctx = av_buffer_ref( g_hw_device_ctx );
-			codec_ctx->hwaccel_flags = AV_HWACCEL_FLAG_IGNORE_LEVEL;
-		}
-	}
-#endif
 }
 
 FeAudioVisualiser* FeMedia::get_audio_visualiser() const

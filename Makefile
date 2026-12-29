@@ -23,9 +23,6 @@
 #
 # BUILD CONFIGURATION OPTIONS:
 #
-# Uncomment the next line to enable the use of MMAL video decoder
-#USE_MMAL=1
-#
 # By default, if FontConfig gets enabled we link against the system's expat
 # library (because FontConfig uses expat too).  If FontConfig is not used
 # then AM is statically linked to its own version of expat.
@@ -40,11 +37,6 @@
 # Uncomment the next line to build a console version of AM
 # instead (Windows only)
 #WINDOWS_CONSOLE=1
-#
-# Uncomment the next line(s) as appropriate to enable hardware video
-# decoding on Linux (req FFmpeg >= 3.4)
-#FE_HWACCEL_VAAPI=1
-#FE_HWACCEL_VDPAU=1
 #
 ###############################
 
@@ -454,22 +446,10 @@ else
  CFLAGS += -O$(OPTIMIZE) -DNDEBUG
 endif
 
-ifeq ($(USE_MMAL),1)
- FE_FLAGS += -DUSE_MMAL
-endif
-
 ifneq ($(FE_WINDOWS_COMPILE),1)
  ifneq ($(FE_MACOSX_COMPILE),1)
  LIBS += -lX11 -lXi -lXcursor -lXrandr
  endif
-endif
-
-ifeq ($(FE_HWACCEL_VAAPI),1)
- FE_FLAGS += -DFE_HWACCEL_VAAPI
-endif
-
-ifeq ($(FE_HWACCEL_VDPAU),1)
- FE_FLAGS += -DFE_HWACCEL_VDPAU
 endif
 
 ifeq ($(USE_LIBARCHIVE),1)
@@ -508,12 +488,6 @@ ifeq ($(STATIC),1)
  BUILD_OBJ_TAG := $(BUILD_OBJ_TAG)-static
 else
  BUILD_OBJ_TAG := $(BUILD_OBJ_TAG)-shared
-endif
-ifeq ($(FE_HWACCEL_VAAPI),1)
- BUILD_OBJ_TAG := $(BUILD_OBJ_TAG)-vaapi
-endif
-ifeq ($(FE_HWACCEL_VDPAU),1)
- BUILD_OBJ_TAG := $(BUILD_OBJ_TAG)-vdpau
 endif
 OBJ_DIR := $(ROOT_DIR)/$(OBJ_DIR_PREFIX)-$(BUILD_OBJ_TAG)
 endif

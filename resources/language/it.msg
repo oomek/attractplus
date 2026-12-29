@@ -129,7 +129,6 @@ Startup Mode;Modalità di avvio
 Target;Obbiettivo
 Title;Titolo
 Game Stats;Statistiche di gioco
-Video Decoder;Decoder video
 Resolution;Risoluzione
 Window Mode;Modalità finestra
 Added $1 Collection/Romlist entries;Aggiunte voci $1 Collection/Romlist
@@ -529,7 +528,6 @@ _help_misc_screen_rotation;Imposta la rotazione di base dello schermo
 _help_misc_startup_mode;Configura come si deve comportare Attract-Mode Plus quando viene eseguito
 _help_misc_track_usage;Configura se Attract-Mode Plus deve gestire le statistiche di utilizzo (tempo complessivo e numero di partite giocate per ciascun titolo)
 _help_misc_ui_color;Seleziona il colore da utilizzare nell'interfaccia utente di Attract-Mode Plus
-_help_misc_video_decoder;Configura il decoder da utilizzare per riprodurre i video (nel caso siano disponibili più decoder)
 _help_misc_resolution;Seleziona la risoluzione a schermo intero. Predefinito usa la modalità di visualizzazione del sistema.
 _help_misc_window_mode;Configura se il frontend deve lavorare a tutto schermo o essere eseguito in una finestra
 _help_plugin_command;Eseguibile associato a questo plugin

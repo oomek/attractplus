@@ -1832,11 +1832,6 @@ void FeMiscMenu::get_options( FeConfigContext &ctx )
 	ctx.add_opt( Opt::LIST, _( "Screen Rotation" ), rot_mode, _( "_help_misc_screen_rotation" ) )->append_vlist( rot_modes );
 
 	ctx.add_opt( Opt::EDIT, _( "Cache Size" ), ctx.fe_settings.get_info( FeSettings::CacheMBytes ), _( "_help_misc_cache_mbytes" ) );
-	std::vector<std::string> decoders;
-	std::string vid_dec = FeMedia::get_current_decoder();
-	FeMedia::get_decoder_list( decoders );
-	ctx.add_opt( Opt::LIST, _( "Video Decoder" ), vid_dec, _( "_help_misc_video_decoder" ) )->append_vlist( decoders );
-
 	ctx.add_opt( Opt::TOGGLE, _( "Menu Toggle" ), ctx.fe_settings.get_info_bool( FeSettings::QuickMenu ), _( "_help_misc_quick_menu" ) );
 	ctx.add_opt( Opt::TOGGLE, _( "Layout Preview" ), ctx.fe_settings.get_info_bool( FeSettings::LayoutPreview ), _( "_help_misc_layout_preview" ) );
 	ctx.add_opt( Opt::TOGGLE, _( "Power Saving" ), ctx.fe_settings.get_info_bool( FeSettings::PowerSaving ), _( "_help_misc_power_saving" ) );
@@ -1877,7 +1872,6 @@ bool FeMiscMenu::save( FeConfigContext &ctx )
 		ctx.fe_settings.set_info( FeSettings::MultiMon, ctx.opt_list[i++].get_bool() );
 	ctx.fe_settings.set_info( FeSettings::ScreenRotation, FeSettings::screenRotationTokens[ ctx.opt_list[i++].get_vindex() ] );
 	ctx.fe_settings.set_info( FeSettings::CacheMBytes, ctx.opt_list[i++].get_value() );
-	ctx.fe_settings.set_info( FeSettings::VideoDecoder, ctx.opt_list[i++].get_value() );
 	ctx.fe_settings.set_info( FeSettings::QuickMenu, ctx.opt_list[i++].get_bool() );
 	ctx.fe_settings.set_info( FeSettings::LayoutPreview, ctx.opt_list[i++].get_bool() );
 	ctx.fe_settings.set_info( FeSettings::PowerSaving, ctx.opt_list[i++].get_bool() );

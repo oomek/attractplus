@@ -129,7 +129,6 @@ Startup Mode;Startup Mode
 Target;Target
 Title;Title
 Game Stats;Game Stats
-Video Decoder;Video Decoder
 Resolution;Resolution
 Window Mode;Window Mode
 Added $1 Collection/Romlist entries;Added $1 Collection/Romlist entries
@@ -529,7 +528,6 @@ _help_misc_screen_rotation;Set the base rotation of the screen
 _help_misc_startup_mode;Set what should happen when Attract-Mode Plus first starts up
 _help_misc_track_usage;Configure whether Attract-Mode Plus should track usage (played time and play count for each game)
 _help_misc_ui_color;Select the colour to use in Attract-Mode Plus's user interface
-_help_misc_video_decoder;Configure the decoder to use for video playback (if multiple decoders are available)
 _help_misc_resolution;Select the fullscreen resolution. Default uses the system display mode.
 _help_misc_window_mode;Set whether Attract-Mode Plus fills the screen or runs in a window
 _help_plugin_command;The executable associated with this plugin

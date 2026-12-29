@@ -129,7 +129,6 @@ Startup Mode;Mode de démarrage
 Target;Cible
 Title;Titre
 Game Stats;Statistiques du jeu
-Video Decoder;Décodeur vidéo
 Resolution;Résolution
 Window Mode;Mode d'affichage
 Added $1 Collection/Romlist entries;Ajout d'entrées à la collection/liste des ROMs $1
@@ -529,7 +528,6 @@ _help_misc_screen_rotation;Définir la rotation de base de l'écran
 _help_misc_startup_mode;Définir l'action à effectuer au premier démarrage d'Attract-Mode Plus
 _help_misc_track_usage;Active les compteurs d'Attract-Mode Plus (Compteur de jeu et Temps de jeu)
 _help_misc_ui_color;Sélectionnez la couleur de l'interface utilisateur d'Attract-Mode Plus.
-_help_misc_video_decoder;Configure le décodeur à utiliser pour la lecture vidéo (si plusieurs décodeurs sont disponibles).
 _help_misc_resolution;Sélectionnez la résolution en plein écran. Par défaut, le mode d’affichage du système est utilisé.
 _help_misc_window_mode;Définit si Attract-Mode Plus rempli l'écran, fonctionne en mode plein écran ou si il s'exécute dans une fenêtre.
 _help_plugin_command;Exécutable associé à ce plugin

@@ -184,7 +184,6 @@ public:
 #ifdef SDL_PLATFORM_WINDOWS
 		HideConsole,
 #endif
-		VideoDecoder,
 		MenuPrompt, // 'Displays Menu' prompt
 		MenuLayout, // 'Displays Menu' layout
 		CacheMBytes,

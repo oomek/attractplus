@@ -46,7 +46,7 @@
 
 #include <SDL3/SDL_platform_defines.h>
 
-#include "media.hpp" // for FeMedia::is_supported_media(), get/set_current_decoder()
+#include "media.hpp" // for FeMedia::is_supported_media()
 
 #if defined(SDL_PLATFORM_WINDOWS)
 const char *FE_DEFAULT_CFG_PATH		= "./";
@@ -625,7 +625,6 @@ const char *FeSettings::configSettingStrings[] =
 #ifdef SDL_PLATFORM_WINDOWS
 	"hide_console",
 #endif
-	"video_decoder",
 	"menu_prompt",
 	"menu_layout",
 	"cache_mbytes",
@@ -3667,9 +3666,6 @@ const std::string FeSettings::get_info( int index ) const
 	case HideConsole:
 #endif
 		return ( get_info_bool( index ) ? FE_CFG_YES_STR : FE_CFG_NO_STR );
-	case VideoDecoder:
-		return FeMedia::get_current_decoder();
-
 	case MenuPrompt:
 		return m_menu_prompt;
 
@@ -3994,10 +3990,6 @@ bool FeSettings::set_info( int index, const std::string &value )
 		m_hide_console = config_str_to_bool( value );
 		break;
 #endif
-
-	case VideoDecoder:
-		FeMedia::set_current_decoder( value );
-		break;
 
 	case MenuLayout:
 		if ( m_menu_layout.compare( value ) != 0 )

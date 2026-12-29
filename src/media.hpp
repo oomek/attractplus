@@ -91,9 +91,6 @@ public:
 	FeTime get_duration() const;
 
 	static bool is_supported_media_file( const std::string &filename );
-	static void get_decoder_list( std::vector < std::string > &l );
-	static std::string get_current_decoder();
-	static void set_current_decoder( const std::string & );
 
 	float get_vu_mono();
 	float get_vu_left();
