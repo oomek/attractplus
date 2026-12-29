@@ -21,6 +21,7 @@
  */
 
 #include "media.hpp"
+#include "media_yuv444.hpp"
 #include "zip.hpp"
 #include "fe_base.hpp"
 #include "fe_file.hpp"
@@ -884,7 +885,15 @@ bool FeVideoImp::queue_frame()
 	if ( av_pix_fmt_desc_get( static_cast<AVPixelFormat>( frame->format ) )->flags & AV_PIX_FMT_FLAG_HWACCEL )
 		return false;
 #endif
-	if ( !sws_ctx || source_width != frame->width || source_height != frame->height || source_format != frame->format )
+	bool use_neon = false;
+#if defined( __aarch64__ ) && defined( __ARM_NEON )
+	// Keep the existing converter for scaling, other pixel formats and colour spaces.
+	use_neon = frame->format == AV_PIX_FMT_YUV444P &&
+		frame->width == disptex_width && frame->height == disptex_height &&
+		( frame->color_range == AVCOL_RANGE_UNSPECIFIED || frame->color_range == AVCOL_RANGE_MPEG ) &&
+		( frame->colorspace == AVCOL_SPC_UNSPECIFIED || frame->colorspace == AVCOL_SPC_SMPTE170M || frame->colorspace == AVCOL_SPC_BT470BG );
+#endif
+	if ( !use_neon && ( !sws_ctx || source_width != frame->width || source_height != frame->height || source_format != frame->format ) )
 	{
 		int sws_flags = SWS_BILINEAR;
 		if ( ( frame->width & 0x7 ) || ( frame->height & 0x7 ) )
@@ -896,7 +905,7 @@ bool FeVideoImp::queue_frame()
 		source_height = frame->height;
 		source_format = static_cast<AVPixelFormat>( frame->format );
 	}
-	if ( !sws_ctx )
+	if ( !use_neon && !sws_ctx )
 	{
 		FeLog() << "Error allocating video colour converter." << std::endl;
 		return false;
@@ -920,8 +929,17 @@ bool FeVideoImp::queue_frame()
 	}
 	std::uint8_t *buffers[4] = { output.pixels.get(), NULL, NULL, NULL };
 	int linesize[4] = { disptex_width * 4, 0, 0, 0 };
-	const int rows = sws_scale( sws_ctx, frame->data, frame->linesize,
-		0, frame->height, buffers, linesize );
+	int rows;
+#if defined( __aarch64__ ) && defined( __ARM_NEON )
+	if ( use_neon )
+	{
+		const std::uint8_t *planes[3] = { frame->data[0], frame->data[1], frame->data[2] };
+		fe_yuv444_to_rgba_neon( planes, frame->linesize, buffers[0], disptex_width, disptex_height );
+		rows = disptex_height;
+	}
+	else
+#endif
+		rows = sws_scale( sws_ctx, frame->data, frame->linesize, 0, frame->height, buffers, linesize );
 	{
 		std::lock_guard<std::mutex> lock( m_image_mutex );
 		if ( rows != disptex_height )
