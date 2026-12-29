@@ -405,9 +405,17 @@ void main()
 	vec2 dx = dFdx(color_uv), dy = dFdy(color_uv);
 	vec2 local = (fast & 4) != 0 ? vec2(dot(NAME.planes[0].row0.xyz, p), dot(NAME.planes[0].row1.xyz, p)) : NAME_local(pixel, 0);
 	vec2 uv = (fast & 4) != 0 ? local : NAME_uv(local, 0);
-	int mode = premultiplied ? ((fast >> 5) & 3) : int(NAME.masks.z);
+	int mode = premultiplied ? ((fast >> 5) & 7) : int(NAME.masks.z);
 	bool fill = ((mode & 1) != 0 && (uv.x < 0.0 || uv.x >= 1.0)) || ((mode & 2) != 0 && (uv.y < 0.0 || uv.y >= 1.0));
 	bool inside = all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)));
+	float rect_coverage = float(inside);
+	if (mode == 4)
+	{
+		vec2 span = max(abs(dFdx(local)) + abs(dFdy(local)), vec2(1e-8));
+		vec2 edge = clamp(min(local, vec2(1.0) - local) / span + vec2(0.5), vec2(0.0), vec2(1.0));
+		rect_coverage = edge.x * edge.y;
+		inside = rect_coverage > 0.0;
+	}
 	float mask = 0.0;
 	if ((fast & 2) != 0)
 	{
@@ -429,6 +437,7 @@ void main()
 			}
 		}
 	}
+	if (mode == 4) mask = min(mask, rect_coverage);
 	vec4 source_sample = premultiplied ? NAME_sample(REFERENCE_IMAGE, color_uv) : vec4(0.0);
 	// Direct cutouts require the complete, uncropped texture. Its native UVs
 	// therefore delimit the unexpanded frame, including perspective rotation.
@@ -8693,7 +8702,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 					uniforms.plane_distance, coverage ) ) continue;
 			int flags = prepare_compositor_mapping( *frame.geometry, coverage );
 			if ( compositor_uses_premultiplied( *frame.geometry, *source.geometry ) )
-				flags |= 16 | ( ( static_cast<int>( coverage.masks[2] ) & 3 ) << 5 );
+				flags |= 16 | ( ( static_cast<int>( coverage.masks[2] ) & 7 ) << 5 );
 			compositor_shaders[i] = get_compositor_shader_entry( *frame.geometry, *source.geometry, flags );
 			if ( !compositor_shaders[i] ||
 				!compositor_samplers_ready( frame, source, *compositor_shaders[i] ) ) continue;
