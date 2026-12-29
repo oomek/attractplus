@@ -2323,6 +2323,15 @@ void FeImage::scale()
 	m_fit_rect.position += snapped_pos - pos;
 	pos = snapped_pos;
 
+	// Apply the fitted offset in the rotated plane, rather than translating
+	// it in screen space after the X/Y rotations.
+	if ( get_rotation_x() != 0.f || get_rotation_y() != 0.f )
+	{
+		pos -= pos_rotation;
+		origin.x -= offset.x / scale.x;
+		origin.y -= offset.y / scale.y;
+	}
+
 	// Apply the transformations
 	m_sprite.setPosition( pos );
 	m_sprite.setRotation( m_rotation );

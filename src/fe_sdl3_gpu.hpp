@@ -386,7 +386,7 @@ private:
 	void release_builtin_shader( BuiltinShaderEntry &entry );
 	CustomShaderEntry *get_custom_shader_entry( const FeRenderGeometry &image, bool *pending = nullptr );
 	CustomShaderEntry *get_mask_shader_entry( const FeRenderGeometry &image );
-	CustomShaderEntry *get_compositor_shader_entry( const FeRenderGeometry &image, const FeRenderGeometry &source, int flags );
+	CustomShaderEntry *get_compositor_shader_entry( const FeRenderGeometry &image, const FeRenderGeometry &source, int flags, bool *pending );
 	bool compositor_samplers_ready( const PreparedImage &frame, const PreparedImage &source, const CustomShaderEntry &shader );
 	void prepare_pipelines( SDL_GPUTextureFormat );
 	CustomShaderEntry *get_builtin_blend_shader_entry( int blend_mode, const FeRenderGeometry &image );
@@ -449,7 +449,7 @@ private:
 		SDL_GPUSampleCount sample_count,
 		bool encode_pbr_output_srgb,
 		std::vector<SDL_GPUBuffer *> *temporary_pbr_buffers,
-		bool &drew_anything );
+		bool &drew_anything, bool *pending_compositor = nullptr );
 	bool render_geometry_batch(
 		SDL_GPURenderPass *render_pass,
 		SDL_GPUCommandBuffer *command_buffer,
@@ -466,7 +466,7 @@ private:
 		Uint32 *cached_vertex_buffer_size,
 		std::uint64_t *cached_vertex_signature,
 		std::vector<SDL_GPUBuffer *> *temporary_pbr_buffers,
-		bool &drew_anything );
+		bool &drew_anything, bool *pending_compositor = nullptr );
 	SDL_GPUGraphicsPipeline *create_pipeline( const SDL_GPUGraphicsPipelineCreateInfo &info );
 	SDL_GPUGraphicsPipeline *get_pipeline_variant( SDL_GPUGraphicsPipeline *pipeline,
 		SDL_GPUTextureFormat format, SDL_GPUSampleCount samples, bool flip_y=false );

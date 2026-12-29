@@ -428,20 +428,21 @@ void main()
 	float mask = 0.0;
 	if ((fast & 2) != 0)
 	{
-		vec4 value = premultiplied ? NAME_sample(REFERENCE_MASK, frag_texcoord0.xy) : textureLod(REFERENCE_MASK, frag_texcoord0.xy, 0.0);
+		vec4 value = NAME_sample(REFERENCE_MASK, frag_texcoord0.xy);
 		mask = clamp(dot(value.rgb, vec3(0.2126, 0.7152, 0.0722)) * value.a, 0.0, 1.0);
 	}
 	else if (NAME.masks.x == 0.0) mask = 1.0;
 	else if (NAME.masks.x > 0.0)
 	{
 		vec2 mask_local = NAME_local(pixel, 2);
+		vec2 mask_uv = NAME_uv(mask_local, 2);
+		vec2 mask_dx = dFdx(mask_uv), mask_dy = dFdy(mask_uv);
 		if (all(greaterThanEqual(mask_local, vec2(0.0))) && all(lessThan(mask_local, vec2(1.0))))
 		{
 			if (NAME.masks.x == 2.0) mask = 1.0;
 			else
 			{
-				vec2 mask_uv = NAME_uv(mask_local, 2);
-				vec4 value = textureLod(REFERENCE_MASK, mask_uv, 0.0);
+				vec4 value = textureGrad(REFERENCE_MASK, mask_uv, mask_dx, mask_dy);
 				mask = clamp(dot(value.rgb, vec3(0.2126, 0.7152, 0.0722)) * value.a, 0.0, 1.0);
 			}
 		}
@@ -6002,7 +6003,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 }
 
 FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_compositor_shader_entry(
-	const FeRenderGeometry &image, const FeRenderGeometry &source, int flags )
+	const FeRenderGeometry &image, const FeRenderGeometry &source, int flags, bool *pending )
 {
 	if ( source.shader && source.shader->get_type() != FeShader::Fragment )
 		return nullptr;
@@ -6047,6 +6048,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_compositor_shader_ent
 	release_custom_shader( entry );
 	entry.source_path = key;
 	bool created = create_custom_shader_entry( image, entry, &source, flags );
+	if ( pending && entry.compiling ) *pending = true;
 	entry.compile_failed = !created && !entry.compiling;
 	entry.source_stamp = stamps[0];
 	entry.compositor_source_stamp = stamps[1];
@@ -8091,7 +8093,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 	SDL_GPUSampleCount sample_count,
 	bool encode_pbr_output_srgb,
 	std::vector<SDL_GPUBuffer *> *temporary_pbr_buffers,
-	bool &drew_anything )
+	bool &drew_anything, bool *pending_compositor )
 {
 	if ( !render_pass || !command_buffer || !m_blend_pipelines[0][FeBlend::Alpha] || prepared_images.empty() )
 		return true;
@@ -8714,7 +8716,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 			int flags = prepare_compositor_mapping( *frame.geometry, coverage );
 			if ( compositor_uses_premultiplied( *frame.geometry, *source.geometry ) )
 				flags |= 16 | ( ( static_cast<int>( coverage.masks[2] ) & 15 ) << 5 );
-			compositor_shaders[i] = get_compositor_shader_entry( *frame.geometry, *source.geometry, flags );
+			compositor_shaders[i] = get_compositor_shader_entry( *frame.geometry, *source.geometry, flags, pending_compositor );
 			if ( !compositor_shaders[i] ||
 				!compositor_samplers_ready( frame, source, *compositor_shaders[i] ) ) continue;
 			compositor_pairs[source_index] = static_cast<int>( i );
@@ -8982,6 +8984,13 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 						sampler_mipmap = false;
 						sampler_aniso = false;
 					}
+					if ( sampler.coverage_texture == 3 && pair >= 0 && pair < static_cast<int>( image_index ) )
+					{
+						const auto &binding = image.geometry->cutout_mask_plane.texture;
+						sampler_smooth = binding.smooth;
+						sampler_mipmap = binding.mipmap;
+						sampler_aniso = prepared_images[pair].geometry->texture_aniso;
+					}
 					if ( sampler.coverage_texture == 1 && pair >= 0 && pair < static_cast<int>( image_index ) )
 					{
 						const PreparedImage &source = prepared_images[pair];
@@ -9113,7 +9122,7 @@ bool FeSdl3GpuContext::render_geometry_batch(
 	Uint32 *cached_vertex_buffer_size,
 	std::uint64_t *cached_vertex_signature,
 	std::vector<SDL_GPUBuffer *> *temporary_pbr_buffers,
-	bool &drew_anything )
+	bool &drew_anything, bool *pending_compositor )
 {
 	if ( geometry.empty() )
 		return true;
@@ -9140,7 +9149,7 @@ bool FeSdl3GpuContext::render_geometry_batch(
 		sample_count,
 		encode_pbr_output_srgb,
 		temporary_pbr_buffers,
-		drew_anything );
+		drew_anything, pending_compositor );
 }
 
 bool FeSdl3GpuContext::has_pending_textures( const FeRenderSurfaceFrame &surface ) const
@@ -9273,6 +9282,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 					return false;
 
 				bool drew_anything = false;
+				bool pending_compositor = false;
 				const bool rendered_surface = render_geometry_batch(
 					render_pass,
 					command_buffer,
@@ -9289,7 +9299,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 					&entry.vertex_buffer_size,
 					&entry.vertex_signature,
 					temporary_pbr_buffers,
-					drew_anything );
+					drew_anything, &pending_compositor );
 				SDL_EndGPURenderPass( render_pass );
 
 				if ( !rendered_surface )
@@ -9299,7 +9309,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 					generate_surface_mipmaps( command_buffer, m_mipmap_pipeline, m_linear_sampler, entry.color_texture, entry.width, entry.height );
 
 				entry.rendered_once = true;
-				entry.last_signature = has_pending_textures( surface ) ? 0 : surface.content_signature;
+				entry.last_signature = ( pending_compositor || has_pending_textures( surface ) ) ? 0 : surface.content_signature;
 			}
 
 			rendered[surface_index] = true;
@@ -9374,6 +9384,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 						return false;
 
 					bool drew_anything = false;
+					bool pending_compositor = false;
 					const bool rendered_surface = render_geometry_batch(
 						render_pass,
 						command_buffer,
@@ -9390,7 +9401,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 						&entry.vertex_buffer_size,
 						&entry.vertex_signature,
 						temporary_pbr_buffers,
-						drew_anything );
+						drew_anything, &pending_compositor );
 					SDL_EndGPURenderPass( render_pass );
 
 					if ( !rendered_surface )
@@ -9400,7 +9411,7 @@ bool FeSdl3GpuContext::render_surface_frames( SDL_GPUCommandBuffer *command_buff
 						generate_surface_mipmaps( command_buffer, m_mipmap_pipeline, m_linear_sampler, entry.color_texture, entry.width, entry.height );
 
 					entry.rendered_once = true;
-					entry.last_signature = has_pending_textures( surface ) ? 0 : surface.content_signature;
+					entry.last_signature = ( pending_compositor || has_pending_textures( surface ) ) ? 0 : surface.content_signature;
 				}
 
 				rendered[surface_index] = true;
