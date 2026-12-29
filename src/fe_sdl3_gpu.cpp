@@ -258,15 +258,15 @@ namespace
 		return name;
 	}
 
-	std::string build_alpha_coverage_helpers()
+	std::string build_alpha_coverage_helpers( bool fast = false )
 	{
-		return R"(
+		std::string source = R"(
 struct fe_coverage_Plane { vec4 row0; vec4 row1; vec4 row2; vec4 source_border; vec4 dest_border; };
 layout(set = 3, binding = 2, std140) uniform fe_coverage_Uniforms
 {
 	vec4 control;
 	vec4 masks;
-	fe_coverage_Plane planes[4];
+	fe_coverage_Plane planes[4]; vec4 source_color; fe_coverage_Plane color_plane; vec4 color_u; vec4 color_v;
 } fe_coverage;
 float fe_coverage_slice(float p, float first, float last, float src_first, float src_last)
 {
@@ -297,6 +297,25 @@ vec4 fe_coverage_texel(sampler2D image, ivec2 p, bool edge)
 	if (!edge && (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size)))) value.a = 0.0;
 	return value;
 }
+)";
+		if ( fast ) source += R"(
+float fe_coverage_alpha(sampler2D image, vec2 uv, float smooth_filter, int mode)
+{
+	bool edge = mode == 1;
+	if (!edge && smooth_filter == 0.0 &&
+		(any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0))))) return 0.0;
+	vec4 value = textureLod(image, uv, 0.0);
+	if (!edge && smooth_filter != 0.0)
+	{
+		vec2 size = vec2(textureSize(image, 0));
+		vec2 p = uv * size;
+		vec2 weight = clamp(min(p + vec2(0.5), size - p + vec2(0.5)), vec2(0.0), vec2(1.0));
+		value.a *= weight.x * weight.y;
+	}
+	return mode == 2 ? clamp(dot(value.rgb, vec3(0.2126, 0.7152, 0.0722)) * value.a, 0.0, 1.0) : value.a;
+}
+)";
+		else source += R"(
 float fe_coverage_alpha(sampler2D image, vec2 uv, float smooth_filter, int mode)
 {
 	bool edge = mode == 1;
@@ -317,6 +336,8 @@ float fe_coverage_alpha(sampler2D image, vec2 uv, float smooth_filter, int mode)
 	}
 	return mode == 2 ? clamp(dot(value.rgb, vec3(0.2126, 0.7152, 0.0722)) * value.a, 0.0, 1.0) : value.a;
 }
+)";
+		source += R"(
 float fe_coverage_filtered_alpha(sampler2D image, vec2 uv)
 {
 	return texture(image, uv).a;
@@ -348,50 +369,166 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 	return fe_coverage_combined(image, mask, pixel, index, smooth_filter, -1.0);
 }
 )";
+		return source;
 	}
 
-	std::string add_alpha_coverage_shader( const std::string &source, const std::string &name, int sampler_slot, bool masked )
+	std::string add_alpha_coverage_shader( const std::string &source, const std::string &name, int sampler_slot, bool masked, int cutout_mode, int compositor_flags, const std::string &compositor_name )
 	{
+		bool compositor = compositor_flags != 0;
 		std::string result = source;
 		if ( masked ) result.replace( result.rfind( "void main()" ), 11, "void " + name + "_main()" );
 		else result = std::regex_replace( source, std::regex( "\\bvoid\\s+main\\s*\\(" ), "void " + name + "_main(" );
 		// Keep colour interpolation at the pixel centre; only shared coverage uses samples.
-		std::string helpers = build_alpha_coverage_helpers();
+		std::string helpers = build_alpha_coverage_helpers( true );
 		replace_all( helpers, "fe_coverage", name );
 		result.insert( result.find( '\n' ) + 1, helpers );
-		std::ostringstream wrapper;
-		wrapper << "\nvoid main()\n{\n"
-			<< "\t" << name << "_main();\n"
-			<< "\tgl_SampleMask[0] = 1 << gl_SampleID;\n"
-			<< "\tif (" << name << ".control.w < 0.0) return;\n"
-			<< "\tfloat opacity = frag_color.a;\n"
-			<< "\tvec2 pixel = floor(gl_FragCoord.xy) + gl_SamplePosition;\n"
-			<< "\tbool source = (int(" << name << ".control.x) & 1) != 0;\n"
-			<< "\tbool cutout = (int(" << name << ".control.x) & 2) != 0;\n"
-			<< "\tfloat image_opacity = source ? 0.0 : " << name << "_filtered_alpha(external_texture" << sampler_slot + 1 << ", frag_texcoord0.xy);\n"
-			<< "\tint fill = int(" << name << ".masks.w) & 3;\n"
-			<< "\tif (fill != 0)\n\t{\n"
-			<< "\t\tvec2 own_uv = " << name << "_uv(" << name << "_local(pixel, 1), 1);\n"
-			<< "\t\tif (((fill & 1) != 0 && (own_uv.x < 0.0 || own_uv.x >= 1.0)) || ((fill & 2) != 0 && (own_uv.y < 0.0 || own_uv.y >= 1.0))) out_color.rgb = vec3(0.0);\n\t}\n"
-			<< "\tif (source && " << name << "_combined(external_texture" << sampler_slot + 1 << ", external_texture" << sampler_slot + 3 << ", pixel, 1, " << name << ".control.z) < 0.5) discard;\n"
-			<< "\tfloat support = 0.0;\n"
-			<< "\tif (cutout)\n"
-			<< "\t{\n"
-			<< "\t\tfloat reference = " << name << "_combined(external_texture" << sampler_slot << ", external_texture" << sampler_slot + 2 << ", pixel, 0, " << name << ".control.y);\n"
-			<< "\t\tif (reference >= 0.5) discard;\n"
-			<< "\t\tif (!source) support = " << name << ".control.y > 0.0 ? reference : " << name << "_combined(external_texture" << sampler_slot << ", external_texture" << sampler_slot + 2 << ", pixel, 0, 1.0);\n\t}\n"
-			<< "\tif (!source)\n\t{\n"
-			<< "\t\tif (cutout && (support > 0.0 || " << name << "_combined(external_texture" << sampler_slot << ", external_texture" << sampler_slot + 2 << ", floor(gl_FragCoord.xy) + vec2(0.5), 0, 1.0) > 0.0))\n\t\t{\n"
-			// Remove the shared contour's antialiasing coverage, retaining intrinsic opacity.
-			<< "\t\t\tfloat alpha = " << name << "_combined(external_texture" << sampler_slot + 1 << ", external_texture" << sampler_slot + 3 << ", pixel, 1, 1.0);\n"
-			<< "\t\t\topacity *= support < 1.0 ? clamp(alpha / (1.0 - support), 0.0, 1.0) : 0.0;\n"
-			<< "\t\t}\n\t\telse opacity *= " << name << "_combined(external_texture" << sampler_slot + 1 << ", external_texture" << sampler_slot + 3 << ", pixel, 1, " << name << ".control.z, image_opacity);\n"
-			<< "\t}\n"
-			<< "\tif (opacity <= 0.0) discard;\n"
-			<< "\tout_color.a = opacity;\n}\n";
-		std::string body = wrapper.str();
-		for ( const char *variable : { "opacity", "pixel", "source", "cutout", "image_opacity", "fill", "own_uv", "reference", "support", "alpha" } )
-			body = std::regex_replace( body, std::regex( std::string( "\\b" ) + variable + "\\b" ), name + "_" + variable );
+		// All direct cutout modes use pixel-rate coverage. A paired source is
+		// evaluated in the same fragment as its dependent image.
+		std::string body;
+		if ( compositor ) body = R"(
+void main()
+{
+	vec2 pixel = gl_FragCoord.xy;
+
+	vec3 p = vec3(pixel, 1.0);
+	const int fast = COMPOSITOR_FLAGS;
+	const bool premultiplied = (fast & 16) != 0;
+	vec2 color_uv;
+	if ((fast & 8) != 0)
+		color_uv = vec2(dot(NAME.color_plane.row0.xyz, p), dot(NAME.color_plane.row1.xyz, p));
+	else
+	{
+		vec3 q = vec3(dot(NAME.color_plane.row0.xyz, p), dot(NAME.color_plane.row1.xyz, p), dot(NAME.color_plane.row2.xyz, p));
+		vec3 bary = vec3(q.xy / q.z, 1.0);
+		color_uv = vec2(dot(NAME.color_u.xyz, bary), dot(NAME.color_v.xyz, bary));
+	}
+	vec2 dx = dFdx(color_uv), dy = dFdy(color_uv);
+	vec2 local = (fast & 4) != 0 ? vec2(dot(NAME.planes[0].row0.xyz, p), dot(NAME.planes[0].row1.xyz, p)) : NAME_local(pixel, 0);
+	vec2 uv = (fast & 4) != 0 ? local : NAME_uv(local, 0);
+	int mode = premultiplied ? ((fast >> 5) & 3) : int(NAME.masks.z);
+	bool fill = ((mode & 1) != 0 && (uv.x < 0.0 || uv.x >= 1.0)) || ((mode & 2) != 0 && (uv.y < 0.0 || uv.y >= 1.0));
+	bool inside = all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)));
+	float mask = 0.0;
+	if ((fast & 2) != 0)
+	{
+		vec4 value = premultiplied ? NAME_sample(REFERENCE_MASK, frag_texcoord0.xy) : textureLod(REFERENCE_MASK, frag_texcoord0.xy, 0.0);
+		mask = clamp(dot(value.rgb, vec3(0.2126, 0.7152, 0.0722)) * value.a, 0.0, 1.0);
+	}
+	else if (NAME.masks.x == 0.0) mask = 1.0;
+	else if (NAME.masks.x > 0.0)
+	{
+		vec2 mask_local = NAME_local(pixel, 2);
+		if (all(greaterThanEqual(mask_local, vec2(0.0))) && all(lessThan(mask_local, vec2(1.0))))
+		{
+			if (NAME.masks.x == 2.0) mask = 1.0;
+			else
+			{
+				vec2 mask_uv = NAME_uv(mask_local, 2);
+				vec4 value = textureLod(REFERENCE_MASK, mask_uv, 0.0);
+				mask = clamp(dot(value.rgb, vec3(0.2126, 0.7152, 0.0722)) * value.a, 0.0, 1.0);
+			}
+		}
+	}
+	vec4 source_sample = premultiplied ? NAME_sample(REFERENCE_IMAGE, color_uv) : vec4(0.0);
+	// Direct cutouts require the complete, uncropped texture. Its native UVs
+	// therefore delimit the unexpanded frame, including perspective rotation.
+	vec2 frame_local = frag_texcoord0.xy;
+	float frame_coverage = FRAME_MASKED ? NAME_combined(OWN_IMAGE, OWN_MASK, pixel, 1, NAME.control.z, 1.0)
+		: float(all(greaterThanEqual(frame_local, vec2(0.0))) && all(lessThan(frame_local, vec2(1.0))));
+	if (!premultiplied && mask <= 0.0)
+	{
+		NAME_main();
+		if (NAME_discarded) discard;
+		out_color.a *= frame_coverage;
+		return;
+	}
+	vec4 artwork = fill ? vec4(0.0, 0.0, 0.0, 1.0) : inside ? (premultiplied ? source_sample : textureGrad(REFERENCE_IMAGE, color_uv, dx, dy)) : vec4(0.0);
+	float coverage = clamp(mask * artwork.a, 0.0, 1.0);
+	float artwork_alpha = coverage * NAME.source_color.a;
+	ARTWORK_EVALUATION
+	if (!premultiplied && coverage >= 1.0)
+	{
+		out_color = vec4(artwork.rgb, artwork_alpha);
+		if (out_color.a <= 0.0) discard;
+		return;
+	}
+	NAME_main();
+	if (NAME_discarded) out_color = vec4(0.0);
+	float frame_alpha = NAME_discarded ? 0.0 : (1.0 - coverage) * out_color.a * frame_coverage;
+	float alpha = artwork_alpha + frame_alpha;
+	if (!premultiplied && alpha <= 0.0) discard;
+	vec3 rgb = artwork.rgb * artwork_alpha + out_color.rgb * frame_alpha;
+	out_color = vec4(premultiplied ? rgb : rgb / alpha, alpha);
+	return;
+}
+)";
+		else body = R"(
+void main()
+{
+	vec2 pixel = gl_FragCoord.xy;
+	const bool source = SOURCE_MODE;
+	const bool cutout = CUTOUT_MODE;
+	NAME_main();
+	int samples = int(NAME.control.x);
+	uint all_samples = (1u << samples) - 1u;
+	gl_SampleMask[0] = int(all_samples);
+	if (NAME.control.w < 0.0) return;
+	// Generate complementary sample masks at pixel frequency. Do not use
+	// gl_SampleID or gl_SamplePosition, which enable per-sample shading.
+	pixel = floor(pixel) + vec2(0.5);
+	float own = source ? NAME_combined(OWN_IMAGE, OWN_MASK, pixel, 1, NAME.control.z) : 1.0;
+	float reference = cutout ? NAME_combined(REFERENCE_IMAGE, REFERENCE_MASK, pixel, 0, NAME.control.y) : 0.0;
+	uint own_bits = (1u << int(clamp(floor(own * float(samples) + 0.5), 0.0, float(samples)))) - 1u;
+	uint reference_bits = (1u << int(clamp(floor(reference * float(samples) + 0.5), 0.0, float(samples)))) - 1u;
+	int shift = ((int(pixel.x) & 1) + ((int(pixel.y) & 1) << 1)) % samples;
+	own_bits = ((own_bits << shift) | (own_bits >> (samples - shift))) & all_samples;
+	reference_bits = ((reference_bits << shift) | (reference_bits >> (samples - shift))) & all_samples;
+	uint coverage_bits = own_bits & (~reference_bits & all_samples);
+	if (coverage_bits == 0u) discard;
+	gl_SampleMask[0] = int(coverage_bits);
+	float opacity = frag_color.a;
+	int fill = int(NAME.masks.w) & 3;
+	if (fill != 0)
+	{
+		vec2 own_uv = NAME_uv(NAME_local(pixel, 1), 1);
+		if (((fill & 1) != 0 && (own_uv.x < 0.0 || own_uv.x >= 1.0)) ||
+			((fill & 2) != 0 && (own_uv.y < 0.0 || own_uv.y >= 1.0))) out_color.rgb = vec3(0.0);
+	}
+	if (!source)
+	{
+		if (cutout && reference > 0.0)
+		{
+			float alpha = NAME_combined(OWN_IMAGE, OWN_MASK, pixel, 1, 1.0);
+			opacity *= reference < 1.0 ? clamp(alpha / (1.0 - reference), 0.0, 1.0) : 0.0;
+		}
+		else opacity *= NAME_combined(OWN_IMAGE, OWN_MASK, pixel, 1, NAME.control.z,
+			NAME_filtered_alpha(OWN_IMAGE, frag_texcoord0.xy));
+	}
+	if (opacity <= 0.0) discard;
+	out_color.a = opacity;
+}
+)";
+		// A fragment discard belongs to its layer; it must not remove the
+		// other layer when the two are composited.
+		if ( compositor )
+		{
+			result.insert( result.find( '\n' ) + 1, "bool " + name + "_discarded = false;\n" );
+			result.insert( result.find( '\n' ) + 1, "vec4 " + name + "_sample(sampler2D sampler_value, vec2 uv) { return texture(sampler_value, uv); }\n" );
+		}
+		replace_all( body, "SOURCE_MODE", ( cutout_mode & FeRenderCutoutSource ) ? "true" : "false" );
+		replace_all( body, "CUTOUT_MODE", ( cutout_mode & FeRenderCutoutApply ) ? "true" : "false" );
+		replace_all( body, "COMPOSITOR_FLAGS", std::to_string( compositor_flags ) );
+		replace_all( body, "FRAME_MASKED", masked ? "true" : "false" );
+		replace_all( body, "REFERENCE_IMAGE", "external_texture" + std::to_string( sampler_slot ) );
+		replace_all( body, "OWN_IMAGE", "external_texture" + std::to_string( sampler_slot + 1 ) );
+		replace_all( body, "REFERENCE_MASK", "external_texture" + std::to_string( sampler_slot + 2 ) );
+		replace_all( body, "OWN_MASK", "external_texture" + std::to_string( sampler_slot + 3 ) );
+		replace_all( body, "ARTWORK_EVALUATION", compositor_name.empty()
+			? "artwork.rgb *= NAME.source_color.rgb;"
+			: "vec4 color = " + compositor_name + "_evaluate(color_uv, NAME.source_color);\n"
+			  "artwork = fill ? vec4(0.0, 0.0, 0.0, NAME.source_color.a) : inside ? color : vec4(0.0);\n"
+			  "artwork_alpha = min(coverage, mask * artwork.a);" );
+		replace_all( body, "NAME", name );
 		return result + body;
 	}
 
@@ -408,6 +545,10 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		// Reference/own availability, then fill axes (1/2) or clip mode (4/8).
 		float masks[4];
 		FeSdl3GpuCoveragePlane planes[4];
+		float source_color[4];
+		FeSdl3GpuCoveragePlane color_plane;
+		float color_u[4];
+		float color_v[4];
 	};
 
 	bool build_alpha_coverage_plane( const FeRenderImagePlane &source, const FePerspectiveCamera &camera,
@@ -446,6 +587,221 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 		std::copy( source.source_border, source.source_border + 4, result.source_border );
 		std::copy( source.dest_border, source.dest_border + 4, result.dest_border );
 		return true;
+	}
+
+	bool build_compositor_color_plane( const FeRenderGeometry &image, const FePerspectiveCamera &camera,
+		int width, int height, float plane_distance, FeSdl3GpuCoverageUniforms &uniforms )
+	{
+		const FeRenderVertex *vertices = image.get_vertex_data();
+		std::size_t count = image.get_vertex_count();
+		while ( count && vertices->nx != 0.f ) { ++vertices; --count; }
+		if ( count != 6 || image.texture_width <= 0.f || image.texture_height <= 0.f )
+			return false;
+		FeRenderImagePlane plane;
+		for ( int i = 0; i < 3; ++i )
+		{
+			plane.points[i * 3] = vertices[i].x;
+			plane.points[i * 3 + 1] = vertices[i].y;
+			plane.points[i * 3 + 2] = vertices[i].z;
+		}
+		if ( !build_alpha_coverage_plane( plane, camera, width, height, plane_distance, uniforms.color_plane ) )
+			return false;
+		uniforms.color_u[0] = ( vertices[1].u - vertices[0].u ) / image.texture_width;
+		uniforms.color_u[1] = ( vertices[2].u - vertices[0].u ) / image.texture_width;
+		uniforms.color_u[2] = vertices[0].u / image.texture_width;
+		uniforms.color_v[0] = ( vertices[1].v - vertices[0].v ) / image.texture_height;
+		uniforms.color_v[1] = ( vertices[2].v - vertices[0].v ) / image.texture_height;
+		uniforms.color_v[2] = vertices[0].v / image.texture_height;
+		uniforms.source_color[0] = vertices[0].r / 255.f;
+		uniforms.source_color[1] = vertices[0].g / 255.f;
+		uniforms.source_color[2] = vertices[0].b / 255.f;
+		uniforms.source_color[3] = vertices[0].a / 255.f;
+		return true;
+	}
+
+	struct CompositorBounds
+	{
+		float left = 0.f, top = 0.f, right = 0.f, bottom = 0.f;
+		bool valid = false;
+
+		bool overlaps( const CompositorBounds &other ) const
+		{
+			// Include the boundary because an MSAA pixel can straddle it.
+			return !valid || !other.valid || ( left <= other.right && right >= other.left &&
+				top <= other.bottom && bottom >= other.top );
+		}
+
+	};
+
+	CompositorBounds get_compositor_bounds( const FeRenderGeometry &image,
+		const FePerspectiveCamera &camera, int width, int height, float plane_distance )
+	{
+		CompositorBounds bounds;
+		if ( image.geometry_kind != FeRenderGeometryLegacy2d ||
+			( image.shader && image.shader->get_type() == FeShader::VertexAndFragment ) )
+			return bounds;
+		const FeRenderVertex *vertices = image.get_vertex_data();
+		for ( std::size_t i = 0; i < image.get_vertex_count(); ++i )
+		{
+			const double view[] = { vertices[i].x - width * 0.5,
+				height * 0.5 - vertices[i].y, vertices[i].z - plane_distance, 1.0 };
+			double clip[4] = {};
+			for ( int row = 0; row < 4; ++row )
+				for ( int col = 0; col < 4; ++col )
+					clip[row] += camera.projection.m[col * 4 + row] * view[col];
+			if ( !std::isfinite( clip[3] ) || clip[3] <= 0.0 ) return CompositorBounds();
+			float x = static_cast<float>( width * 0.5 * ( clip[0] / clip[3] + 1.0 ) );
+			float y = static_cast<float>( height * 0.5 * ( 1.0 - clip[1] / clip[3] ) );
+			if ( !std::isfinite( x ) || !std::isfinite( y ) ) return CompositorBounds();
+			if ( !bounds.valid )
+			{
+				bounds.left = bounds.right = x;
+				bounds.top = bounds.bottom = y;
+				bounds.valid = true;
+			}
+			else
+			{
+				bounds.left = std::min( bounds.left, x ); bounds.right = std::max( bounds.right, x );
+				bounds.top = std::min( bounds.top, y ); bounds.bottom = std::max( bounds.bottom, y );
+			}
+		}
+		return bounds;
+	}
+
+	struct CompositorPlane
+	{
+		double origin[3], u[3], v[3];
+		double uu, uv, vv, determinant, tolerance;
+
+		bool initialize( const float *points )
+		{
+			uu = uv = vv = 0.0;
+			for ( int i = 0; i < 3; ++i )
+			{
+				origin[i] = points[i];
+				u[i] = double( points[i + 3] ) - origin[i];
+				v[i] = double( points[i + 6] ) - origin[i];
+				uu += u[i] * u[i];
+				uv += u[i] * v[i];
+				vv += v[i] * v[i];
+			}
+			determinant = uu * vv - uv * uv;
+			tolerance = std::max( uu, vv ) * 1e-12;
+			return uu > 0.0 && vv > 0.0 && determinant > uu * vv * 1e-12;
+		}
+
+		bool project( const FeRenderVertex &vertex, double &x, double &y ) const
+		{
+			double d[] = { vertex.x - origin[0], vertex.y - origin[1], vertex.z - origin[2] };
+			double du = 0.0, dv = 0.0;
+			for ( int i = 0; i < 3; ++i )
+			{
+				du += d[i] * u[i];
+				dv += d[i] * v[i];
+			}
+			x = ( du * vv - dv * uv ) / determinant;
+			y = ( dv * uu - du * uv ) / determinant;
+			double residual = 0.0;
+			for ( int i = 0; i < 3; ++i )
+			{
+				double error = d[i] - x * u[i] - y * v[i];
+				residual += error * error;
+			}
+			return std::isfinite( x ) && std::isfinite( y ) && residual <= tolerance;
+		}
+	};
+
+	bool compositor_contains_source( const FeRenderGeometry &frame, const FeRenderGeometry &source )
+	{
+		// Verify coverage in the frame's plane. A projected bounding box
+		// alone cannot prove containment when the drawables are rotated.
+		CompositorPlane plane;
+		if ( !plane.initialize( frame.image_plane.points ) ) return false;
+		const FeRenderVertex *vertices = frame.get_vertex_data();
+		std::size_t count = frame.get_vertex_count();
+		if ( count < 6 || count % 3 != 0 ) return false;
+		double left, top;
+		if ( !plane.project( vertices[0], left, top ) ) return false;
+		double right = left, bottom = top, area = 0.0;
+		for ( std::size_t i = 0; i < count; i += 3 )
+		{
+			double x[3], y[3];
+			for ( int j = 0; j < 3; ++j )
+			{
+				if ( !plane.project( vertices[i + j], x[j], y[j] ) ) return false;
+				left = std::min( left, x[j] ); right = std::max( right, x[j] );
+				top = std::min( top, y[j] ); bottom = std::max( bottom, y[j] );
+			}
+			area += std::abs( ( x[1] - x[0] ) * ( y[2] - y[0] )
+				- ( y[1] - y[0] ) * ( x[2] - x[0] ) ) * 0.5;
+		}
+		double rectangle = ( right - left ) * ( bottom - top );
+		if ( rectangle <= 0.0 || std::abs( area - rectangle ) > std::max( 1e-9, rectangle * 1e-6 ) ) return false;
+
+		vertices = source.get_vertex_data();
+		count = source.get_vertex_count();
+		for ( std::size_t i = 0; i < count; ++i )
+		{
+			double x, y;
+			if ( !plane.project( vertices[i], x, y )
+				|| x < left - 1e-7 || x > right + 1e-7
+				|| y < top - 1e-7 || y > bottom + 1e-7 ) return false;
+		}
+		return count > 0;
+	}
+
+	bool compositor_uses_premultiplied( const FeRenderGeometry &frame, const FeRenderGeometry &source )
+	{
+		return !frame.shader && !source.shader && !frame.uses_mask_shader();
+	}
+
+	bool normalize_compositor_plane( FeSdl3GpuCoveragePlane &plane )
+	{
+		if ( std::abs( plane.inverse[2][0] ) > 1e-9f || std::abs( plane.inverse[2][1] ) > 1e-9f ||
+			std::abs( plane.inverse[2][2] ) < 1e-10f ) return false;
+		float divisor = plane.inverse[2][2];
+		for ( int row = 0; row < 2; ++row )
+			for ( int col = 0; col < 3; ++col ) plane.inverse[row][col] /= divisor;
+		plane.inverse[2][0] = plane.inverse[2][1] = 0.f;
+		plane.inverse[2][2] = 1.f;
+		return true;
+	}
+
+	bool compositor_shared_mask( const FeRenderGeometry &frame )
+	{
+		const FeRenderImagePlane &image = frame.image_plane;
+		const FeRenderImagePlane &mask = frame.cutout_mask_plane;
+		if ( !mask.texture.texture_id || image.texture.width != mask.texture.width ||
+			image.texture.height != mask.texture.height ) return false;
+		for ( int i = 0; i < 9; ++i )
+			if ( std::abs( image.points[i] - mask.points[i] ) > .0001f ) return false;
+		for ( int i = 0; i < 4; ++i )
+			if ( std::abs( image.source_border[i] - mask.source_border[i] ) > .00001f ||
+				std::abs( image.dest_border[i] - mask.dest_border[i] ) > .00001f ) return false;
+		return true;
+	}
+
+	int prepare_compositor_mapping( const FeRenderGeometry &frame, FeSdl3GpuCoverageUniforms &coverage )
+	{
+		int flags = compositor_shared_mask( frame ) ? 3 : 1;
+		bool plain = true;
+		for ( int i = 0; i < 4; ++i )
+			if ( coverage.planes[0].source_border[i] != 0.f || coverage.planes[0].dest_border[i] != 0.f )
+				plain = false;
+		if ( plain && normalize_compositor_plane( coverage.planes[0] ) ) flags |= 4;
+		if ( normalize_compositor_plane( coverage.color_plane ) )
+		{
+			FeSdl3GpuCoveragePlane plane = coverage.color_plane;
+			for ( int i = 0; i < 3; ++i )
+			{
+				coverage.color_plane.inverse[0][i] = coverage.color_u[0] * plane.inverse[0][i] +
+					coverage.color_u[1] * plane.inverse[1][i] + ( i == 2 ? coverage.color_u[2] : 0.f );
+				coverage.color_plane.inverse[1][i] = coverage.color_v[0] * plane.inverse[0][i] +
+					coverage.color_v[1] * plane.inverse[1][i] + ( i == 2 ? coverage.color_v[2] : 0.f );
+			}
+			flags |= 8;
+		}
+		return flags;
 	}
 
 	FeSdl3GpuCoverageUniforms build_alpha_coverage_uniforms( const FeRenderGeometry &image,
@@ -5181,6 +5537,7 @@ void FeSdl3GpuContext::release_custom_shader( CustomShaderEntry &entry )
 	entry.compile_failed = false;
 	entry.source_stamp = 0;
 	entry.vertex_source_stamp = 0;
+	entry.compositor_source_stamp = 0;
 }
 
 void FeSdl3GpuContext::release_pbr_custom_shader( PbrCustomShaderEntry &entry )
@@ -5559,7 +5916,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 			? ( vertex_source_code.empty()
 				? std::string()
 				: std::string( "mem:" ) + std::to_string( std::hash<std::string>{}( vertex_source_code ) ) )
-			: vertex_source_path ) + ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
+			: vertex_source_path ) + ( image.cutout_mode != 0 ? "|coverage" + std::to_string( image.cutout_mode ) : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
 		+ "|stencil" + std::to_string( image.stencils.size() );
 
 	auto source_cache_it = m_custom_shader_sources.find( source_identity_key );
@@ -5584,7 +5941,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 		( absolute_vertex_source.empty()
 			? absolute_fragment_source
 			: absolute_vertex_source + "|" + absolute_fragment_source );
-	const std::string variant_key = cache_key + ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
+	const std::string variant_key = cache_key + ( image.cutout_mode != 0 ? "|coverage" + std::to_string( image.cutout_mode ) : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
 		+ "|stencil" + std::to_string( image.stencils.size() );
 	const unsigned long long fragment_source_stamp =
 		fragment_source_path.empty()
@@ -5624,11 +5981,97 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 	return &entry;
 }
 
+FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_compositor_shader_entry(
+	const FeRenderGeometry &image, const FeRenderGeometry &source, int flags )
+{
+	if ( source.shader && source.shader->get_type() != FeShader::Fragment )
+		return nullptr;
+	const FeShader *shaders[] = { image.shader, source.shader };
+	std::string key = "__compositor__" + std::to_string( image.uses_mask_shader() ) + "|" + std::to_string( flags );
+	for ( const FeShader *shader : shaders )
+	{
+		if ( !shader ) { key += "|builtin"; continue; }
+		const std::string &path = shader->get_fragment_source_path();
+		key += "|" + ( path.empty() ? std::to_string( std::hash<std::string>{}( shader->get_fragment_source_code() ) ) : path );
+	}
+	CustomShaderEntry &entry = m_custom_shaders[key];
+	if ( m_custom_shader_sources.count( key ) )
+	{
+		if ( entry.fragment_shader ) return &entry;
+		if ( entry.compile_failed ) return nullptr;
+	}
+
+	unsigned long long stamps[2] = {};
+	for ( int i = 0; i < 2; ++i )
+	{
+		if ( !shaders[i] ) continue;
+		const std::string &path = shaders[i]->get_fragment_source_path();
+		stamps[i] = path.empty()
+			? static_cast<unsigned long long>( std::hash<std::string>{}( shaders[i]->get_fragment_source_code() ) )
+			: static_cast<unsigned long long>( get_file_mtime( path ) );
+	}
+	if ( entry.source_stamp == stamps[0] && entry.compositor_source_stamp == stamps[1] )
+	{
+		if ( entry.fragment_shader )
+		{
+			m_custom_shader_sources[key] = key;
+			return &entry;
+		}
+		if ( entry.compile_failed )
+		{
+			m_custom_shader_sources[key] = key;
+			return nullptr;
+		}
+	}
+
+	release_custom_shader( entry );
+	entry.source_path = key;
+	bool created = create_custom_shader_entry( image, entry, &source, flags );
+	entry.compile_failed = !created && !entry.compiling;
+	entry.source_stamp = stamps[0];
+	entry.compositor_source_stamp = stamps[1];
+	m_custom_shader_sources[key] = key;
+	return created ? &entry : nullptr;
+}
+
+bool FeSdl3GpuContext::compositor_samplers_ready( const PreparedImage &frame,
+	const PreparedImage &source, const CustomShaderEntry &shader )
+{
+	for ( const CustomSamplerBinding &sampler : shader.fragment_samplers )
+	{
+		if ( sampler.coverage_texture >= 3 || sampler.mask_texture )
+		{
+			const FeRenderTextureBinding &binding = sampler.mask_texture ? frame.geometry->mask_texture :
+				sampler.coverage_texture == 3 ? frame.geometry->cutout_mask_plane.texture : frame.geometry->image_mask_plane.texture;
+			if ( binding.texture_id )
+			{
+				auto texture = m_textures.find( { binding.texture_id, binding.mipmap, false } );
+				if ( texture == m_textures.end() || !texture->second.gpu_texture ) return false;
+			}
+			else if ( sampler.mask_texture && !m_white_texture ) return false;
+			continue;
+		}
+		if ( sampler.coverage_texture ) continue;
+		const PreparedImage &owner = sampler.compositor_source ? source : frame;
+		const FeShader *owner_shader = owner.geometry->shader;
+		if ( !owner_shader || owner_shader->uses_current_texture( sampler.name.c_str() ) ) continue;
+		FeImage *image = owner_shader->get_texture_param_image( sampler.name.c_str() );
+		if ( !image ) continue;
+		const FeBaseTextureContainer *container = image->get_texture_container();
+		if ( !container ) return false;
+		auto surface = m_surfaces.find( container );
+		if ( surface != m_surfaces.end() && surface->second.color_texture ) continue;
+		auto texture = m_textures.find( { container->get_texture_source_id(), image->get_mipmap(), false, container->is_premultiplied() } );
+		if ( texture == m_textures.end() || !texture->second.gpu_texture ) return false;
+	}
+	return true;
+}
+
 FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_mask_shader_entry( const FeRenderGeometry &image )
 {
 	if ( !m_device || !m_mask_vertex_shader ) return nullptr;
 	const std::string key = "__mask_builtin_" + std::to_string( clamp_blend_mode( image.blend_mode ) )
-		+ ( image.cutout_mode != 0 ? "|coverage" : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
+		+ ( image.cutout_mode != 0 ? "|coverage" + std::to_string( image.cutout_mode ) : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
 		+ ( uses_font_coverage( image ) ? "|font" : "" )
 		+ "|stencil" + std::to_string( image.stencils.size() ) + ( can_build_mask_mesh( image ) ? "|mesh" : "" );
 	auto &entry = m_custom_shaders[key];
@@ -5676,7 +6119,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_builtin_blend_shader_
 		return nullptr;
 
 	const std::string cache_key = "__builtin_blend_" + std::to_string( blend_mode )
-		+ ( image.cutout_mode != 0 ? "_coverage__" : "__" );
+		+ ( image.cutout_mode != 0 ? "_coverage" + std::to_string( image.cutout_mode ) + "__" : "__" );
 	const unsigned long long source_stamp = 1ULL;
 
 	CustomShaderEntry &entry = m_custom_shaders[ cache_key ];
@@ -5885,7 +6328,7 @@ void FeSdl3GpuContext::add_stencil_shader( const FeRenderGeometry &image, std::s
 	const auto begin = helpers.find( "layout(" );
 	helpers.erase( begin, helpers.find( "float fe_coverage_slice" ) - begin );
 	helpers.insert( begin,
-		"struct fe_coverage_Shape { vec4 control; vec4 masks; fe_coverage_Plane planes[4]; };\n"
+		"struct fe_coverage_Shape { vec4 control; vec4 masks; fe_coverage_Plane planes[4]; vec4 source_color; fe_coverage_Plane color_plane; vec4 color_u; vec4 color_v; };\n"
 		"layout(set = 3, binding = 3, std140) uniform fe_coverage_Uniforms { fe_coverage_Shape shapes["
 		+ std::to_string( image.stencils.size() ) + "]; } fe_coverage;\nint fe_coverage_index;\n" );
 	replace_all( helpers, "fe_coverage.", "fe_coverage.shapes[fe_coverage_index]." );
@@ -5935,14 +6378,15 @@ bool FeSdl3GpuContext::get_stencil_sampler( const FeRenderGeometry &image, int i
 	return result.texture != nullptr;
 }
 
-bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image, CustomShaderEntry &entry )
+bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image, CustomShaderEntry &entry, const FeRenderGeometry *compositor_source, int compositor_flags )
 {
 	entry.compiling = false;
-	const bool background = image.shader && image.shader->background_loading();
+	const bool background = ( image.shader && image.shader->background_loading() ) ||
+		compositor_source;
 	std::string fragment_source_code;
 	std::vector<CustomUniformBinding> fragment_uniforms;
 	std::vector<CustomSamplerBinding> fragment_samplers;
-	if ( !build_custom_fragment_shader( image, fragment_source_code, fragment_uniforms, fragment_samplers ) )
+	if ( !build_custom_fragment_shader( image, fragment_source_code, fragment_uniforms, fragment_samplers, compositor_source, compositor_flags ) )
 		return false;
 	add_stencil_shader( image, fragment_source_code, fragment_samplers );
 
@@ -6062,10 +6506,12 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 
 	for ( int z = 0; z < DepthPipelineCount; ++z )
 	{
+		if ( compositor_source && z != DepthPipelineNone && z != DepthPipelineNoTarget ) continue;
 		configure_pipeline_depth_state( pipeline_info, z );
 		for ( int blend_mode = FeBlend::Alpha; blend_mode <= FeBlend::None; ++blend_mode )
 		{
-			if ( !image.shader && blend_mode != clamp_blend_mode( image.blend_mode ) ) continue;
+			if ( compositor_source && blend_mode != ( ( compositor_flags & 16 ) ? FeBlend::Premultiplied : FeBlend::Alpha ) ) continue;
+			if ( !compositor_source && !image.shader && blend_mode != clamp_blend_mode( image.blend_mode ) ) continue;
 			color_target.blend_state = make_gpu_blend_state( blend_mode );
 			entry.blend_pipelines[ z ][ blend_mode ] = create_pipeline( pipeline_info );
 			if ( !entry.blend_pipelines[ z ][ blend_mode ] )
@@ -6462,13 +6908,211 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 	return true;
 }
 
+namespace
+{
+	struct FragmentToken
+	{
+		std::string text;
+		std::size_t begin;
+		std::size_t end;
+	};
+
+	bool redirect_layer_discard( std::string &source, const std::string &flag )
+	{
+		static const std::regex tokens( R"(//[^\n]*|/\*[\s\S]*?\*/|[A-Za-z_][A-Za-z0-9_]*|[^\s])" );
+		int depth = 0;
+		bool main_pending = false, in_main = false;
+		std::string result;
+		std::size_t pos = 0;
+		for ( std::sregex_iterator it( source.begin(), source.end(), tokens ), end; it != end; ++it )
+		{
+			std::string token = it->str();
+			if ( token.compare( 0, 2, "//" ) == 0 || token.compare( 0, 2, "/*" ) == 0 ) continue;
+			if ( depth == 0 && token == "main" ) main_pending = true;
+			if ( token == "{" )
+			{
+				if ( depth == 0 ) { in_main = main_pending; main_pending = false; }
+				++depth;
+			}
+			else if ( token == "}" )
+			{
+				--depth;
+				if ( depth == 0 ) in_main = false;
+			}
+			else if ( token == "discard" )
+			{
+				if ( !in_main ) return false;
+				std::sregex_iterator next = it;
+				++next;
+				if ( next == end || next->str() != ";" ) return false;
+				std::size_t begin = static_cast<std::size_t>( it->position() );
+				result.append( source, pos, begin - pos );
+				result += "{ " + flag + " = true; return; }";
+				pos = static_cast<std::size_t>( next->position() + next->length() );
+				it = next;
+			}
+			else if ( depth == 0 && token == ";" ) main_pending = false;
+		}
+		result.append( source, pos, std::string::npos );
+		source.swap( result );
+		return true;
+	}
+
+	bool scope_compositor_fragment( std::string &source, const std::string &name,
+		std::map<std::string, std::string> &symbols )
+	{
+		static const std::regex token_regex( R"(//[^\n]*|/\*[\s\S]*?\*/|0[xX][0-9A-Fa-f]+[uU]?|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?[fFuU]?|\.[0-9]+(?:[eE][+-]?[0-9]+)?[fF]?|[A-Za-z_][A-Za-z0-9_]*|[^\s])" );
+		std::vector<FragmentToken> tokens;
+		for ( std::sregex_iterator it( source.begin(), source.end(), token_regex ), end; it != end; ++it )
+		{
+			std::string token = it->str();
+			if ( token.compare( 0, 2, "//" ) == 0 || token.compare( 0, 2, "/*" ) == 0 ) continue;
+			if ( token == "#" || token == "struct" ) return false;
+			std::size_t begin = static_cast<std::size_t>( it->position() );
+			tokens.push_back( { token, begin, begin + token.size() } );
+		}
+		int braces = 0, parentheses = 0, brackets = 0;
+		std::size_t declaration = 0;
+		bool initializer = false, function = false;
+		for ( std::size_t i = 0; i < tokens.size(); ++i )
+		{
+			const std::string &token = tokens[i].text;
+			if ( token == "{" ) ++braces;
+			else if ( token == "}" )
+			{
+				if ( --braces == 0 && function ) { declaration = i + 1; function = initializer = false; }
+			}
+			else if ( token == "(" )
+			{
+				if ( braces == 0 && parentheses == 0 && brackets == 0 && !initializer && i > declaration )
+				{
+					const std::string &symbol = tokens[i-1].text;
+					symbols[symbol] = name + "_user_" + symbol;
+					function = true;
+				}
+				++parentheses;
+			}
+			else if ( token == ")" ) --parentheses;
+			else if ( token == "[" ) ++brackets;
+			else if ( token == "]" ) --brackets;
+			else if ( braces == 0 && parentheses == 0 && brackets == 0 )
+			{
+				if ( token == "=" && !function && !initializer && i > declaration )
+				{
+					const std::string &symbol = tokens[i-1].text;
+					// Array declarations and aggregate initializers need a parser.
+					if ( symbol == "]" ) return false;
+					symbols[symbol] = name + "_user_" + symbol;
+					initializer = true;
+				}
+				else if ( token == "," && !function ) return false;
+				else if ( token == ";" )
+				{
+					if ( !function && !initializer && i > declaration )
+					{
+						const std::string &symbol = tokens[i-1].text;
+						if ( symbol == "]" ) return false;
+						symbols[symbol] = name + "_user_" + symbol;
+					}
+					declaration = i + 1; function = initializer = false;
+				}
+			}
+		}
+		if ( braces != 0 || parentheses != 0 || brackets != 0 || !symbols.count( "main" ) ) return false;
+		std::string result;
+		std::size_t pos = 0;
+		for ( std::size_t i = 0; i < tokens.size(); ++i )
+		{
+			const FragmentToken &token = tokens[i];
+			result.append( source, pos, token.begin - pos );
+			std::map<std::string, std::string>::const_iterator found = symbols.find( token.text );
+			result += found != symbols.end() && ( i == 0 || tokens[i-1].text != "." ) ? found->second : token.text;
+			pos = token.end;
+		}
+		result.append( source, pos, std::string::npos );
+		source.swap( result );
+		return true;
+	}
+}
+
+bool FeSdl3GpuContext::build_compositor_source_shader( const FeRenderGeometry &source,
+	const std::string &texture_function, const std::string &name, std::string &code,
+	std::vector<CustomUniformBinding> &uniforms, std::vector<CustomSamplerBinding> &samplers )
+{
+	if ( !source.shader || source.shader->get_type() != FeShader::Fragment ) return false;
+	std::string raw_source;
+	const std::string &path = source.shader->get_fragment_source_path();
+	if ( !path.empty() )
+	{
+		if ( !read_file_content( path, raw_source ) ) return false;
+	}
+	else raw_source = source.shader->get_fragment_source_code();
+	if ( raw_source.find( name ) != std::string::npos ) return false;
+
+	std::vector<ParsedCustomVarying> varyings;
+	std::vector<ParsedCustomUniform> parsed;
+	std::string body, stripped;
+	if ( !parse_custom_varyings( raw_source, varyings, stripped ) || !varyings.empty() ||
+		!parse_custom_uniforms( stripped, parsed, body ) ) return false;
+
+	std::ostringstream declarations;
+	std::map<std::string, std::string> symbols;
+	for ( const ParsedCustomUniform &uniform : parsed )
+	{
+		std::string symbol = name + "_uniform_" + uniform.name;
+		symbols[uniform.name] = symbol;
+		if ( uniform.sampler )
+		{
+			CustomSamplerBinding binding;
+			binding.name = uniform.name;
+			binding.slot = static_cast<int>( samplers.size() );
+			binding.compositor_source = true;
+			samplers.push_back( binding );
+			symbols[uniform.name] = "external_texture" + std::to_string( binding.slot );
+		}
+		else
+		{
+			if ( static_cast<int>( uniforms.size() ) >= FE_MAX_CUSTOM_SHADER_UNIFORMS ) return false;
+			CustomUniformBinding binding;
+			binding.name = uniform.name;
+			binding.type = uniform.type;
+			binding.default_value = uniform.default_value;
+			binding.slot = static_cast<int>( uniforms.size() );
+			binding.components = ( uniform.type == "float" || uniform.type == "int" || uniform.type == "bool" ) ? 1 :
+				( uniform.type == "vec2" ? 2 : uniform.type == "vec3" ? 3 : 4 );
+			binding.compositor_source = true;
+			uniforms.push_back( binding );
+			declarations << uniform.type << " " << symbol << " = " <<
+				build_custom_uniform_value( uniform.type, binding.slot, binding.components, uniform.default_value ) << ";\n";
+		}
+	}
+	// The same legacy fragment inputs as the builtin vertex shader.
+	for ( int i = 0; i < 8; ++i )
+		replace_all( body, "gl_TexCoord[" + std::to_string( i ) + "]", name + "_coord[" + std::to_string( i ) + "]" );
+	symbols["gl_Color"] = name + "_color";
+	symbols["gl_FragColor"] = name + "_result";
+	symbols["texture2D"] = texture_function;
+	// Redirect only a discard in main, then namespace the source program.
+	if ( !redirect_layer_discard( body, name + "_discarded" ) ||
+		!scope_compositor_fragment( body, name, symbols ) ) return false;
+	std::ostringstream fragment;
+	fragment << "\nvec4 " << name << "_coord[8];\nvec4 " << name << "_color, " << name << "_result;\nbool " << name << "_discarded;\n"
+		<< declarations.str() << body << "\nvec4 " << name << "_evaluate(vec2 uv, vec4 color)\n{\n"
+		<< "\t" << name << "_coord[0] = vec4(uv, 0.0, 1.0);\n"
+		<< "\tfor (int i = 1; i < 8; ++i) " << name << "_coord[i] = vec4(0.0);\n"
+		<< "\t" << name << "_color = color;\n\t" << name << "_result = vec4(0.0);\n\t" << name << "_discarded = false;\n\t"
+		<< name << "_user_main();\n\treturn " << name << "_discarded ? vec4(0.0) : " << name << "_result;\n}\n";
+	code = fragment.str();
+	return true;
+}
+
 bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	const FeRenderGeometry &image,
 	const std::string &source_id,
 	const std::string &raw_source,
 	std::string &source_code,
 	std::vector<CustomUniformBinding> &uniforms,
-	std::vector<CustomSamplerBinding> &samplers )
+	std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source, int compositor_flags )
 {
 	std::vector<ParsedCustomVarying> parsed_varyings;
 	std::string varying_stripped_source;
@@ -6516,6 +7160,15 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 
 	const std::string texture_function = get_shader_identifier( raw_source, "fe_texture2D" );
 	const std::string coverage_name = get_shader_identifier( raw_source, "fe_coverage" );
+	if ( compositor_source && !redirect_layer_discard( stripped_source, coverage_name + "_discarded" ) )
+		return false;
+	std::string compositor_code, compositor_name;
+	if ( compositor_source && compositor_source->shader )
+	{
+		compositor_name = get_shader_identifier( raw_source, "fe_compositor_source" );
+		if ( !build_compositor_source_shader( *compositor_source, texture_function, compositor_name,
+			compositor_code, uniforms, samplers ) ) return false;
+	}
 	const int coverage_slot = static_cast<int>( samplers.size() );
 	if ( image.cutout_mode != 0 )
 	{
@@ -6576,8 +7229,10 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 		shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv, float bias )\n{\n\treturn texture( sampler_value, uv, bias );\n}\n\n";
 	}
 
+	shader << compositor_code;
 	for ( const CustomSamplerBinding &sampler : samplers )
 	{
+		if ( sampler.compositor_source ) continue;
 		if ( sampler.current_texture )
 			shader << "#define " << sampler.name << " image_texture" << sampler.slot << "\n";
 		else
@@ -6585,8 +7240,9 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	}
 
 	for ( const CustomUniformBinding &uniform : uniforms )
-		shader << uniform.type << " " << uniform.name << " = " <<
-			build_custom_uniform_value( uniform.type, uniform.slot, uniform.components, uniform.default_value ) << ";\n";
+		if ( !uniform.compositor_source )
+			shader << uniform.type << " " << uniform.name << " = " <<
+				build_custom_uniform_value( uniform.type, uniform.slot, uniform.components, uniform.default_value ) << ";\n";
 
 	if ( image.uses_mask_shader() )
 	{
@@ -6632,7 +7288,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 		}
 	}
 	source_code = image.cutout_mode != 0
-		? add_alpha_coverage_shader( shader.str(), coverage_name, coverage_slot, image.uses_mask_shader() ) : shader.str();
+		? add_alpha_coverage_shader( shader.str(), coverage_name, coverage_slot, image.uses_mask_shader(), image.cutout_mode, compositor_flags, compositor_name ) : shader.str();
 	return true;
 }
 
@@ -6640,7 +7296,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader(
 	const FeRenderGeometry &image,
 	std::string &source_code,
 	std::vector<CustomUniformBinding> &uniforms,
-	std::vector<CustomSamplerBinding> &samplers )
+	std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source, int compositor_flags )
 {
 	uniforms.clear();
 	samplers.clear();
@@ -6650,7 +7306,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader(
 		if ( !image.uses_mask_shader() && image.cutout_mode == 0 && image.stencils.empty() && !uses_font_coverage( image ) ) return false;
 		const char *raw_source = FeBlend::get_default_shader_source( image.blend_mode );
 		if ( !raw_source ) raw_source = FeBlend::get_default_shader_source( FeBlend::Alpha );
-		return build_custom_fragment_shader_from_source( image, "image-mask", raw_source, source_code, uniforms, samplers );
+		return build_custom_fragment_shader_from_source( image, "image-mask", raw_source, source_code, uniforms, samplers, compositor_source, compositor_flags );
 	}
 
 	std::string raw_source;
@@ -6676,7 +7332,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader(
 		raw_source,
 		source_code,
 		uniforms,
-		samplers );
+		samplers, compositor_source, compositor_flags );
 }
 
 bool FeSdl3GpuContext::build_pbr_custom_fragment_shader(
@@ -7047,17 +7703,19 @@ void FeSdl3GpuContext::build_custom_uniform_data(
 	const FeRenderGeometry &image,
 	const std::vector<CustomUniformBinding> &uniforms,
 	std::vector<float> &data,
-	const FeShader *shader ) const
+	const FeShader *shader, const FeRenderGeometry *compositor_source ) const
 {
 	data.assign( FE_MAX_CUSTOM_SHADER_UNIFORMS * 5, 0.0f );
 
 	float image_width = 0.0f;
 	float image_height = 0.0f;
 	get_geometry_size( image, image_width, image_height );
-	const FeShader *uniform_shader = shader ? shader : image.shader;
-
+	float source_width = 0.0f, source_height = 0.0f;
+	if ( compositor_source ) get_geometry_size( *compositor_source, source_width, source_height );
 	for ( const CustomUniformBinding &uniform : uniforms )
 	{
+		const FeRenderGeometry &target = uniform.compositor_source && compositor_source ? *compositor_source : image;
+		const FeShader *uniform_shader = uniform.compositor_source ? target.shader : shader ? shader : image.shader;
 		const std::vector<float> *values =
 			uniform_shader ? uniform_shader->get_param( uniform.name.c_str() ) : nullptr;
 		float *slot = data.data() + ( uniform.slot * 4 );
@@ -7077,14 +7735,14 @@ void FeSdl3GpuContext::build_custom_uniform_data(
 		if ( uniform.name == "image_size" )
 		{
 			data[FE_MAX_CUSTOM_SHADER_UNIFORMS * 4 + uniform.slot] = 1.0f;
-			slot[ 0 ] = image_width;
-			slot[ 1 ] = image_height;
+			slot[ 0 ] = uniform.compositor_source ? source_width : image_width;
+			slot[ 1 ] = uniform.compositor_source ? source_height : image_height;
 		}
 		else if ( uniform.name == "texture_size" )
 		{
 			data[FE_MAX_CUSTOM_SHADER_UNIFORMS * 4 + uniform.slot] = 1.0f;
-			slot[ 0 ] = image.texture_width;
-			slot[ 1 ] = image.texture_height;
+			slot[ 0 ] = target.texture_width;
+			slot[ 1 ] = target.texture_height;
 		}
 	}
 }
@@ -7969,9 +8627,96 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 		}
 	}
 
+	std::vector<int> compositor_pairs;
+	std::vector<CustomShaderEntry *> compositor_shaders;
+	for ( const PreparedImage &image : prepared_images )
+		if ( image.geometry && image.geometry->cutout_mode == FeRenderCutoutApply )
+		{
+			compositor_pairs.resize( prepared_images.size(), -1 );
+			compositor_shaders.resize( prepared_images.size(), nullptr );
+			break;
+		}
+	if ( !compositor_pairs.empty() )
+	{
+		std::map<const void *, std::size_t> sources;
+		std::map<const void *, int> references;
+		for ( std::size_t i = 0; i < prepared_images.size(); ++i )
+		{
+			const FeRenderGeometry *geometry = prepared_images[i].geometry;
+			if ( !geometry ) continue;
+			if ( geometry->cutout_mode & FeRenderCutoutApply ) ++references[geometry->cutout_id];
+			if ( geometry->cutout_mode == FeRenderCutoutSource && geometry->image_id )
+			{
+				if ( sources.count( geometry->image_id ) ) sources[geometry->image_id] = prepared_images.size();
+				else sources[geometry->image_id] = i;
+			}
+		}
+		std::vector<CompositorBounds> bounds;
+		for ( std::size_t i = 0; i < prepared_images.size(); ++i )
+		{
+			const PreparedImage &frame = prepared_images[i];
+			if ( !frame.geometry || frame.geometry->cutout_mode != FeRenderCutoutApply ||
+				!frame.geometry->cutout_id || frame.zbuffer ||
+				!frame.geometry->stencils.empty() || frame.blend_mode != FeBlend::Alpha ||
+				!frame.custom_shader || frame.custom_shader->has_custom_vertex || !frame.gpu_texture ||
+				frame.geometry->texture_premultiplied || references[frame.geometry->cutout_id] != 1 ) continue;
+			std::map<const void *, std::size_t>::const_iterator found = sources.find( frame.geometry->cutout_id );
+			if ( found == sources.end() || found->second >= i ) continue;
+			std::size_t source_index = found->second;
+			const PreparedImage &source = prepared_images[source_index];
+			if ( !source.geometry || source.zbuffer ||
+				( source.geometry->custom_shader && ( !source.geometry->shader ||
+					source.geometry->shader->get_type() != FeShader::Fragment || !source.custom_shader ) ) ||
+				!source.geometry->stencils.empty() ||
+				source.blend_mode != FeBlend::Alpha || !source.gpu_texture ||
+				source.geometry->texture_premultiplied || !compositor_contains_source( *frame.geometry, *source.geometry ) ) continue;
+			if ( source.geometry->clip_enabled != frame.geometry->clip_enabled ||
+				( source.geometry->clip_enabled && (
+					source.geometry->clip_x != frame.geometry->clip_x || source.geometry->clip_y != frame.geometry->clip_y ||
+					source.geometry->clip_width != frame.geometry->clip_width || source.geometry->clip_height != frame.geometry->clip_height ) ) ) continue;
+			if ( bounds.empty() )
+			{
+				bounds.resize( prepared_images.size() );
+				for ( std::size_t j = 0; j < prepared_images.size(); ++j )
+					if ( prepared_images[j].geometry )
+						bounds[j] = get_compositor_bounds( *prepared_images[j].geometry, camera,
+							viewport_width, viewport_height, uniforms.plane_distance );
+			}
+			bool safe = true;
+			for ( std::size_t j = source_index + 1; j < i && safe; ++j )
+				if ( bounds[source_index].overlaps( bounds[j] ) ) safe = false;
+			if ( !safe ) continue;
+			FeSdl3GpuCoverageUniforms coverage = build_alpha_coverage_uniforms( *frame.geometry,
+				camera, viewport_width, viewport_height, uniforms.plane_distance );
+			if ( coverage.control[3] < 0.f ||
+				!build_compositor_color_plane( *source.geometry, camera, viewport_width, viewport_height,
+					uniforms.plane_distance, coverage ) ) continue;
+			int flags = prepare_compositor_mapping( *frame.geometry, coverage );
+			if ( compositor_uses_premultiplied( *frame.geometry, *source.geometry ) )
+				flags |= 16 | ( ( static_cast<int>( coverage.masks[2] ) & 3 ) << 5 );
+			compositor_shaders[i] = get_compositor_shader_entry( *frame.geometry, *source.geometry, flags );
+			if ( !compositor_shaders[i] ||
+				!compositor_samplers_ready( frame, source, *compositor_shaders[i] ) ) continue;
+			compositor_pairs[source_index] = static_cast<int>( i );
+			compositor_pairs[i] = static_cast<int>( source_index );
+		}
+	}
+
 	for ( std::size_t image_index = 0; image_index < prepared_images.size(); ++image_index )
 	{
-		const PreparedImage &image = prepared_images[image_index];
+		int pair = compositor_pairs.empty() ? -1 : compositor_pairs[image_index];
+		if ( pair > static_cast<int>( image_index ) ) continue;
+		PreparedImage composite;
+		const PreparedImage *prepared = &prepared_images[image_index];
+		if ( pair >= 0 && compositor_shaders[image_index] )
+		{
+			composite = *prepared;
+			composite.custom_shader = compositor_shaders[image_index];
+			if ( compositor_uses_premultiplied( *composite.geometry, *prepared_images[pair].geometry ) )
+				composite.blend_mode = FeBlend::Premultiplied;
+			prepared = &composite;
+		}
+		const PreparedImage &image = *prepared;
 		if ( !image.gpu_texture || image.vertex_count == 0 )
 			continue;
 		if ( image.geometry->uses_mask_shader() && !image.custom_shader && !image.skip_mask ) continue;
@@ -8069,7 +8814,8 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 				if ( !image.custom_shader->fragment_uniforms.empty() )
 				{
 					std::vector<float> fragment_uniform_data;
-					build_custom_uniform_data( *image.geometry, image.custom_shader->fragment_uniforms, fragment_uniform_data );
+					const FeRenderGeometry *source = pair >= 0 && pair < static_cast<int>( image_index ) ? prepared_images[pair].geometry : nullptr;
+					build_custom_uniform_data( *image.geometry, image.custom_shader->fragment_uniforms, fragment_uniform_data, nullptr, source );
 					SDL_PushGPUFragmentUniformData(
 						command_buffer,
 						0,
@@ -8110,8 +8856,16 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 		}
 		if ( image.custom_shader && image.custom_shader->uses_cutout )
 		{
-			const auto coverage = build_alpha_coverage_uniforms( *image.geometry,
+			FeSdl3GpuCoverageUniforms coverage = build_alpha_coverage_uniforms( *image.geometry,
 				camera, viewport_width, viewport_height, uniforms.plane_distance );
+			coverage.control[0] = static_cast<float>( 1u << static_cast<unsigned>( sample_count ) );
+			if ( pair >= 0 && pair < static_cast<int>( image_index ) )
+			{
+				const PreparedImage &source = prepared_images[pair];
+				build_compositor_color_plane( *source.geometry, camera, viewport_width,
+					viewport_height, uniforms.plane_distance, coverage );
+				prepare_compositor_mapping( *image.geometry, coverage );
+			}
 			SDL_PushGPUFragmentUniformData( command_buffer, 2, &coverage, sizeof( coverage ) );
 		}
 		push_stencil_uniforms( command_buffer, *image.geometry, camera, viewport_width, viewport_height, uniforms.plane_distance );
@@ -8170,25 +8924,27 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 					if ( !get_stencil_sampler( *image.geometry, sampler.stencil_texture, sampler_bindings[sampler.slot] ) ) { samplers_ready = false; break; }
 					continue;
 				}
+				const PreparedImage &owner = sampler.compositor_source && pair >= 0 ?
+					prepared_images[pair] : image;
 				SDL_GPUTexture *sampler_texture = nullptr;
-				bool sampler_repeated = image.texture_repeated;
-				bool sampler_smooth = image.texture_smooth;
-				bool sampler_mipmap = image.texture_mipmap;
-				bool sampler_aniso = image.geometry->texture_aniso;
+				bool sampler_repeated = owner.texture_repeated;
+				bool sampler_smooth = owner.texture_smooth;
+				bool sampler_mipmap = owner.texture_mipmap;
+				bool sampler_aniso = owner.geometry->texture_aniso;
 				const bool shader_uses_current_texture =
-					image.geometry && image.geometry->shader
-						? image.geometry->shader->uses_current_texture( sampler.name.c_str() )
+					owner.geometry && owner.geometry->shader
+						? owner.geometry->shader->uses_current_texture( sampler.name.c_str() )
 						: false;
 				FeImage *shader_image =
-					image.geometry && image.geometry->shader
-						? image.geometry->shader->get_texture_param_image( sampler.name.c_str() )
+					owner.geometry && owner.geometry->shader
+						? owner.geometry->shader->get_texture_param_image( sampler.name.c_str() )
 						: nullptr;
 				const bool use_current_texture = shader_uses_current_texture || !shader_image;
 
 				if ( sampler.coverage_texture )
 				{
 					sampler_texture = sampler.coverage_texture == 1 ? image.cutout_texture : image.gpu_texture;
-					sampler_smooth = sampler.coverage_texture == 1 && ( image.geometry->cutout_mode & FeRenderCutoutApply )
+					sampler_smooth = ( sampler.coverage_texture == 1 || sampler.coverage_texture == 3 ) && ( image.geometry->cutout_mode & FeRenderCutoutApply )
 						? image.geometry->cutout_plane.texture.smooth : image.texture_smooth;
 					if ( sampler.coverage_texture >= 3 )
 					{
@@ -8206,6 +8962,15 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 						sampler_mipmap = false;
 						sampler_aniso = false;
 					}
+					if ( sampler.coverage_texture == 1 && pair >= 0 && pair < static_cast<int>( image_index ) )
+					{
+						const PreparedImage &source = prepared_images[pair];
+						sampler_texture = source.gpu_texture;
+						sampler_repeated = source.texture_repeated;
+						sampler_smooth = source.texture_smooth;
+						sampler_mipmap = source.texture_mipmap;
+						sampler_aniso = source.geometry->texture_aniso;
+					}
 				}
 				else if ( sampler.mask_texture )
 				{
@@ -8219,7 +8984,7 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 				}
 				else if ( use_current_texture )
 				{
-					sampler_texture = image.gpu_texture;
+					sampler_texture = owner.gpu_texture;
 				}
 				else if ( shader_image )
 				{

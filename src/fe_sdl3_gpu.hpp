@@ -218,6 +218,7 @@ private:
 		std::string default_value;
 		int slot;
 		int components;
+		bool compositor_source = false;
 
 		CustomUniformBinding() : slot( 0 ), components( 0 ) {}
 	};
@@ -239,6 +240,7 @@ private:
 		int coverage_texture = 0;
 		int stencil_texture = 0;
 		bool mask_texture = false;
+		bool compositor_source = false;
 		FeImage *image;
 
 		CustomSamplerBinding() : slot( 0 ), current_texture( false ), image( nullptr ) {}
@@ -249,6 +251,7 @@ private:
 		std::string source_path;
 		unsigned long long source_stamp;
 		unsigned long long vertex_source_stamp;
+		unsigned long long compositor_source_stamp = 0;
 		bool uses_current_texture;
 		bool has_custom_vertex;
 		bool uses_cutout;
@@ -383,11 +386,13 @@ private:
 	void release_builtin_shader( BuiltinShaderEntry &entry );
 	CustomShaderEntry *get_custom_shader_entry( const FeRenderGeometry &image, bool *pending = nullptr );
 	CustomShaderEntry *get_mask_shader_entry( const FeRenderGeometry &image );
+	CustomShaderEntry *get_compositor_shader_entry( const FeRenderGeometry &image, const FeRenderGeometry &source, int flags );
+	bool compositor_samplers_ready( const PreparedImage &frame, const PreparedImage &source, const CustomShaderEntry &shader );
 	void prepare_pipelines( SDL_GPUTextureFormat );
 	CustomShaderEntry *get_builtin_blend_shader_entry( int blend_mode, const FeRenderGeometry &image );
 	PbrCustomShaderEntry *get_pbr_custom_shader_entry( const FeRenderGeometry &image );
 	BuiltinShaderEntry *get_fast_builtin_shader_entry( int blend_mode );
-	bool create_custom_shader_entry( const FeRenderGeometry &image, CustomShaderEntry &entry );
+	bool create_custom_shader_entry( const FeRenderGeometry &image, CustomShaderEntry &entry, const FeRenderGeometry *compositor_source = nullptr, int compositor_flags = 0 );
 	bool create_builtin_blend_shader_entry( int blend_mode, const FeRenderGeometry &image, CustomShaderEntry &entry );
 	bool create_pbr_custom_shader_entry( const FeRenderGeometry &image, PbrCustomShaderEntry &entry );
 	void add_stencil_shader( const FeRenderGeometry &image, std::string &source,
@@ -400,6 +405,9 @@ private:
 		const std::string &raw_source,
 		std::string &source_code,
 		std::vector<CustomUniformBinding> &uniforms,
+		std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source = nullptr, int compositor_flags = 0 );
+	bool build_compositor_source_shader( const FeRenderGeometry &source, const std::string &texture_function,
+		const std::string &name, std::string &code, std::vector<CustomUniformBinding> &uniforms,
 		std::vector<CustomSamplerBinding> &samplers );
 	bool build_custom_vertex_shader(
 		const FeRenderGeometry &image,
@@ -409,7 +417,7 @@ private:
 		const FeRenderGeometry &image,
 		std::string &source_code,
 		std::vector<CustomUniformBinding> &uniforms,
-		std::vector<CustomSamplerBinding> &samplers );
+		std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source = nullptr, int compositor_flags = 0 );
 	bool build_pbr_custom_fragment_shader(
 		const FeRenderGeometry &image,
 		const std::string &source_id,
@@ -421,7 +429,7 @@ private:
 		const FeRenderGeometry &image,
 		const std::vector<CustomUniformBinding> &uniforms,
 		std::vector<float> &data,
-		const FeShader *shader = nullptr ) const;
+		const FeShader *shader = nullptr, const FeRenderGeometry *compositor_source = nullptr ) const;
 	bool has_pending_textures( const FeRenderSurfaceFrame &surface ) const;
 	bool render_surface_frames( SDL_GPUCommandBuffer *command_buffer, std::vector<SDL_GPUBuffer *> *temporary_pbr_buffers );
 	bool render_prepared_geometry_batch(
