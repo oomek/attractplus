@@ -130,6 +130,7 @@ Target;规则的目标
 Title;标题
 Game Stats;游戏统计数据
 Video Decoder;视频解码
+Resolution;分辨率
 Window Mode;窗口模式
 Added $1 Collection/Romlist entries;已添加 $1 收藏/ROM 列表条目
 
@@ -529,6 +530,7 @@ _help_misc_startup_mode;设置 Attract-Mode Plus 首次启动时应执行的操�
 _help_misc_track_usage;配置 Attract-Mode Plus 是否应跟踪使用情况(每款游戏的游玩时间和游玩次数)
 _help_misc_ui_color;选择 Attract-Mode Plus 用户界面使用的颜色
 _help_misc_video_decoder;配置用于视频播放的解码器(如果有多个解码器可用)
+_help_misc_resolution;选择全屏分辨率。默认使用系统显示模式。
 _help_misc_window_mode;设置 Attract-Mode Plus 是全屏显示还是窗口化运行
 _help_plugin_command;与此插件关联的可执行文件
 _help_plugin_enabled;设置此插件是否启用

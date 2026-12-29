@@ -130,6 +130,7 @@ Target;ルールのターゲット
 Title;タイトル(Title)
 Game Stats;ゲーム統計
 Video Decoder;ビデオデコーダー
+Resolution;解像度
 Window Mode;スクリーンモードー
 Added $1 Collection/Romlist entries;$1 個のコレクション/ROMリストエントリを追加しました。
 
@@ -529,6 +530,7 @@ _help_misc_startup_mode;Attract-Mode Plus の初回起動時の動作を設定�
 _help_misc_track_usage;ゲームのプレイ内容(プレイ数,プレイ時間)を記録するかを設定します.
 _help_misc_ui_color;Attract-Mode Plus のユーザーインターフェースで使用する色を選択します
 _help_misc_video_decoder;ビデオ再生に使用するデコーダーを設定します (複数のデコーダーが利用可能な場合)
+_help_misc_resolution;フルスクリーンの解像度を選択します。デフォルトではシステムの表示モードを使用します。
 _help_misc_window_mode;.Attract-Mode Plus がウィンドウモードで起動するかフルスクリーンモードで起動するかを設定します
 _help_plugin_command;プラグインのコマンドを設定します
 _help_plugin_enabled;プラグインを使うかを設定します

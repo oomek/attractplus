@@ -153,6 +153,7 @@ public:
 		ConfirmExit,
 		MouseThreshold,
 		JoystickThreshold,
+		Resolution,
 		WindowMode,
 		ScreenRotation,
 		AntiAliasing,
@@ -276,6 +277,7 @@ private:
 	bool m_quick_menu;
 	bool m_track_usage;
 	bool m_multimon;
+	std::string m_resolution;
 	WindowType m_window_mode;
 	bool m_smooth_images;
 	FilterWrapModeType m_filter_wrap_mode;
@@ -574,6 +576,7 @@ public:
 
 	bool get_multimon() const;
 	WindowType get_window_mode() const;
+	std::string get_effective_resolution() const;
 	RotationState get_screen_rotation() const;
 	int get_antialiasing() const;
 	int get_anisotropic() const;

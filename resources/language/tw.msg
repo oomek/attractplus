@@ -130,6 +130,7 @@ Target;目標
 Title;標題
 Game Stats;遊戲統計數據
 Video Decoder;視訊解碼器
+Resolution;解析度
 Window Mode;顯示模式
 Added $1 Collection/Romlist entries;已新增 $1 收藏/ROM 清單條目
 
@@ -529,6 +530,7 @@ _help_misc_startup_mode;設定 Attract-Mode Plus 啟動時所要顯示的選單�
 _help_misc_track_usage;設定 Attract-Mode Plus 是否要記錄使用狀況 (每個遊戲的遊戲時間及遊戲次數)
 _help_misc_ui_color;選擇在 Attract-Mode Plus 的使用者介面中使用的顏色
 _help_misc_video_decoder;設定視訊播放時所要使用的解碼器 (若存在多個解碼器)
+_help_misc_resolution;選擇全螢幕解析度。預設使用系統顯示模式。
 _help_misc_window_mode;設定 Attract-Mode Plus 所要使用的顯示模式
 _help_plugin_command;這個外掛所關聯的外部執行檔
 _help_plugin_enabled;設定這個外掛是否要啟用

@@ -332,6 +332,7 @@ int main(int argc, char *argv[])
 			// Enter config mode
 			//
 			int old_mode = feSettings.get_window_mode();
+			std::string old_resolution = feSettings.get_effective_resolution();
 			int old_aa = feSettings.get_antialiasing();
 			int old_queue_size = feSettings.get_frame_queue_size();
 			int old_multimon = feSettings.get_multimon();
@@ -345,12 +346,24 @@ int main(int argc, char *argv[])
 
 				// Recreate window if the window mode changed
 				if (( feSettings.get_window_mode() != old_mode )
+					|| ( feSettings.get_effective_resolution() != old_resolution )
 					|| ( feSettings.get_antialiasing() != old_aa )
 					|| ( feSettings.get_frame_queue_size() != old_queue_size )
 					|| ( feSettings.get_multimon() != old_multimon ))
 				{
+					// KMS/DRM must recreate the Vulkan instance to change the physical display mode.
+					if ( fe_is_sdl_backend_kmsdrm() && feSettings.get_effective_resolution() != old_resolution )
+					{
+						if ( !feVM.reset_gpu_device() )
+							return 1;
+					}
 					window.on_exit();
 					window.initial_create();
+					if ( !window.isOpen() )
+					{
+						FeLog() << "ERROR: Failed to recreate the frontend SDL window." << std::endl;
+						return 1;
+					}
 					feSettings.reset_input();
 					feVM.init_monitors();
 				}
@@ -746,6 +759,7 @@ int main(int argc, char *argv[])
 				case FeInputMap::ReloadConfig:
 				{
 					int old_mode = feSettings.get_window_mode();
+					std::string old_resolution = feSettings.get_effective_resolution();
 					int old_aa = feSettings.get_antialiasing();
 					int old_queue_size = feSettings.get_frame_queue_size();
 					int old_multimon = feSettings.get_multimon();
@@ -758,12 +772,24 @@ int main(int argc, char *argv[])
 
 					// Recreate window if the window mode changed
 					if (( feSettings.get_window_mode() != old_mode )
+						|| ( feSettings.get_effective_resolution() != old_resolution )
 						|| ( feSettings.get_antialiasing() != old_aa )
 						|| ( feSettings.get_frame_queue_size() != old_queue_size )
 						|| ( feSettings.get_multimon() != old_multimon ))
 					{
+						// KMS/DRM must recreate the Vulkan instance to change the physical display mode.
+						if ( fe_is_sdl_backend_kmsdrm() && feSettings.get_effective_resolution() != old_resolution )
+						{
+							if ( !feVM.reset_gpu_device() )
+								return 1;
+						}
 						window.on_exit();
 						window.initial_create();
+						if ( !window.isOpen() )
+						{
+							FeLog() << "ERROR: Failed to recreate the frontend SDL window." << std::endl;
+							return 1;
+						}
 						feVM.init_monitors();
 					}
 

@@ -258,6 +258,34 @@ namespace
 		return slot.inverted[axis] ? static_cast<Sint16>( -1 - value ) : value;
 	}
 
+	std::string sdl_resolution_name( const SDL_DisplayMode &mode )
+	{
+		return std::to_string( mode.w ) + "x" + std::to_string( mode.h );
+	}
+
+	bool get_sdl_resolution( const std::string &resolution, SDL_DisplayMode &mode )
+	{
+		SDL_DisplayID display = SDL_GetPrimaryDisplay();
+		int count = 0;
+		SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes( display, &count );
+		if ( !modes ) return false;
+
+		const SDL_DisplayMode *desktop = SDL_GetDesktopDisplayMode( display );
+		float refresh = desktop ? desktop->refresh_rate : 0.f;
+		bool found = false;
+		for ( int i = 0; i < count; ++i )
+		{
+			if ( sdl_resolution_name( *modes[i] ) != resolution ) continue;
+			if ( !found || ( refresh > 0.f && std::abs( modes[i]->refresh_rate - refresh ) < std::abs( mode.refresh_rate - refresh ) ) )
+			{
+				mode = *modes[i];
+				found = true;
+			}
+		}
+		SDL_free( modes );
+		return found;
+	}
+
 	bool get_sdl_desktop_geometry( bool do_multimon, FeVideoMode &mode, Vec2i &position )
 	{
 		int display_count = 0;
@@ -1132,6 +1160,22 @@ void FeWindow::set_window_position( const FeWindowPosition &pos )
 	m_win_pos = pos;
 }
 
+void FeWindow::get_resolutions( std::vector<std::string> &resolutions )
+{
+	resolutions.clear();
+	resolutions.push_back( "default" );
+	int count = 0;
+	SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes( SDL_GetPrimaryDisplay(), &count );
+	if ( !modes ) return;
+	for ( int i = 0; i < count; ++i )
+	{
+		std::string resolution = sdl_resolution_name( *modes[i] );
+		if ( std::find( resolutions.begin(), resolutions.end(), resolution ) == resolutions.end() )
+			resolutions.push_back( resolution );
+	}
+	SDL_free( modes );
+}
+
 void FeWindow::initial_create()
 {
 	m_pending_hat_id = 0;
@@ -1293,6 +1337,18 @@ void FeWindow::initial_create()
 		vm.size.y = m_win_pos.m_size.y;
 	}
 
+	SDL_DisplayMode resolution_mode = {};
+	bool use_resolution = false;
+	std::string resolution = m_fes.get_effective_resolution();
+	if ( sdl_video_ready && m_win_mode == FeSettings::Fullscreen && !do_multimon && resolution != "default" )
+	{
+		use_resolution = get_sdl_resolution( resolution, resolution_mode );
+		if ( use_resolution )
+			vm.size = Vec2u( resolution_mode.w, resolution_mode.h );
+		else
+			FeLog() << "WARNING: Resolution " << resolution << " is unavailable. Using default resolution." << std::endl;
+	}
+
 	Vec2i wsize( static_cast<int>( vm.size.x ), static_cast<int>( vm.size.y ) );
 
 #if defined(SDL_PLATFORM_WINDOWS)
@@ -1342,7 +1398,7 @@ void FeWindow::initial_create()
 #if defined(SDL_PLATFORM_LINUX)
 					( fe_get_sdl_video_driver_name() != "wayland" ) &&
 #endif
-					( m_win_mode == FeSettings::Fullscreen ) )
+					( m_win_mode == FeSettings::Fullscreen ) && !use_resolution )
 					flags = static_cast<SDL_WindowFlags>( flags | SDL_WINDOW_FULLSCREEN );
 				else if (
 #if defined(SDL_PLATFORM_LINUX)
@@ -1366,6 +1422,20 @@ void FeWindow::initial_create()
 				else
 					SDL_SetWindowPosition( sdl_window, wpos.x, wpos.y );
 #endif
+
+				if ( use_resolution )
+				{
+					if ( !SDL_SetWindowFullscreenMode( sdl_window, &resolution_mode ) ||
+						!SDL_SetWindowFullscreen( sdl_window, true ) || !SDL_SyncWindow( sdl_window ) )
+					{
+						FeLog() << "WARNING: Unable to set fullscreen resolution " << resolution << ": " << SDL_GetError() << std::endl;
+						SDL_SetWindowFullscreenMode( sdl_window, nullptr );
+						SDL_SetWindowFullscreen( sdl_window, true );
+						SDL_SyncWindow( sdl_window );
+					}
+					SDL_GetWindowSize( sdl_window, &wsize.x, &wsize.y );
+					vm.size = Vec2u( wsize.x, wsize.y );
+				}
 
 				if ( !m_gpu_context.claim_window( sdl_window ) )
 				{

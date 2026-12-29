@@ -130,6 +130,7 @@ Target;규칙의 대상
 Title;제목(Title)
 Game Stats;게임 통계
 Video Decoder;비디오 디코더
+Resolution;해상도
 Window Mode;화면 모드
 Added $1 Collection/Romlist entries;$1 컬렉션/Romlist 항목을 추가했습니다.
 
@@ -529,6 +530,7 @@ _help_misc_startup_mode;프로그램이 처음 실행될 때 무엇을 해야하
 _help_misc_track_usage;플레이 내역 (플레이 횟수, 시간) 을 기록할지 설정합니다.
 _help_misc_ui_color;Attract-Mode Plus의 사용자 인터페이스에 사용할 색상을 선택하세요.
 _help_misc_video_decoder;영상을 재생하는 데 사용할 디코더를 선택합니다
+_help_misc_resolution;전체 화면 해상도를 선택합니다. 기본값은 시스템 디스플레이 모드를 사용합니다.
 _help_misc_window_mode;창 모드로 동작할지 전체 화면으로 동작할지를 설정합니다.
 _help_plugin_command;플러그 인의 실행 파일을 지정합니다
 _help_plugin_enabled;플러그 인을 사용할 지 여부를 설정합니다

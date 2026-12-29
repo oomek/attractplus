@@ -456,6 +456,7 @@ public:
 class FeMiscMenu : public FeBaseConfigMenu
 {
 	std::vector<FeLanguage> m_languages;
+	std::vector<std::string> m_resolutions;
 
 public:
 	void get_options( FeConfigContext &ctx );

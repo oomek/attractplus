@@ -385,6 +385,7 @@ FeSettings::FeSettings( const std::string &config_path ):
 	m_quick_menu( true ),
 	m_track_usage( true ),
 	m_multimon( false ),
+	m_resolution( "default" ),
 #if defined(SDL_PLATFORM_LINUX)
 	m_window_mode( Fullscreen ),
 #else
@@ -455,6 +456,7 @@ void FeSettings::clear()
 
 void FeSettings::load()
 {
+	m_resolution = "default";
 	m_frame_queue_size = 1;
 	set_info( CacheMBytes, as_str( m_cache_mbytes ) );
 	m_cache_mbytes_configured = false;
@@ -592,6 +594,7 @@ const char *FeSettings::configSettingStrings[] =
 	"confirm_exit",
 	"mouse_threshold",
 	"joystick_threshold",
+	"resolution",
 	"window_mode",
 	"screen_rotation",
 	"anti_aliasing",
@@ -3502,6 +3505,13 @@ FeSettings::WindowType FeSettings::get_window_mode() const
 	return m_window_mode;
 }
 
+std::string FeSettings::get_effective_resolution() const
+{
+	if ( m_multimon || ( m_window_mode != Fullscreen && !fe_runtime_force_fullscreen() ) )
+		return "default";
+	return m_resolution;
+}
+
 FeSettings::RotationState FeSettings::get_screen_rotation() const
 {
 	return m_screen_rotation;
@@ -3596,6 +3606,8 @@ const std::string FeSettings::get_info( int index ) const
 		return as_str( m_mouse_thresh );
 	case JoystickThreshold:
 		return as_str( m_joy_thresh );
+	case Resolution:
+		return m_resolution;
 	case WindowMode:
 		return windowModeTokens[ m_window_mode ];
 	case ScreenRotation:
@@ -3832,6 +3844,10 @@ bool FeSettings::set_info( int index, const std::string &value )
 
 	case JoystickThreshold:
 		m_joy_thresh = std::clamp( as_int( value ), 1, 100 );
+		break;
+
+	case Resolution:
+		m_resolution = value.empty() ? "default" : value;
 		break;
 
 	case WindowMode:

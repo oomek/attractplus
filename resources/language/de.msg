@@ -130,6 +130,7 @@ Target;Ziel
 Title;Titel
 Game Stats;Spielstatistiken
 Video Decoder;Videodecoder
+Resolution;Auflösung
 Window Mode;Fenstermodus
 Added $1 Collection/Romlist entries;$1 Sammlungs-/ROM-Listeneinträge hinzugefügt
 
@@ -529,6 +530,7 @@ _help_misc_startup_mode;Wähle, was passieren soll, wenn Attract-Mode Plus das e
 _help_misc_track_usage;Konfiguriere, ob Attract-Mode Plus die Nutzung protokollieren soll (Gesamtspielzeit und Anzahl der Spielestarts pro Spiel)
 _help_misc_ui_color;Wählen Sie die Farbe aus, die in der Benutzeroberfläche von Attract-Mode Plus verwendet werden soll
 _help_misc_video_decoder;Konfiguriere den Decoder für die Video Wiedergabe (falls mehrere Decoder verfügbar sind)
+_help_misc_resolution;Vollbildauflösung auswählen. Die Grundeinstellung verwendet den Anzeigemodus des Systems.
 _help_misc_window_mode;Lege fest, ob Attract-Mode Plus in einem Fenster läuft oder den Bildschirm füllt
 _help_plugin_command;Die ausführbare Datei, welche mit diesem Plugin verknüpft ist
 _help_plugin_enabled;Festlegen, ob dieses Plugin aktiviert ist

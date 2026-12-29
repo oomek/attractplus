@@ -23,6 +23,7 @@
 #include "fe_config.hpp"
 #include "fe_info.hpp"
 #include "fe_settings.hpp"
+#include "fe_window.hpp"
 #include "fe_joystick.hpp"
 #include "fe_util.hpp"
 #include "fe_vm.hpp"
@@ -1773,6 +1774,13 @@ void FeMiscMenu::get_options( FeConfigContext &ctx )
 
 	// ---------------------------------------------------------------------------------
 
+	FeWindow::get_resolutions( m_resolutions );
+	std::vector<std::string> resolutions = m_resolutions;
+	resolutions[0] = _( "Default" );
+	std::vector<std::string>::iterator resolution = std::find( m_resolutions.begin(), m_resolutions.end(), ctx.fe_settings.get_info( FeSettings::Resolution ) );
+	int resolution_index = resolution == m_resolutions.end() ? 0 : static_cast<int>( resolution - m_resolutions.begin() );
+	ctx.add_opt( Opt::LIST, _( "Resolution" ), resolutions[resolution_index], _( "_help_misc_resolution" ) )->append_vlist( resolutions );
+
 	if ( !fe_runtime_force_fullscreen() )
 	{
 		std::vector<std::string> win_modes = _( FeSettings::windowModeDispTokens );
@@ -1849,6 +1857,7 @@ bool FeMiscMenu::save( FeConfigContext &ctx )
 	int i=0;
 	ctx.fe_settings.set_language( m_languages[ ctx.opt_list[i++].get_vindex() ].language );
 	ctx.fe_settings.set_info( FeSettings::UIColor, FeSettings::uiColorTokens[ ctx.opt_list[i++].get_vindex() ] );
+	ctx.fe_settings.set_info( FeSettings::Resolution, m_resolutions[ ctx.opt_list[i++].get_vindex() ] );
 	if ( !fe_runtime_force_fullscreen() )
 		ctx.fe_settings.set_info( FeSettings::WindowMode, FeSettings::windowModeTokens[ ctx.opt_list[i++].get_vindex() ] );
 	ctx.fe_settings.set_info( FeSettings::StartupMode, FeSettings::startupTokens[ ctx.opt_list[i++].get_vindex() ] );

@@ -133,6 +133,7 @@ public:
 	~FeWindow();
 
 	void set_window_position( const FeWindowPosition &pos );
+	static void get_resolutions( std::vector<std::string> &resolutions );
 	void initial_create();		// first time window creation
 	bool run();						// run the currently selected game (blocking). returns false if window closed in the interim
 	void on_exit();				// called before exiting frontend

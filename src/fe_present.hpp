@@ -335,6 +335,7 @@ public:
 
 	virtual void clear_layout();
 	virtual void clear_resources();
+	bool reset_gpu_device();
 
 	void init_monitors();
 

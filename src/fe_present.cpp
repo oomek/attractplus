@@ -512,6 +512,14 @@ void FePresent::clear_resources()
 	m_logo_full_image = NULL;
 }
 
+bool FePresent::reset_gpu_device()
+{
+	on_transition( EndLayout, FromToNoValue );
+	clear_resources();
+	m_window.get_gpu_context().shutdown();
+	return m_window.get_gpu_context().initialize();
+}
+
 //
 // Clear layout-specific resources
 //
