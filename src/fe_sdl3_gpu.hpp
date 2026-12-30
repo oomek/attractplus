@@ -250,6 +250,27 @@ private:
 		CustomSamplerBinding() : slot( 0 ), current_texture( false ), image( nullptr ) {}
 	};
 
+	struct FragmentShaderSource
+	{
+		std::string path;
+		std::string code;
+		bool custom = false;
+	};
+
+	struct FragmentShaderSpec
+	{
+		FragmentShaderSource image;
+		FragmentShaderSource compositor;
+		bool composited = false;
+		bool masked = false;
+		bool custom_shader = false;
+		bool font_coverage = false;
+		bool mask_mesh = false;
+		int blend_mode = 0;
+		int cutout_mode = 0;
+		std::size_t stencil_count = 0;
+	};
+
 	struct PipelineJob
 	{
 		struct Item
@@ -259,6 +280,8 @@ private:
 			SDL_GPUGraphicsPipeline *pipeline = nullptr;
 		};
 		std::vector<Item> items;
+		std::vector<CustomUniformBinding> fragment_uniforms;
+		std::vector<CustomSamplerBinding> fragment_samplers;
 		SDL_GPUShader *vertex_shader = nullptr, *fragment_shader = nullptr;
 		bool success = false;
 		std::promise<void> finished;
@@ -425,29 +448,31 @@ private:
 	bool create_custom_shader_entry( const FeRenderGeometry &image, CustomShaderEntry &entry, const FeRenderGeometry *compositor_source = nullptr, int compositor_flags = 0 );
 	bool create_builtin_blend_shader_entry( int blend_mode, const FeRenderGeometry &image, CustomShaderEntry &entry );
 	bool create_pbr_custom_shader_entry( const FeRenderGeometry &image, PbrCustomShaderEntry &entry );
-	void add_stencil_shader( const FeRenderGeometry &image, std::string &source,
+	static void add_stencil_shader( std::size_t stencil_count, std::string &source,
 		std::vector<CustomSamplerBinding> &samplers, int first_slot = 0 );
 	bool get_stencil_sampler( const FeRenderGeometry &image, int index, SDL_GPUTextureSamplerBinding &binding );
 	bool create_fast_builtin_shader_entry( int blend_mode, BuiltinShaderEntry &entry );
-	bool build_custom_fragment_shader_from_source(
-		const FeRenderGeometry &image,
+	static FragmentShaderSpec make_fragment_shader_spec( const FeRenderGeometry &image, const FeRenderGeometry *compositor_source = nullptr );
+	static bool read_fragment_shader_source( const FragmentShaderSource &source, std::string &raw_source );
+	static bool build_custom_fragment_shader_from_source(
+		const FragmentShaderSpec &spec,
 		const std::string &source_id,
 		const std::string &raw_source,
 		std::string &source_code,
 		std::vector<CustomUniformBinding> &uniforms,
-		std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source = nullptr, int compositor_flags = 0 );
-	bool build_compositor_source_shader( const FeRenderGeometry &source, const std::string &texture_function,
+		std::vector<CustomSamplerBinding> &samplers, int compositor_flags = 0 );
+	static bool build_compositor_source_shader( const FragmentShaderSource &source, const std::string &texture_function,
 		const std::string &name, std::string &code, std::vector<CustomUniformBinding> &uniforms,
 		std::vector<CustomSamplerBinding> &samplers );
 	bool build_custom_vertex_shader(
 		const FeRenderGeometry &image,
 		std::string &source_code,
 		std::vector<CustomUniformBinding> &uniforms );
-	bool build_custom_fragment_shader(
-		const FeRenderGeometry &image,
+	static bool build_custom_fragment_shader(
+		const FragmentShaderSpec &spec,
 		std::string &source_code,
 		std::vector<CustomUniformBinding> &uniforms,
-		std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source = nullptr, int compositor_flags = 0 );
+		std::vector<CustomSamplerBinding> &samplers, int compositor_flags = 0 );
 	bool build_pbr_custom_fragment_shader(
 		const FeRenderGeometry &image,
 		const std::string &source_id,

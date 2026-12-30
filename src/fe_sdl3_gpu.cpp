@@ -6408,6 +6408,11 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_compositor_shader_ent
 		}
 		entry.fragment_shader = entry.pipeline_job->fragment_shader;
 		entry.vertex_shader = entry.pipeline_job->vertex_shader;
+		entry.fragment_uniforms = std::move( entry.pipeline_job->fragment_uniforms );
+		entry.fragment_samplers = std::move( entry.pipeline_job->fragment_samplers );
+		entry.uses_current_texture = false;
+		for ( const CustomSamplerBinding &sampler : entry.fragment_samplers )
+			if ( sampler.name == "texture" ) entry.uses_current_texture = true;
 		entry.pipeline_job.reset();
 		entry.compiling = false;
 		FeDebug() << "SDL: custom_shader: ready " << entry.source_path << std::endl;
@@ -6769,10 +6774,10 @@ bool FeSdl3GpuContext::create_fast_builtin_shader_entry( int blend_mode, Builtin
 	return true;
 }
 
-void FeSdl3GpuContext::add_stencil_shader( const FeRenderGeometry &image, std::string &source,
+void FeSdl3GpuContext::add_stencil_shader( std::size_t stencil_count, std::string &source,
 	std::vector<CustomSamplerBinding> &samplers, int first_slot )
 {
-	if ( image.stencils.empty() ) return;
+	if ( stencil_count == 0 ) return;
 	const std::string name = get_shader_identifier( source, "fe_stencil" );
 	const auto main = source.rfind( "void main()" );
 	if ( main != std::string::npos ) source.replace( main, 11, "void " + name + "_main()" );
@@ -6784,12 +6789,12 @@ void FeSdl3GpuContext::add_stencil_shader( const FeRenderGeometry &image, std::s
 	helpers.insert( begin,
 		"struct fe_coverage_Shape { vec4 control; vec4 masks; fe_coverage_Plane planes[4]; vec4 source_color; fe_coverage_Plane color_plane; vec4 color_u; vec4 color_v; };\n"
 		"layout(set = 3, binding = 3, std140) uniform fe_coverage_Uniforms { fe_coverage_Shape shapes["
-		+ std::to_string( image.stencils.size() ) + "]; } fe_coverage;\nint fe_coverage_index;\n" );
+		+ std::to_string( stencil_count ) + "]; } fe_coverage;\nint fe_coverage_index;\n" );
 	replace_all( helpers, "fe_coverage.", "fe_coverage.shapes[fe_coverage_index]." );
 	replace_all( helpers, "fe_coverage", name );
 	std::ostringstream wrapper;
 	wrapper << "\nvoid main()\n{\n\tgl_SampleMask[0] = 1 << gl_SampleID;\n";
-	for ( std::size_t i = 0; i < image.stencils.size(); ++i )
+	for ( std::size_t i = 0; i < stencil_count; ++i )
 	{
 		const int slot = first_slot + static_cast<int>( samplers.size() );
 		for ( int j = 0; j < 2; ++j )
@@ -6842,9 +6847,13 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 	std::string fragment_source_code;
 	std::vector<CustomUniformBinding> fragment_uniforms;
 	std::vector<CustomSamplerBinding> fragment_samplers;
-	if ( !build_custom_fragment_shader( image, fragment_source_code, fragment_uniforms, fragment_samplers, compositor_source, compositor_flags ) )
-		return false;
-	add_stencil_shader( image, fragment_source_code, fragment_samplers );
+	const FragmentShaderSpec shader_spec = make_fragment_shader_spec( image, compositor_source );
+	if ( !async_pipeline )
+	{
+		if ( !build_custom_fragment_shader( shader_spec, fragment_source_code, fragment_uniforms, fragment_samplers, compositor_flags ) )
+			return false;
+		add_stencil_shader( shader_spec.stencil_count, fragment_source_code, fragment_samplers );
+	}
 
 	const std::string fragment_source_id =
 		image.shader && !image.shader->get_fragment_source_path().empty()
@@ -7092,16 +7101,21 @@ vec2 map_coord(vec3 p,int i)
 	{
 		const auto job = entry.pipeline_job;
 		SDL_GPUDevice *device = m_device;
-		FeResourceCache::get().submit( [job, device, fragment_source_id, fragment_source_code,
+		FeResourceCache::get().submit( [job, device, fragment_source_id, shader_spec, compositor_flags,
 			compositor_vertex_code, fragment_info, vertex_shader]()
 		{
 			try
 			{
 				do
 				{
+					std::string fragment_source_code;
+					if ( !build_custom_fragment_shader( shader_spec, fragment_source_code, job->fragment_uniforms,
+						job->fragment_samplers, compositor_flags ) ) break;
+					add_stencil_shader( shader_spec.stencil_count, fragment_source_code, job->fragment_samplers );
 					ShaderBlob fragment = {};
 					if ( !compile_shader_blob( fragment_source_id, fragment_source_code, false, fragment ) ) break;
 					SDL_GPUShaderCreateInfo fi = fragment_info;
+					fi.num_samplers = static_cast<Uint32>( job->fragment_samplers.size() );
 					fi.code_size = fragment.code.size();
 					fi.code = fragment.code.data();
 					fi.entrypoint = fragment.entrypoint;
@@ -7159,7 +7173,7 @@ bool FeSdl3GpuContext::create_builtin_blend_shader_entry( int blend_mode, const 
 	std::vector<CustomUniformBinding> fragment_uniforms;
 	std::vector<CustomSamplerBinding> fragment_samplers;
 	if ( !build_custom_fragment_shader_from_source(
-		image,
+		make_fragment_shader_spec( image ),
 		entry.source_path,
 		std::string( raw_source ),
 		fragment_source_code,
@@ -7304,7 +7318,7 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 		return false;
 	}
 	if ( !shader ) fragment_source_code = raw_source;
-	add_stencil_shader( image, fragment_source_code, fragment_samplers, FE_RENDER_PBR_TEXTURE_COUNT );
+	add_stencil_shader( image.stencils.size(), fragment_source_code, fragment_samplers, FE_RENDER_PBR_TEXTURE_COUNT );
 
 	ShaderBlob fragment_blob = {};
 	if ( !compile_shader_blob( source_id, fragment_source_code, false, fragment_blob,
@@ -7438,7 +7452,7 @@ bool FeSdl3GpuContext::create_pbr_custom_shader_entry( const FeRenderGeometry &i
 	{
 		std::string source = build_pbr_prepass_fragment_shader();
 		std::vector<CustomSamplerBinding> samplers( fragment_samplers.size() - image.stencils.size() * 2 );
-		add_stencil_shader( image, source, samplers, FE_RENDER_PBR_TEXTURE_COUNT );
+		add_stencil_shader( image.stencils.size(), source, samplers, FE_RENDER_PBR_TEXTURE_COUNT );
 		ShaderBlob blob = {};
 		if ( !compile_shader_blob( entry.source_path + "|prepass", source, false, blob ) )
 		{
@@ -7607,18 +7621,53 @@ namespace
 	}
 }
 
-bool FeSdl3GpuContext::build_compositor_source_shader( const FeRenderGeometry &source,
+FeSdl3GpuContext::FragmentShaderSpec FeSdl3GpuContext::make_fragment_shader_spec(
+	const FeRenderGeometry &image, const FeRenderGeometry *compositor_source )
+{
+	FragmentShaderSpec spec;
+	spec.masked = image.uses_mask_shader();
+	spec.custom_shader = image.custom_shader;
+	spec.font_coverage = uses_font_coverage( image );
+	spec.mask_mesh = can_build_mask_mesh( image );
+	spec.blend_mode = image.blend_mode;
+	spec.cutout_mode = image.cutout_mode;
+	spec.stencil_count = image.stencils.size();
+	if ( image.shader )
+	{
+		spec.image.custom = true;
+		spec.image.path = image.shader->get_fragment_source_path();
+		if ( spec.image.path.empty() ) spec.image.code = image.shader->get_fragment_source_code();
+	}
+	spec.composited = compositor_source != nullptr;
+	if ( compositor_source && compositor_source->shader )
+	{
+		spec.compositor.custom = true;
+		spec.compositor.path = compositor_source->shader->get_fragment_source_path();
+		if ( spec.compositor.path.empty() ) spec.compositor.code = compositor_source->shader->get_fragment_source_code();
+	}
+	return spec;
+}
+
+bool FeSdl3GpuContext::read_fragment_shader_source( const FragmentShaderSource &source, std::string &raw_source )
+{
+	if ( !source.path.empty() )
+	{
+		if ( !read_file_content( source.path, raw_source ) )
+		{
+			FeLog() << "SDL: custom_shader: failed to read source " << source.path << std::endl;
+			return false;
+		}
+	}
+	else raw_source = source.code;
+	return !raw_source.empty();
+}
+
+bool FeSdl3GpuContext::build_compositor_source_shader( const FragmentShaderSource &source,
 	const std::string &texture_function, const std::string &name, std::string &code,
 	std::vector<CustomUniformBinding> &uniforms, std::vector<CustomSamplerBinding> &samplers )
 {
-	if ( !source.shader || source.shader->get_type() != FeShader::Fragment ) return false;
 	std::string raw_source;
-	const std::string &path = source.shader->get_fragment_source_path();
-	if ( !path.empty() )
-	{
-		if ( !read_file_content( path, raw_source ) ) return false;
-	}
-	else raw_source = source.shader->get_fragment_source_code();
+	if ( !source.custom || !read_fragment_shader_source( source, raw_source ) ) return false;
 	if ( raw_source.find( name ) != std::string::npos ) return false;
 
 	std::vector<ParsedCustomVarying> varyings;
@@ -7679,12 +7728,12 @@ bool FeSdl3GpuContext::build_compositor_source_shader( const FeRenderGeometry &s
 }
 
 bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
-	const FeRenderGeometry &image,
+	const FragmentShaderSpec &spec,
 	const std::string &source_id,
 	const std::string &raw_source,
 	std::string &source_code,
 	std::vector<CustomUniformBinding> &uniforms,
-	std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source, int compositor_flags )
+	std::vector<CustomSamplerBinding> &samplers, int compositor_flags )
 {
 	std::vector<ParsedCustomVarying> parsed_varyings;
 	std::string varying_stripped_source;
@@ -7732,17 +7781,17 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 
 	const std::string texture_function = get_shader_identifier( raw_source, "fe_texture2D" );
 	const std::string coverage_name = get_shader_identifier( raw_source, "fe_coverage" );
-	if ( compositor_source && !redirect_layer_discard( stripped_source, coverage_name + "_discarded" ) )
+	if ( spec.composited && !redirect_layer_discard( stripped_source, coverage_name + "_discarded" ) )
 		return false;
 	std::string compositor_code, compositor_name;
-	if ( compositor_source && compositor_source->shader )
+	if ( spec.compositor.custom )
 	{
 		compositor_name = get_shader_identifier( raw_source, "fe_compositor_source" );
-		if ( !build_compositor_source_shader( *compositor_source, texture_function, compositor_name,
+		if ( !build_compositor_source_shader( spec.compositor, texture_function, compositor_name,
 			compositor_code, uniforms, samplers ) ) return false;
 	}
 	const int coverage_slot = static_cast<int>( samplers.size() );
-	if ( image.cutout_mode != 0 )
+	if ( spec.cutout_mode != 0 )
 	{
 		for ( int i = 1; i <= ( ( compositor_flags & 4096 ) ? 6 : ( compositor_flags & 512 ) ? 5 : 4 ); ++i )
 		{
@@ -7763,7 +7812,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	replace_all( stripped_source, "gl_Color", "frag_color" );
 	replace_all( stripped_source, "gl_FragColor", "out_color" );
 	const std::string mask_name = get_shader_identifier( raw_source, "fe_mask" );
-	if ( image.uses_mask_shader() && !image.custom_shader )
+	if ( spec.masked && !spec.custom_shader )
 		replace_all( stripped_source, "frag_color", mask_name + "_color" );
 
 	std::ostringstream shader;
@@ -7780,7 +7829,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	if ( ( compositor_flags & 524288 ) != 0 )
 		shader << "layout(location = 9) in vec4 fe_compositor_uv0;\nlayout(location = 10) in vec4 fe_compositor_uv1;\n";
 	for ( std::size_t i = 0; i < parsed_varyings.size(); ++i )
-		shader << "layout(location = " << ( ( image.uses_mask_shader() ? 12 : 9 ) + i ) << ") in " << parsed_varyings[ i ].type << " " << parsed_varyings[ i ].name << ";\n";
+		shader << "layout(location = " << ( ( spec.masked ? 12 : 9 ) + i ) << ") in " << parsed_varyings[ i ].type << " " << parsed_varyings[ i ].name << ";\n";
 	shader << "layout(location = 0) out vec4 out_color;\n";
 	for ( const CustomSamplerBinding &sampler : samplers )
 	{
@@ -7792,7 +7841,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	shader << "layout(set = 3, binding = 0, std140) uniform CustomFragmentUniforms\n";
 	shader << "{\n\tvec4 values[" << FE_MAX_CUSTOM_SHADER_UNIFORMS << "];\n";
 	shader << "\tvec4 supplied[" << FE_MAX_CUSTOM_SHADER_UNIFORMS / 4 << "];\n} custom_ubo;\n\n";
-	if ( uses_font_coverage( image ) )
+	if ( spec.font_coverage )
 	{
 		shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv )\n{\n\treturn vec4( 1.0, 1.0, 1.0, texture( sampler_value, uv ).r );\n}\n\n";
 		shader << "vec4 " << texture_function << "( sampler2D sampler_value, vec2 uv, float bias )\n{\n\treturn vec4( 1.0, 1.0, 1.0, texture( sampler_value, uv, bias ).r );\n}\n\n";
@@ -7818,28 +7867,28 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 			shader << uniform.type << " " << uniform.name << " = " <<
 				build_custom_uniform_value( uniform.type, uniform.slot, uniform.components, uniform.default_value ) << ";\n";
 
-	if ( image.uses_mask_shader() )
+	if ( spec.masked )
 	{
 		CustomSamplerBinding binding;
 		binding.name = mask_name + "_texture";
 		binding.slot = static_cast<int>( samplers.size() );
 		binding.mask_texture = true;
 		samplers.push_back( binding );
-		std::string mask_source = build_mask_fragment_shader( mask_name, binding.slot, can_build_mask_mesh( image ) );
+		std::string mask_source = build_mask_fragment_shader( mask_name, binding.slot, spec.mask_mesh );
 		replace_all( mask_source, "texture(", texture_function + "(" );
 		shader << mask_source;
-		if ( !image.custom_shader ) shader << "vec4 " << mask_name << "_color;\n";
+		if ( !spec.custom_shader ) shader << "vec4 " << mask_name << "_color;\n";
 		shader << "#define main " << mask_name << "_main\n";
 	}
 	shader << "\n" << stripped_source;
-	if ( image.uses_mask_shader() )
+	if ( spec.masked )
 	{
 		const std::string coverage = mask_name + "_value";
 		shader << "\n#undef main\nvoid main()\n{\n";
-		if ( image.cutout_mode != 0 )
+		if ( spec.cutout_mode != 0 )
 		{
 			shader << "\tif (" << mask_name << "_coord.z != 0.0) { out_color = vec4(0.0, 0.0, 0.0, frag_color.a); return; }\n";
-			if ( !image.custom_shader ) shader << "\t" << mask_name << "_color = frag_color;\n";
+			if ( !spec.custom_shader ) shader << "\t" << mask_name << "_color = frag_color;\n";
 			shader << "\t" << mask_name << "_main();\n}\n";
 		}
 		else
@@ -7850,10 +7899,10 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 				<< "\t\tout_color = vec4(0.0, 0.0, 0.0, frag_color.a * " << coverage << ");\n"
 				<< "\t\tif (" << mask_name << "_ubo.config.w == 2.0) out_color = mix(vec4(0.5, 0.5, 0.5, 1.0), out_color, out_color.a);\n"
 				<< "\t\tif (" << mask_name << "_ubo.config.w < 0.0 && out_color.a < 0.5) discard;\n\t\treturn;\n\t}\n";
-			if ( !image.custom_shader )
+			if ( !spec.custom_shader )
 				shader << "\t" << mask_name << "_color = frag_color;\n\t" << mask_name << "_color.a *= " << coverage << ";\n";
 			shader << "\t" << mask_name << "_main();\n";
-			if ( image.custom_shader )
+			if ( spec.custom_shader )
 				shader << "\tif (" << mask_name << "_ubo.config.w == 2.0) out_color = mix(vec4(0.5, 0.5, 0.5, 1.0), out_color, " << coverage << ");\n"
 					<< "\telse { out_color.a *= " << coverage << ";\n\tif (" << mask_name << "_ubo.config.w == 1.0) out_color.rgb *= " << coverage << "; }\n";
 			else
@@ -7861,52 +7910,38 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 			shader << "}\n";
 		}
 	}
-	source_code = image.cutout_mode != 0
-		? add_alpha_coverage_shader( shader.str(), coverage_name, coverage_slot, image.uses_mask_shader(), image.cutout_mode, compositor_flags, compositor_name ) : shader.str();
+	source_code = spec.cutout_mode != 0
+		? add_alpha_coverage_shader( shader.str(), coverage_name, coverage_slot, spec.masked, spec.cutout_mode, compositor_flags, compositor_name ) : shader.str();
 	return true;
 }
 
 bool FeSdl3GpuContext::build_custom_fragment_shader(
-	const FeRenderGeometry &image,
+	const FragmentShaderSpec &spec,
 	std::string &source_code,
 	std::vector<CustomUniformBinding> &uniforms,
-	std::vector<CustomSamplerBinding> &samplers, const FeRenderGeometry *compositor_source, int compositor_flags )
+	std::vector<CustomSamplerBinding> &samplers, int compositor_flags )
 {
 	uniforms.clear();
 	samplers.clear();
 
-	if ( !image.shader )
+	if ( !spec.image.custom )
 	{
-		if ( !image.uses_mask_shader() && image.cutout_mode == 0 && image.stencils.empty() && !uses_font_coverage( image ) ) return false;
-		const char *raw_source = FeBlend::get_default_shader_source( image.blend_mode );
+		if ( !spec.masked && spec.cutout_mode == 0 && spec.stencil_count == 0 && !spec.font_coverage ) return false;
+		const char *raw_source = FeBlend::get_default_shader_source( spec.blend_mode );
 		if ( !raw_source ) raw_source = FeBlend::get_default_shader_source( FeBlend::Alpha );
-		return build_custom_fragment_shader_from_source( image, "image-mask", raw_source, source_code, uniforms, samplers, compositor_source, compositor_flags );
+		return build_custom_fragment_shader_from_source( spec, "image-mask", raw_source, source_code, uniforms, samplers, compositor_flags );
 	}
 
 	std::string raw_source;
-	const std::string &source_path = image.shader->get_fragment_source_path();
-	if ( !source_path.empty() )
-	{
-		if ( !read_file_content( source_path, raw_source ) )
-		{
-			FeLog() << "SDL: custom_shader: failed to read source " << source_path << std::endl;
-			return false;
-		}
-	}
-	else
-	{
-		raw_source = image.shader->get_fragment_source_code();
-		if ( raw_source.empty() )
-			return false;
-	}
-
+	if ( !read_fragment_shader_source( spec.image, raw_source ) ) return false;
+	const std::string &source_path = spec.image.path;
 	return build_custom_fragment_shader_from_source(
-		image,
+		spec,
 		source_path.empty() ? std::string( "memory-fragment" ) : source_path,
 		raw_source,
 		source_code,
 		uniforms,
-		samplers, compositor_source, compositor_flags );
+		samplers, compositor_flags );
 }
 
 bool FeSdl3GpuContext::build_pbr_custom_fragment_shader(
