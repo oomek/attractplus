@@ -259,6 +259,7 @@ FePresent::FePresent( FeSettings *fesettings, FeWindow &wnd )
 	m_refresh_rate( 0 ),
 	m_playMovies( true ),
 	m_user_page_size( -1 ),
+	m_navigation( NavigationVertical ),
 	m_preserve_aspect( false ),
 	m_layout_crop( true ),
 	m_custom_overlay( false ),
@@ -545,6 +546,7 @@ void FePresent::clear_layout()
 	m_layoutFont = NULL;
 	m_layoutFontName = "";
 	m_user_page_size = -1;
+	m_navigation = NavigationVertical;
 	m_preserve_aspect = false;
 	reset_scene3d_globals();
 	m_layout_crop = true;
@@ -3156,6 +3158,48 @@ void FePresent::set_page_size( int ps )
 		m_user_page_size = ps;
 	else
 		m_user_page_size = -1;
+}
+
+int FePresent::get_navigation() const
+{
+	return m_navigation;
+}
+
+void FePresent::set_navigation( int navigation )
+{
+	if ( navigation >= NavigationVertical && navigation <= NavigationHorizontal )
+		m_navigation = static_cast<NavigationType>( navigation );
+}
+
+FeInputMap::Command FePresent::get_navigation_command( FeInputMap::Command command ) const
+{
+	if ( m_navigation == NavigationHorizontal
+		&& m_feSettings->get_present_state() == FeSettings::Layout_Showing )
+	{
+		switch ( command )
+		{
+			case FeInputMap::Up:
+				command = FeInputMap::Left;
+				break;
+
+			case FeInputMap::Down:
+				command = FeInputMap::Right;
+				break;
+
+			case FeInputMap::Left:
+				command = FeInputMap::Up;
+				break;
+
+			case FeInputMap::Right:
+				command = FeInputMap::Down;
+				break;
+
+			default:
+				break;
+		}
+	}
+
+	return m_feSettings->get_default_command( command );
 }
 
 void FePresent::on_stop_frontend()

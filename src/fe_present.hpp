@@ -175,6 +175,12 @@ protected:
 		FromToFrontend=2
 	};
 
+	enum NavigationType
+	{
+		NavigationVertical,
+		NavigationHorizontal
+	};
+
 	FeSettings *m_feSettings;
 	FeWindow &m_window;
 
@@ -212,6 +218,7 @@ protected:
 	double m_refresh_rate;
 	bool m_playMovies;
 	int m_user_page_size;
+	NavigationType m_navigation;
 	bool m_preserve_aspect;
 	bool m_layout_crop;
 	bool m_custom_overlay;
@@ -371,6 +378,9 @@ public:
 
 	int get_page_size() const;
 	void set_page_size( int );
+	int get_navigation() const;
+	void set_navigation( int );
+	FeInputMap::Command get_navigation_command( FeInputMap::Command ) const;
 
 	const FeTransform &get_transform() const;
 	const FeTransform &get_ui_transform() const;

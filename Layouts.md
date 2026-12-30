@@ -1612,6 +1612,11 @@ This class is a container for global layout settings. The instance of this class
    -  `RotateScreen.Flip`
    -  `RotateScreen.Left`
 -  `page_size` - Get/set the number of entries to jump each time the `"Next Page"` or `"Previous Page"` button is pressed.
+-  `navigation` - Get/set the layout navigation direction:
+   -  `Navigation.Vertical` (default) - Use actions as configured in Controls.
+   -  `Navigation.Horizontal` - Swap the configured Up/Down and Left/Right actions.
+
+   Dedicated game-navigation inputs, menu controls and signal handlers are unaffected. This setting resets on layout load.
 -  `preserve_aspect_ratio` - Get/set whether the overall layout aspect ratio should be preserved by the frontend. Default value is `false`.
 -  `crop` 🔶 - Get/set whether the layout is clipped to its monitor and layout bounds. Default value is `true`.
 -  `time` - Get the number of milliseconds that the layout has been showing.

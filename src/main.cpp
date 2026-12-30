@@ -641,7 +641,7 @@ int main(int argc, char *argv[])
 					}
 				}
 
-				c = feSettings.get_default_command( c );
+				c = feVM.get_navigation_command( c );
 				if ( c == FeInputMap::LAST_COMMAND )
 				{
 					redraw=true;
