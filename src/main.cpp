@@ -705,6 +705,19 @@ int main(int argc, char *argv[])
 				if ( c == FeInputMap::LAST_COMMAND ) continue;
 			}
 
+			// Only the built-in command needs a target. Script handlers above
+			// may implement their own navigation and menu actions.
+			if ( !feSettings.has_command_target( c ) )
+			{
+				if ( feVM.defer_command( c ) ) continue;
+				if ( feVM.reset_screen_saver() ) redraw = true;
+				if ( move_triggered != FeInputMap::LAST_COMMAND ) feVM.end_navigation();
+				move_state = FeInputMap::LAST_COMMAND;
+				move_triggered = FeInputMap::LAST_COMMAND;
+				move_last_triggered = 0;
+				continue;
+			}
+
 			//
 			// KEY REPEAT LOGIC (2 of 2)
 			//
@@ -835,7 +848,7 @@ int main(int argc, char *argv[])
 					else
 						feVM.update_to_new_list();
 
-					launch_game=true;
+					launch_game = feSettings.has_command_target( FeInputMap::Select );
 					redraw=true;
 					break;
 
@@ -923,7 +936,8 @@ int main(int argc, char *argv[])
 							r = &dummy;
 
 						// initial update shows new entry behind config dialog
-						feSettings.update_romlist_after_edit( *r, new_entry, FeSettings::InsertEntry );
+						if ( !feSettings.update_romlist_after_edit( *r, new_entry, FeSettings::InsertEntry ) )
+							break;
 						feSettings.init_display();
 						feVM.update_to_new_list();
 
@@ -1054,6 +1068,9 @@ int main(int argc, char *argv[])
 					{
 						std::vector<std::string> names_list;
 						feSettings.get_current_display_filter_names( names_list );
+
+						if ( names_list.empty() )
+							break;
 
 						int sel_idx = feOverlay.common_list_dialog(
 										_( "Filters" ),
@@ -1204,6 +1221,9 @@ int main(int argc, char *argv[])
 				if ( std::abs( pos ) > feSettings.get_joy_thresh() )
 					cont=true;
 			}
+
+			if ( cont && !feSettings.has_command_target( move_triggered ) )
+				cont = false;
 
 			if ( cont )
 			{

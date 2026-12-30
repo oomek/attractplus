@@ -1991,8 +1991,25 @@ bool FeSettings::config_file_exists() const
 
 bool FeSettings::set_display( int index, bool stack_previous )
 {
-	if ( m_displays.size() == 0 )
+	if ( m_displays.empty() )
+	{
+		// The last display may have been deleted or removed by a reload.
+		m_rl.save_state();
+		m_rl.init_as_empty_list();
+		set_search_rule( "" );
+		m_current_display = -1;
+		m_actual_display_index = -1;
+		m_selected_display = -1;
+		m_last_launch_display = 0;
+		m_last_launch_filter = 0;
+		m_last_launch_rom = 0;
+		m_last_launch_clone = -1;
+		m_display_stack.clear();
+		construct_display_maps();
+		m_display_sizes.clear();
+		m_loaded_game_extras = false;
 		return false;
+	}
 
 	std::string old_path, old_file;
 
@@ -2136,6 +2153,65 @@ int FeSettings::get_selected_display_index() const
 	return m_selected_display;
 }
 
+bool FeSettings::has_command_target( FeInputMap::Command command ) const
+{
+	bool has_display = m_current_display >= 0 && m_current_display < (int)m_displays.size();
+	switch ( command )
+	{
+	case FeInputMap::Select:
+	case FeInputMap::PrevGame:
+	case FeInputMap::NextGame:
+	case FeInputMap::PrevPage:
+	case FeInputMap::NextPage:
+	case FeInputMap::PrevLetter:
+	case FeInputMap::NextLetter:
+	case FeInputMap::RandomGame:
+		return !m_displays.empty() && ( has_display || m_current_display < 0 )
+			&& get_filter_size( get_current_filter_index() ) > 0;
+
+	case FeInputMap::ToggleFavourite:
+	case FeInputMap::ToggleTags:
+	case FeInputMap::PrevFavourite:
+	case FeInputMap::NextFavourite:
+		return has_display && get_filter_size( get_current_filter_index() ) > 0;
+
+	case FeInputMap::EditGame:
+		if ( has_display )
+			return get_filter_size( get_current_filter_index() ) > 0;
+		return m_current_display < 0 && m_selected_display >= 0 && m_selected_display < (int)m_displays.size()
+			&& std::find( m_display_menu.begin(), m_display_menu.end(), m_selected_display ) != m_display_menu.end();
+
+	case FeInputMap::InsertGame:
+		return has_display && !m_displays[m_current_display].get_romlist_name().empty();
+
+	case FeInputMap::FiltersMenu:
+	case FeInputMap::PrevFilter:
+	case FeInputMap::NextFilter:
+		return has_display && get_filter_count() > 0;
+
+	case FeInputMap::DisplaysMenu:
+		return !m_displays.empty() && ( !m_display_menu.empty() || !m_menu_layout.empty() );
+
+	case FeInputMap::PrevDisplay:
+	case FeInputMap::NextDisplay:
+		return !m_displays.empty() && !m_display_cycle.empty();
+
+	case FeInputMap::LayoutOptions:
+	case FeInputMap::PrevLayout:
+	case FeInputMap::NextLayout:
+	case FeInputMap::ReloadLayout:
+		return has_display || ( m_current_display < 0 && !m_menu_layout.empty() );
+
+	case FeInputMap::ReplayLastGame:
+		return m_last_launch_display >= 0 && m_last_launch_display < (int)m_displays.size()
+			&& ( m_last_launch_display != m_current_display
+				|| ( m_last_launch_filter >= 0 && m_rl.filter_size( m_last_launch_filter ) > 0 ) );
+
+	default:
+		return true;
+	}
+}
+
 int FeSettings::get_display_index_from_name( const std::string &n ) const
 {
 	for ( unsigned int i=0; i<m_displays.size(); i++ )
@@ -2175,7 +2251,8 @@ void FeSettings::set_current_selection( int filter_index, int rom_index )
 	if ( m_current_display < 0 )
 	{
 		// Get the index of the selected display, or -1 if EXIT is selected
-		m_selected_display = (rom_index < (int)m_display_menu.size()) ? m_display_menu[rom_index] : -1;
+		if ( rom_index >= 0 )
+			m_selected_display = (rom_index < (int)m_display_menu.size()) ? m_display_menu[rom_index] : -1;
 	}
 	else if (( !m_current_search.empty() && ( get_current_filter_index() == filter_index )))
 	{
@@ -4130,6 +4207,11 @@ FeDisplayInfo *FeSettings::create_display( const std::string &n )
 	display.set_info( FeDisplayInfo::Layout, layout );
 	display.set_info( FeDisplayInfo::Romlist, romlist );
 	m_displays.push_back( display );
+	if ( m_displays.size() == 1 )
+	{
+		m_actual_display_index = 0;
+		m_selected_display = 0;
+	}
 	return &(m_displays.back());
 }
 
@@ -4163,12 +4245,42 @@ void FeSettings::delete_display( int index )
 	m_display_sizes.clear();
 	std::vector<FeDisplayInfo>::iterator itr=m_displays.begin() + index;
 	m_displays.erase( itr );
+	if ( m_displays.empty() )
+	{
+		set_display( -1 );
+		return;
+	}
 
-	if ( m_current_display >= index )
-		m_current_display--;
+	// Preserve references to surviving displays after the vector shifts.
+	if ( m_last_launch_display == index )
+	{
+		m_last_launch_filter = 0;
+		m_last_launch_rom = 0;
+		m_last_launch_clone = -1;
+	}
+	int *indices[] = { &m_current_display, &m_actual_display_index, &m_selected_display, &m_last_launch_display };
+	for ( int *display_index : indices )
+		if ( *display_index >= index )
+			*display_index = std::max( 0, *display_index - 1 );
 
+	for ( std::deque<int>::iterator it = m_display_stack.begin(); it != m_display_stack.end(); )
+	{
+		if ( *it == index )
+			it = m_display_stack.erase( it );
+		else
+		{
+			if ( *it > index ) (*it)--;
+			++it;
+		}
+	}
+
+	construct_display_maps();
 	if ( m_current_display < 0 )
-		m_current_display=0;
+	{
+		if ( m_selected_display >= 0 && std::find( m_display_menu.begin(), m_display_menu.end(), m_selected_display ) == m_display_menu.end() )
+			m_selected_display = m_display_menu.empty() ? -1 : m_display_menu.front();
+		init_display();
+	}
 }
 
 bool FeSettings::check_duplicate_display_name( const std::string &name, int exclude_index ) const

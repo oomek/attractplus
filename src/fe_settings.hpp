@@ -430,6 +430,7 @@ public:
 	int get_selected_display_index() const;
 	int get_display_index_from_name( const std::string &name ) const;
 	int displays_count() const;
+	bool has_command_target( FeInputMap::Command command ) const;
 
 	bool navigate_display( int step, bool wrap_mode=false );
 	bool navigate_filter( int step );

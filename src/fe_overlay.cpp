@@ -1974,7 +1974,7 @@ bool FeOverlay::event_loop( FeEventLoopCtx &ctx )
 				case FeInputMap::EditGame:
 				case FeInputMap::InsertGame:
 				case FeInputMap::ToggleFavourite:
-					if ( !quick_menu || ctx.extra_exit == FeInputMap::Configure ) break;
+					if ( !quick_menu || ctx.extra_exit == FeInputMap::Configure || !m_feSettings.has_command_target( c ) ) break;
 					m_menu_command = c;
 					ctx.sel = ctx.default_sel;
 					return true;
