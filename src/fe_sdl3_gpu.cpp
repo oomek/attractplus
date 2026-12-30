@@ -933,7 +933,14 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 		if ( !mask.texture.texture_id || image.texture.width != mask.texture.width ||
 			image.texture.height != mask.texture.height ) return false;
 		for ( int i = 0; i < 9; ++i )
-			if ( std::abs( image.points[i] - mask.points[i] ) > .0001f ) return false;
+		{
+			const float difference = std::abs( image.points[i] - mask.points[i] );
+			// Independently transformed corners can differ by one float rounding step.
+			// Keep the comparison subpixel even for very large coordinates.
+			if ( !std::isfinite( difference ) || ( difference > .0001f &&
+				( difference > 1.f / 1024.f || std::nextafter( image.points[i], mask.points[i] ) != mask.points[i] ) ) )
+				return false;
+		}
 		for ( int i = 0; i < 4; ++i )
 			if ( std::abs( image.source_border[i] - mask.source_border[i] ) > .00001f ||
 				std::abs( image.dest_border[i] - mask.dest_border[i] ) > .00001f ) return false;
