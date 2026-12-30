@@ -1,0 +1,121 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -955,6 +955,7 @@
+     Uint32 waitSemaphoreCapacity;
+ 
+     VkSemaphore *signalSemaphores;
++    VkSemaphore consumedTransferSemaphore;
+     Uint32 signalSemaphoreCount;
+     Uint32 signalSemaphoreCapacity;
+ 
+@@ -1153,6 +1154,8 @@
+ 
+     Uint32 queueFamilyIndex;
+     VkQueue unifiedQueue;
++    VkSemaphore pendingTransferSemaphore;
++    bool synchronizeTransfers;
+ 
+     VulkanCommandBuffer **submittedCommandBuffers;
+     Uint32 submittedCommandBufferCount;
+@@ -4927,7 +4930,10 @@
+     SDL_free(renderer->claimedWindows);
+ 
+     VULKAN_Wait(device->driverData);
+-
++    if (renderer->pendingTransferSemaphore) {
++        renderer->vkDestroySemaphore(renderer->logicalDevice, renderer->pendingTransferSemaphore, NULL);
++        renderer->pendingTransferSemaphore = VK_NULL_HANDLE;
++    }
+     SDL_free(renderer->submittedCommandBuffers);
+ 
+     for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
+@@ -9422,6 +9428,7 @@
+     CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkAllocateCommandBuffers, false);
+ 
+     commandBuffer = SDL_malloc(sizeof(VulkanCommandBuffer));
++    commandBuffer->consumedTransferSemaphore = VK_NULL_HANDLE;
+     commandBuffer->renderer = renderer;
+     commandBuffer->commandPool = vulkanCommandPool;
+     commandBuffer->commandBuffer = commandBufferHandle;
+@@ -10544,6 +10551,11 @@
+         commandBuffer->inFlightFence = NULL;
+     }
+ 
++    if (commandBuffer->consumedTransferSemaphore) {
++        renderer->vkDestroySemaphore(renderer->logicalDevice, commandBuffer->consumedTransferSemaphore, NULL);
++        commandBuffer->consumedTransferSemaphore = VK_NULL_HANDLE;
++    }
++
+     // Uniform buffers are now available
+ 
+     SDL_LockMutex(renderer->acquireUniformBufferLock);
+@@ -10763,7 +10775,10 @@
+     VkPresentInfoKHR presentInfo;
+     VulkanPresentData *presentData;
+     VkResult vulkanResult, presentResult = VK_SUCCESS;
+-    VkPipelineStageFlags waitStages[MAX_PRESENT_COUNT];
++    VkPipelineStageFlags waitStages[MAX_PRESENT_COUNT + 1];
++    VkSemaphore dependencyWaits[MAX_PRESENT_COUNT + 1];
++    VkSemaphore dependencySignals[MAX_PRESENT_COUNT + 1];
++    VkSemaphore dependencySignal = VK_NULL_HANDLE;
+     Uint32 swapchainImageIndex;
+     VulkanTextureSubresource *swapchainTextureSubresource;
+     VulkanMemorySubAllocator *allocator;
+@@ -10820,11 +10835,31 @@
+     submitInfo.commandBufferCount = 1;
+     submitInfo.pCommandBuffers = &vulkanCommandBuffer->commandBuffer;
+ 
++    // KMS/DRM needs an explicit transfer dependency to avoid incomplete scanout frames.
++    // Keep the normal queue ordering on other video backends.
++    if (renderer->synchronizeTransfers &&
++        (vulkanCommandBuffer->buffersUsedInPendingTransfersCount || vulkanCommandBuffer->texturesUsedInPendingTransfersCount)) {
++        VkSemaphoreCreateInfo dependencyInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0};
++        vulkanResult = renderer->vkCreateSemaphore(renderer->logicalDevice, &dependencyInfo, NULL, &dependencySignal);
++        if (vulkanResult != VK_SUCCESS) {
++            SDL_UnlockMutex(renderer->submitLock);
++            CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateSemaphore, false);
++        }
++    }
++    submitInfo.waitSemaphoreCount = vulkanCommandBuffer->waitSemaphoreCount;
++    submitInfo.signalSemaphoreCount = vulkanCommandBuffer->signalSemaphoreCount;
++    for (Uint32 i = 0; i < submitInfo.waitSemaphoreCount; i++)
++        dependencyWaits[i] = vulkanCommandBuffer->waitSemaphores[i];
++    for (Uint32 i = 0; i < submitInfo.signalSemaphoreCount; i++)
++        dependencySignals[i] = vulkanCommandBuffer->signalSemaphores[i];
++    if (renderer->pendingTransferSemaphore) {
++        waitStages[submitInfo.waitSemaphoreCount] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++        dependencyWaits[submitInfo.waitSemaphoreCount++] = renderer->pendingTransferSemaphore;
++    }
++    if (dependencySignal) dependencySignals[submitInfo.signalSemaphoreCount++] = dependencySignal;
+     submitInfo.pWaitDstStageMask = waitStages;
+-    submitInfo.pWaitSemaphores = vulkanCommandBuffer->waitSemaphores;
+-    submitInfo.waitSemaphoreCount = vulkanCommandBuffer->waitSemaphoreCount;
+-    submitInfo.pSignalSemaphores = vulkanCommandBuffer->signalSemaphores;
+-    submitInfo.signalSemaphoreCount = vulkanCommandBuffer->signalSemaphoreCount;
++    submitInfo.pWaitSemaphores = dependencyWaits;
++    submitInfo.pSignalSemaphores = dependencySignals;
+ 
+     vulkanResult = renderer->vkQueueSubmit(
+         renderer->unifiedQueue,
+@@ -10833,9 +10868,12 @@
+         vulkanCommandBuffer->inFlightFence->fence);
+ 
+     if (vulkanResult != VK_SUCCESS) {
++        if (dependencySignal) renderer->vkDestroySemaphore(renderer->logicalDevice, dependencySignal, NULL);
+         SDL_UnlockMutex(renderer->submitLock);
+         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
+     }
++    vulkanCommandBuffer->consumedTransferSemaphore = renderer->pendingTransferSemaphore;
++    renderer->pendingTransferSemaphore = dependencySignal;
+ 
+     // Present, if applicable
+     for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
+@@ -12790,6 +12828,8 @@
+     renderer->debugMode = debugMode;
+     renderer->preferLowPower = preferLowPower;
+     renderer->allowedFramesInFlight = 2;
++    const char *videoDriver = SDL_GetCurrentVideoDriver();
++    renderer->synchronizeTransfers = videoDriver && SDL_strcmp(videoDriver, "kmsdrm") == 0;
+     renderer->presentWaitRequested = SDL_GetBooleanProperty(
+         props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_PRESENT_WAIT_BOOLEAN, false);
+ 

@@ -299,6 +299,7 @@ SDL3_PKG_CONFIG_PATH = $(SDL3_LIB_DIR)/pkgconfig
 SDL3_SOURCE_DIR      = $(SDL3_OBJ_DIR)/source
 SDL3_SOURCE_TOKEN    = $(SDL3_OBJ_DIR)/source-patched
 SDL3_PATCH           = $(EXTLIBS_DIR)/sdl3-present-wait.patch
+SDL3_TRANSFER_SYNC_PATCH = $(EXTLIBS_DIR)/sdl3-transfer-sync.patch
 
 SDL3_IMAGE_OBJ_DIR         = $(OBJ_DIR)/sdl3-image
 SDL3_IMAGE_LIB_DIR         = $(SDL3_IMAGE_OBJ_DIR)/install/lib
@@ -610,10 +611,11 @@ endif
 
 glslang: glslangbuild
 
-$(SDL3_SOURCE_TOKEN): $(SDL3_PATCH) $(EXTLIBS_DIR)/prepare-sdl3.cmake $(EXTLIBS_DIR)/sdl3/CMakeLists.txt $(EXTLIBS_DIR)/sdl3/src/gpu/vulkan/SDL_gpu_vulkan.c
+$(SDL3_SOURCE_TOKEN): $(SDL3_PATCH) $(SDL3_TRANSFER_SYNC_PATCH) $(EXTLIBS_DIR)/prepare-sdl3.cmake $(EXTLIBS_DIR)/sdl3/CMakeLists.txt $(EXTLIBS_DIR)/sdl3/src/gpu/vulkan/SDL_gpu_vulkan.c
 	$(SILENT)$(MD) $(SDL3_OBJ_DIR)
 	$(SILENT)$(CMAKE) -DSOURCE="$(abspath $(EXTLIBS_DIR)/sdl3)" -DDEST="$(SDL3_SOURCE_DIR)" -P $(EXTLIBS_DIR)/prepare-sdl3.cmake
 	$(SILENT)cd "$(SDL3_SOURCE_DIR)" && patch -p1 < "$(abspath $(SDL3_PATCH))"
+	$(SILENT)cd "$(SDL3_SOURCE_DIR)" && patch -p1 < "$(abspath $(SDL3_TRANSFER_SYNC_PATCH))"
 	$(SILENT)touch $@
 
 $(SDL3_TOKEN): $(SDL3_SOURCE_TOKEN)

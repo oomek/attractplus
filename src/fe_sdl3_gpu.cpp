@@ -4022,7 +4022,7 @@ bool FeSdl3GpuContext::execute_frame( const std::vector<FeRenderGeometry> *overl
 			SDL_CancelGPUCommandBuffer( m_vertex_upload_command_buffer );
 			m_vertex_upload_command_buffer = nullptr;
 		}
-		if ( !m_vertex_upload_regions.empty() )
+		if ( m_vertex_upload_pending )
 		{
 			m_vertex_buffer_signature = 0;
 			for ( auto &surface : m_surfaces )
@@ -4032,8 +4032,7 @@ bool FeSdl3GpuContext::execute_frame( const std::vector<FeRenderGeometry> *overl
 			}
 			clear_geometry_buffers();
 		}
-		m_vertex_upload_data.clear();
-		m_vertex_upload_regions.clear();
+		m_vertex_upload_pending = false;
 		for ( SDL_GPUBuffer *buffer : m_vertex_upload_retired_buffers )
 			SDL_ReleaseGPUBuffer( m_device, buffer );
 		m_vertex_upload_retired_buffers.clear();
@@ -4390,8 +4389,7 @@ void FeSdl3GpuContext::shutdown()
 		m_vertex_upload_transfer_buffer = nullptr;
 	}
 	m_vertex_upload_transfer_buffer_size = 0;
-	m_vertex_upload_data.clear();
-	m_vertex_upload_regions.clear();
+	m_vertex_upload_pending = false;
 	for ( SDL_GPUBuffer *buffer : m_vertex_upload_retired_buffers )
 		SDL_ReleaseGPUBuffer( m_device, buffer );
 	m_vertex_upload_retired_buffers.clear();
@@ -7948,11 +7946,29 @@ bool FeSdl3GpuContext::upload_gpu_vertex_buffer_data(
 
 	if ( m_vertex_upload_command_buffer )
 	{
-		if ( m_vertex_upload_data.size() + size > std::numeric_limits<Uint32>::max() )
-			return false;
-		const unsigned char *bytes = static_cast<const unsigned char *>( data );
-		m_vertex_upload_data.insert( m_vertex_upload_data.end(), bytes, bytes + size );
-		m_vertex_upload_regions.push_back( { buffer, 0, size } );
+		if ( !m_vertex_upload_transfer_buffer || m_vertex_upload_transfer_buffer_size < size )
+		{
+			if ( m_vertex_upload_transfer_buffer )
+				SDL_ReleaseGPUTransferBuffer( m_device, m_vertex_upload_transfer_buffer );
+			SDL_GPUTransferBufferCreateInfo info = {};
+			info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+			info.size = size;
+			m_vertex_upload_transfer_buffer = SDL_CreateGPUTransferBuffer( m_device, &info );
+			if ( !m_vertex_upload_transfer_buffer ) return false;
+			m_vertex_upload_transfer_buffer_size = size;
+		}
+		void *mapped = SDL_MapGPUTransferBuffer( m_device, m_vertex_upload_transfer_buffer, true );
+		if ( !mapped ) return false;
+		std::memcpy( mapped, data, size );
+		SDL_UnmapGPUTransferBuffer( m_device, m_vertex_upload_transfer_buffer );
+		SDL_GPUCopyPass *copy_pass = SDL_BeginGPUCopyPass( m_vertex_upload_command_buffer );
+		if ( !copy_pass ) return false;
+		SDL_GPUTransferBufferLocation source = { m_vertex_upload_transfer_buffer, 0 };
+		SDL_GPUBufferRegion region = { buffer, 0, size };
+		// Cycle before the render command buffer binds this buffer.
+		SDL_UploadToGPUBuffer( copy_pass, &source, &region, true );
+		SDL_EndGPUCopyPass( copy_pass );
+		m_vertex_upload_pending = true;
 		return true;
 	}
 
@@ -7991,7 +8007,7 @@ bool FeSdl3GpuContext::upload_gpu_vertex_buffer_data(
 	destination.offset = 0;
 	destination.size = size;
 
-	SDL_UploadToGPUBuffer( copy_pass, &source, &destination, false );
+	SDL_UploadToGPUBuffer( copy_pass, &source, &destination, true );
 	SDL_EndGPUCopyPass( copy_pass );
 	SDL_ReleaseGPUTransferBuffer( m_device, transfer_buffer );
 	return true;
@@ -8023,54 +8039,18 @@ bool FeSdl3GpuContext::upload_gpu_vertex_buffer_data(
 
 bool FeSdl3GpuContext::flush_vertex_uploads()
 {
-	if ( m_vertex_upload_regions.empty() )
+	if ( !m_vertex_upload_pending )
 	{
 		SDL_CancelGPUCommandBuffer( m_vertex_upload_command_buffer );
 		m_vertex_upload_command_buffer = nullptr;
 		return true;
 	}
 
-	const Uint32 size = static_cast<Uint32>( m_vertex_upload_data.size() );
-	if ( !m_vertex_upload_transfer_buffer || m_vertex_upload_transfer_buffer_size < size )
-	{
-		if ( m_vertex_upload_transfer_buffer )
-			SDL_ReleaseGPUTransferBuffer( m_device, m_vertex_upload_transfer_buffer );
-		SDL_GPUTransferBufferCreateInfo info = {};
-		info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-		info.size = size;
-		m_vertex_upload_transfer_buffer = SDL_CreateGPUTransferBuffer( m_device, &info );
-		if ( !m_vertex_upload_transfer_buffer )
-			return false;
-		m_vertex_upload_transfer_buffer_size = size;
-	}
-
-	void *mapped = SDL_MapGPUTransferBuffer( m_device, m_vertex_upload_transfer_buffer, true );
-	if ( !mapped )
-		return false;
-	std::memcpy( mapped, m_vertex_upload_data.data(), size );
-	SDL_UnmapGPUTransferBuffer( m_device, m_vertex_upload_transfer_buffer );
-
-	SDL_GPUCopyPass *copy_pass = SDL_BeginGPUCopyPass( m_vertex_upload_command_buffer );
-	if ( !copy_pass )
-		return false;
-	SDL_GPUTransferBufferLocation source = {};
-	source.transfer_buffer = m_vertex_upload_transfer_buffer;
-	for ( const SDL_GPUBufferRegion &destination : m_vertex_upload_regions )
-	{
-		SDL_UploadToGPUBuffer( copy_pass, &source, &destination, false );
-		source.offset += destination.size;
-	}
-	SDL_EndGPUCopyPass( copy_pass );
-	// The render command buffer references these vertices. Ensure the upload
-	// has completed before submitting it.
-	SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( m_vertex_upload_command_buffer );
-	bool submitted = fence && SDL_WaitForGPUFences( m_device, true, &fence, 1 );
-	if ( fence ) SDL_ReleaseGPUFence( m_device, fence );
+	const bool submitted = SDL_SubmitGPUCommandBuffer( m_vertex_upload_command_buffer );
 	m_vertex_upload_command_buffer = nullptr;
 	if ( !submitted )
 		return false;
-	m_vertex_upload_regions.clear();
-	m_vertex_upload_data.clear();
+	m_vertex_upload_pending = false;
 	return true;
 }
 

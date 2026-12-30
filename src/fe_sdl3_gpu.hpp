@@ -526,8 +526,7 @@ private:
 	SDL_GPUCommandBuffer *m_vertex_upload_command_buffer;
 	SDL_GPUTransferBuffer *m_vertex_upload_transfer_buffer;
 	Uint32 m_vertex_upload_transfer_buffer_size;
-	std::vector<unsigned char> m_vertex_upload_data;
-	std::vector<SDL_GPUBufferRegion> m_vertex_upload_regions;
+	bool m_vertex_upload_pending = false;
 	std::vector<SDL_GPUBuffer *> m_vertex_upload_retired_buffers;
 	Uint32 m_vertex_buffer_size;
 	Uint32 m_pbr_instance_buffer_size;
