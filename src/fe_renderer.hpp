@@ -180,14 +180,23 @@ enum FeRenderCutoutMode
 	FeRenderCutoutApply = 2
 };
 
+enum FeRenderCoverageMode
+{
+	FeRenderCoverageLetterboxX = 1 << 0,
+	FeRenderCoverageLetterboxY = 1 << 1,
+	FeRenderCoverageLetterboxAxes = FeRenderCoverageLetterboxX | FeRenderCoverageLetterboxY,
+	FeRenderCoverageSharedAlphaEdge = 1 << 2,
+	FeRenderCoverageImageRect = 1 << 3
+};
+
 struct FeRenderImagePlane
 {
 	FeRenderTextureBinding texture;
 	float points[9] = {};
 	float source_border[4] = {};
 	float dest_border[4] = {};
-	int fill = 0; // Unused fit areas: bit 0 for X, bit 1 for Y.
-	int clip = 0; // 4: shared alpha edge, 8: image rectangle.
+	int fill = 0; // FeRenderCoverageMode letterbox axes.
+	int clip = 0; // FeRenderCoverageMode clipping flags.
 	bool empty = false;
 };
 

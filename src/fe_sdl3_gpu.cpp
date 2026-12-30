@@ -50,6 +50,34 @@
 
 namespace
 {
+	enum CompositorFlags
+	{
+		CompositorEnabled = 1 << 0,
+		CompositorSharedMask = 1 << 1,
+		CompositorAffineCoverage = 1 << 2,
+		CompositorAffineSource = 1 << 3,
+		CompositorPremultiplied = 1 << 4,
+		CompositorHasOverlay = 1 << 9,
+		CompositorAffineOverlayColor = 1 << 10,
+		CompositorAffineOverlayCoverage = 1 << 11,
+		CompositorSeparateOverlayMask = 1 << 12,
+		CompositorSharedColorMapping = 1 << 13,
+		CompositorOpaqueSource = 1 << 14,
+		CompositorOverlayLetterboxX = 1 << 15,
+		CompositorOverlayLetterboxY = 1 << 16,
+		CompositorOpaqueMaskCenter = 1 << 17,
+		CompositorSkipMaskSample = 1 << 18,
+		CompositorVertexMapping = 1 << 19,
+		CompositorFullyCoveredCenter = 1 << 20,
+		CompositorOpaqueOverlayImage = 1 << 21,
+		CompositorFullyOpaqueOverlay = 1 << 22
+	};
+
+	// Bits 5–8 contain the coverage mode; the remaining bits are compositor flags.
+	constexpr int CompositorCoverageShift = 5;
+	constexpr int CompositorCoverageMask = FeRenderCoverageLetterboxX | FeRenderCoverageLetterboxY |
+		FeRenderCoverageSharedAlphaEdge | FeRenderCoverageImageRect;
+
 	SDL_GPUShader *create_mipmap_shader( SDL_GPUDevice *device, const std::string &source, FeGlslStage stage )
 	{
 		std::vector<std::uint8_t> code;
@@ -258,6 +286,15 @@ namespace
 		return name;
 	}
 
+	void replace_coverage_mode_names( std::string &source )
+	{
+		replace_all( source, "FeRenderCoverageLetterboxX", std::to_string( FeRenderCoverageLetterboxX ) );
+		replace_all( source, "FeRenderCoverageLetterboxY", std::to_string( FeRenderCoverageLetterboxY ) );
+		replace_all( source, "FeRenderCoverageLetterboxAxes", std::to_string( FeRenderCoverageLetterboxAxes ) );
+		replace_all( source, "FeRenderCoverageSharedAlphaEdge", std::to_string( FeRenderCoverageSharedAlphaEdge ) );
+		replace_all( source, "FeRenderCoverageImageRect", std::to_string( FeRenderCoverageImageRect ) );
+	}
+
 	std::string build_alpha_coverage_helpers( bool fast = false )
 	{
 		std::string source = R"(
@@ -349,26 +386,27 @@ float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int inde
 	int mode = enabled > 0.0 ? int(fe_coverage.masks[index + 2]) : 0;
 	bool sampled = image_opacity >= 0.0;
 	vec2 local = fe_coverage_local(pixel, index);
-	if (sampled && (((mode & 1) == 0 && (local.x < 0.0 || local.x >= 1.0)) ||
-		((mode & 2) == 0 && (local.y < 0.0 || local.y >= 1.0)))) return 0.0;
-	if (mode == 8 && (any(lessThan(local, vec2(0.0))) || any(greaterThanEqual(local, vec2(1.0))))) return 0.0;
+	if (sampled && (((mode & FeRenderCoverageLetterboxX) == 0 && (local.x < 0.0 || local.x >= 1.0)) ||
+		((mode & FeRenderCoverageLetterboxY) == 0 && (local.y < 0.0 || local.y >= 1.0)))) return 0.0;
+	if (mode == FeRenderCoverageImageRect && (any(lessThan(local, vec2(0.0))) || any(greaterThanEqual(local, vec2(1.0))))) return 0.0;
 	vec2 uv = fe_coverage_uv(local, index);
 	if (enabled == 0.0) return sampled ? image_opacity : fe_coverage_alpha(image, uv, smooth_filter, 0);
 	vec2 mask_local = fe_coverage_local(pixel, index + 2);
 	float coverage = enabled == 2.0
 		? float(all(greaterThanEqual(mask_local, vec2(0.0))) && all(lessThan(mask_local, vec2(1.0))))
 		: fe_coverage_alpha(mask, fe_coverage_uv(mask_local, index + 2), smooth_filter, 2);
-	bool outside = ((mode & 1) != 0 && (uv.x < 0.0 || uv.x >= 1.0)) || ((mode & 2) != 0 && (uv.y < 0.0 || uv.y >= 1.0));
+	bool outside = ((mode & FeRenderCoverageLetterboxX) != 0 && (uv.x < 0.0 || uv.x >= 1.0)) || ((mode & FeRenderCoverageLetterboxY) != 0 && (uv.y < 0.0 || uv.y >= 1.0));
 	if (outside) return coverage;
 	float opacity = sampled ? image_opacity : fe_coverage_alpha(image, uv, smooth_filter, 1);
 	// Intersect shared rectangle coverage once; multiply native opacity by the mask.
-	return mode == 4 ? min(sampled ? image_opacity : fe_coverage_alpha(image, uv, smooth_filter, 0), opacity * coverage) : opacity * coverage;
+	return mode == FeRenderCoverageSharedAlphaEdge ? min(sampled ? image_opacity : fe_coverage_alpha(image, uv, smooth_filter, 0), opacity * coverage) : opacity * coverage;
 }
 float fe_coverage_combined(sampler2D image, sampler2D mask, vec2 pixel, int index, float smooth_filter)
 {
 	return fe_coverage_combined(image, mask, pixel, index, smooth_filter, -1.0);
 }
 )";
+		replace_coverage_mode_names( source );
 		return source;
 	}
 
@@ -400,12 +438,12 @@ void main()
 
 	vec3 p = vec3(pixel, 1.0);
 	const int fast = COMPOSITOR_FLAGS;
-	const bool premultiplied = (fast & 16) != 0;
+	const bool premultiplied = (fast & CompositorPremultiplied) != 0;
 	vec2 color_uv;
-#if (COMPOSITOR_FLAGS & 524288)
+#if (COMPOSITOR_FLAGS & CompositorVertexMapping)
 	color_uv = fe_compositor_uv0.xy;
 #else
-	if ((fast & 8) != 0)
+	if ((fast & CompositorAffineSource) != 0)
 		color_uv = vec2(dot(NAME.color_plane.row0.xyz, p), dot(NAME.color_plane.row1.xyz, p));
 	else
 	{
@@ -415,13 +453,13 @@ void main()
 	}
 #endif
 	vec2 dx = dFdx(color_uv), dy = dFdy(color_uv);
-#if (COMPOSITOR_FLAGS & 524288)
+#if (COMPOSITOR_FLAGS & CompositorVertexMapping)
 	vec2 local = fe_compositor_uv0.zw;
 #else
-	vec2 local = (fast & 4) != 0 ? vec2(dot(NAME.planes[0].row0.xyz, p), dot(NAME.planes[0].row1.xyz, p)) : NAME_local(pixel, 0);
+	vec2 local = (fast & CompositorAffineCoverage) != 0 ? vec2(dot(NAME.planes[0].row0.xyz, p), dot(NAME.planes[0].row1.xyz, p)) : NAME_local(pixel, 0);
 #endif
-	int mode = premultiplied ? ((fast >> 5) & 15) : int(NAME.masks.z);
-	bool letterbox = (mode & 3) != 0;
+	int mode = premultiplied ? ((fast >> CompositorCoverageShift) & CompositorCoverageMask) : int(NAME.masks.z);
+	bool letterbox = (mode & FeRenderCoverageLetterboxAxes) != 0;
 	bool inside = all(greaterThanEqual(local, vec2(0.0))) && all(lessThan(local, vec2(1.0)));
 	float rect_coverage = float(inside);
 	float artwork_weight = 1.0;
@@ -430,11 +468,11 @@ void main()
 		vec2 span = max(abs(dFdx(local)) + abs(dFdy(local)), vec2(1e-8));
 		vec2 edge = clamp(min(local, vec2(1.0) - local) / span + vec2(0.5), vec2(0.0), vec2(1.0));
 		// Filled axes blend artwork into black; unfilled axes share the outline coverage.
-		rect_coverage = ((mode & 1) != 0 ? 1.0 : edge.x) * ((mode & 2) != 0 ? 1.0 : edge.y);
-		artwork_weight = ((mode & 1) != 0 ? edge.x : 1.0) * ((mode & 2) != 0 ? edge.y : 1.0);
+		rect_coverage = ((mode & FeRenderCoverageLetterboxX) != 0 ? 1.0 : edge.x) * ((mode & FeRenderCoverageLetterboxY) != 0 ? 1.0 : edge.y);
+		artwork_weight = ((mode & FeRenderCoverageLetterboxX) != 0 ? edge.x : 1.0) * ((mode & FeRenderCoverageLetterboxY) != 0 ? edge.y : 1.0);
 		inside = rect_coverage > 0.0;
 	}
-#if ((COMPOSITOR_FLAGS & 1048576) != 0) && ((COMPOSITOR_FLAGS & 512) == 0)
+#if ((COMPOSITOR_FLAGS & CompositorFullyCoveredCenter) != 0) && ((COMPOSITOR_FLAGS & CompositorHasOverlay) == 0)
 	vec3 color = NAME_sample(REFERENCE_IMAGE,color_uv).rgb * NAME.source_color.rgb * artwork_weight;
 	out_color = vec4(color*NAME.source_color.a,NAME.source_color.a);
 	return;
@@ -442,8 +480,8 @@ void main()
 	OVERLAY_MAPPING
 	OVERLAY_CENTER
 	float mask = 0.0;
-	if ((fast & 262144) != 0) mask = 1.0;
-	else if ((fast & 2) != 0)
+	if ((fast & CompositorSkipMaskSample) != 0) mask = 1.0;
+	else if ((fast & CompositorSharedMask) != 0)
 	{
 		vec4 value = NAME_sample(REFERENCE_MASK, frag_texcoord0.xy);
 		mask = clamp(dot(value.rgb, vec3(0.2126, 0.7152, 0.0722)) * value.a, 0.0, 1.0);
@@ -481,13 +519,13 @@ void main()
 		return;
 	}
 	vec4 artwork = inside && artwork_weight > 0.0 ? (premultiplied ? source_sample : textureGrad(REFERENCE_IMAGE, color_uv, dx, dy)) : vec4(0.0);
-	if ((fast & 16384) != 0 && inside) { artwork.a = 1.0; if (letterbox) artwork.rgb *= artwork_weight; }
+	if ((fast & CompositorOpaqueSource) != 0 && inside) { artwork.a = 1.0; if (letterbox) artwork.rgb *= artwork_weight; }
 	else if (letterbox && inside) artwork = NAME_letterbox(artwork, artwork_weight, 1.0);
 	float coverage = clamp(mask * artwork.a, 0.0, 1.0);
 	float artwork_alpha = coverage * NAME.source_color.a;
 	ARTWORK_EVALUATION
 	OVERLAY_INTERIOR
-	if (!premultiplied && coverage >= 1.0 && (fast & 512) == 0)
+	if (!premultiplied && coverage >= 1.0 && (fast & CompositorHasOverlay) == 0)
 	{
 		out_color = vec4(artwork.rgb, artwork_alpha);
 		if (out_color.a <= 0.0) discard;
@@ -529,12 +567,12 @@ void main()
 	if (coverage_bits == 0u) discard;
 	gl_SampleMask[0] = int(coverage_bits);
 	float opacity = frag_color.a;
-	int fill = int(NAME.masks.w) & 3;
+	int fill = int(NAME.masks.w) & FeRenderCoverageLetterboxAxes;
 	if (fill != 0)
 	{
 		vec2 own_uv = NAME_uv(NAME_local(pixel, 1), 1);
-		if (((fill & 1) != 0 && (own_uv.x < 0.0 || own_uv.x >= 1.0)) ||
-			((fill & 2) != 0 && (own_uv.y < 0.0 || own_uv.y >= 1.0))) out_color.rgb = vec3(0.0);
+		if (((fill & FeRenderCoverageLetterboxX) != 0 && (own_uv.x < 0.0 || own_uv.x >= 1.0)) ||
+			((fill & FeRenderCoverageLetterboxY) != 0 && (own_uv.y < 0.0 || own_uv.y >= 1.0))) out_color.rgb = vec3(0.0);
 	}
 	if (!source)
 	{
@@ -557,7 +595,7 @@ void main()
 			result.insert( result.find( '\n' ) + 1, "bool " + name + "_discarded = false;\n" );
 			result.insert( result.find( '\n' ) + 1, "vec4 " + name + "_sample(sampler2D sampler_value, vec2 uv) { return texture(sampler_value, uv); }\n" );
 		}
-		bool overlay = ( compositor_flags & 512 ) != 0;
+		bool overlay = ( compositor_flags & CompositorHasOverlay ) != 0;
 		replace_all( body, "OVERLAY_DECLARATION", overlay ? R"(
 layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 {
@@ -570,11 +608,11 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 )" : "" );
 		replace_all( body, "OVERLAY_MAPPING", overlay ? R"(
 	vec2 overlay_uv = color_uv;
-#if (COMPOSITOR_FLAGS & 524288)
+#if (COMPOSITOR_FLAGS & CompositorVertexMapping)
 	overlay_uv = fe_compositor_uv1.xy;
 #else
-	if ((fast & 8192) != 0) overlay_uv = color_uv;
-	else if ((fast & 1024) != 0)
+	if ((fast & CompositorSharedColorMapping) != 0) overlay_uv = color_uv;
+	else if ((fast & CompositorAffineOverlayColor) != 0)
 		overlay_uv = vec2(dot(NAME_overlay.color_plane.row0.xyz,p),dot(NAME_overlay.color_plane.row1.xyz,p));
 	else
 	{
@@ -586,10 +624,10 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 	vec2 overlay_dx = dFdx(overlay_uv), overlay_dy = dFdy(overlay_uv);
 	vec2 overlay_edge = clamp(min(overlay_uv,vec2(1.0)-overlay_uv)/max(abs(overlay_dx)+abs(overlay_dy),vec2(1e-8))+vec2(0.5),vec2(0.0),vec2(1.0));
 	vec2 overlay_local;
-#if (COMPOSITOR_FLAGS & 524288)
+#if (COMPOSITOR_FLAGS & CompositorVertexMapping)
 	overlay_local = fe_compositor_uv1.zw;
 #else
-	if ((fast & 2048) != 0)
+	if ((fast & CompositorAffineOverlayCoverage) != 0)
 		overlay_local = vec2(dot(NAME_overlay.rect_plane.row0.xyz,p),dot(NAME_overlay.rect_plane.row1.xyz,p));
 	else
 	{
@@ -599,20 +637,20 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 #endif
 	vec2 overlay_rect_edge = clamp(min(overlay_local,vec2(1.0)-overlay_local)/max(fwidth(overlay_local),vec2(1e-8))+vec2(0.5),vec2(0.0),vec2(1.0));
 	vec4 overlay_image = NAME_sample(OVERLAY_IMAGE,overlay_uv);
-	float overlay_weight = (fast & 8192) != 0 ? artwork_weight : ((fast & 32768) != 0 ? overlay_edge.x : 1.0)*((fast & 65536) != 0 ? overlay_edge.y : 1.0);
+	float overlay_weight = (fast & CompositorSharedColorMapping) != 0 ? artwork_weight : ((fast & CompositorOverlayLetterboxX) != 0 ? overlay_edge.x : 1.0)*((fast & CompositorOverlayLetterboxY) != 0 ? overlay_edge.y : 1.0);
 )" : "" );
 		replace_all( body, "OVERLAY_CENTER", overlay ? R"(
-	if ((fast & 131072) != 0)
+	if ((fast & CompositorOpaqueMaskCenter) != 0)
 	{
 		vec2 uv = frag_texcoord0.xy;
 		vec2 derivatives = fwidth(uv);
-		if ((fast & 1048576) != 0 || ((all(lessThanEqual(abs(uv-NAME.planes[2].source_border.xy),vec2(1e-7))) &&
+		if ((fast & CompositorFullyCoveredCenter) != 0 || ((all(lessThanEqual(abs(uv-NAME.planes[2].source_border.xy),vec2(1e-7))) &&
 			all(lessThanEqual(derivatives,vec2(1e-7)))) && rect_coverage >= 1.0 &&
 			overlay_rect_edge.x >= 1.0 && overlay_rect_edge.y >= 1.0))
 		{
-			if ((fast & 4194304) != 0) { out_color = vec4(overlay_image.rgb*overlay_weight*NAME_overlay.color.rgb,1.0); return; }
-			float image_alpha = ((fast & 2097152) != 0 ? 1.0 : overlay_image.a)*overlay_weight;
-			float weight = ((fast & 2097152) != 0 ? 1.0 : image_alpha+1.0-overlay_weight)*NAME_overlay.color.a;
+			if ((fast & CompositorFullyOpaqueOverlay) != 0) { out_color = vec4(overlay_image.rgb*overlay_weight*NAME_overlay.color.rgb,1.0); return; }
+			float image_alpha = ((fast & CompositorOpaqueOverlayImage) != 0 ? 1.0 : overlay_image.a)*overlay_weight;
+			float weight = ((fast & CompositorOpaqueOverlayImage) != 0 ? 1.0 : image_alpha+1.0-overlay_weight)*NAME_overlay.color.a;
 			vec3 over_rgb = overlay_image.rgb*NAME_overlay.color.rgb*(image_alpha*NAME_overlay.color.a);
 			if (weight >= 1.0) { out_color = vec4(over_rgb,1.0); return; }
 			vec3 under = textureGrad(REFERENCE_IMAGE,color_uv,dx,dy).rgb * NAME.source_color.rgb;
@@ -626,19 +664,19 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 )" : "" );
 		replace_all( body, "OVERLAY_MASK", overlay ? R"(
 	float overlay_mask = mask;
-	if ((fast & 4096) != 0 && (fast & 262144) == 0)
+	if ((fast & CompositorSeparateOverlayMask) != 0 && (fast & CompositorSkipMaskSample) == 0)
 	{
-		vec2 uv = (fast & 2) != 0 ? frag_texcoord0.xy : NAME_uv(NAME_local(pixel,2),2);
+		vec2 uv = (fast & CompositorSharedMask) != 0 ? frag_texcoord0.xy : NAME_uv(NAME_local(pixel,2),2);
 		vec4 value = NAME_sample(OVERLAY_MASK_TEXTURE, uv);
 		overlay_mask = clamp(dot(value.rgb,vec3(0.2126,0.7152,0.0722))*value.a,0.0,1.0);
 	}
 	overlay_mask = min(overlay_mask,overlay_rect_edge.x*overlay_rect_edge.y);
 )" : "" );
 		replace_all( body, "OVERLAY_COLOR", overlay ? R"(
-	float overlay_image_alpha = ((fast & 2097152) != 0 ? 1.0 : overlay_image.a)*overlay_weight;
-	float over_alpha = ((fast & 2097152) != 0 ? 1.0 : overlay_image_alpha+1.0-overlay_weight)*NAME_overlay.color.a;
+	float overlay_image_alpha = ((fast & CompositorOpaqueOverlayImage) != 0 ? 1.0 : overlay_image.a)*overlay_weight;
+	float over_alpha = ((fast & CompositorOpaqueOverlayImage) != 0 ? 1.0 : overlay_image_alpha+1.0-overlay_weight)*NAME_overlay.color.a;
 	vec3 over_rgb = overlay_image.rgb*NAME_overlay.color.rgb*(overlay_image_alpha*NAME_overlay.color.a);
-	if ((fast & 16384) != 0 && mask >= 1.0 && overlay_mask >= 1.0 && over_alpha >= 1.0)
+	if ((fast & CompositorOpaqueSource) != 0 && mask >= 1.0 && overlay_mask >= 1.0 && over_alpha >= 1.0)
 	{
 		out_color = vec4(over_rgb,1.0);
 		return;
@@ -662,10 +700,31 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 	rgb = artwork.rgb*source_remaining + over_rgb*over_visible + out_color.rgb*frame_alpha;
 	alpha = source_remaining+over_alpha*over_visible+frame_alpha;
 )" : "" );
-		replace_all( body, "OVERLAY_MASK_TEXTURE", "external_texture" + std::to_string( sampler_slot + ( ( compositor_flags & 4096 ) ? 5 : 2 ) ) );
+		replace_all( body, "OVERLAY_MASK_TEXTURE", "external_texture" + std::to_string( sampler_slot + ( ( compositor_flags & CompositorSeparateOverlayMask ) ? 5 : 2 ) ) );
 		replace_all( body, "OVERLAY_IMAGE", "external_texture" + std::to_string( sampler_slot + 4 ) );
 		replace_all( body, "SOURCE_MODE", ( cutout_mode & FeRenderCutoutSource ) ? "true" : "false" );
 		replace_all( body, "CUTOUT_MODE", ( cutout_mode & FeRenderCutoutApply ) ? "true" : "false" );
+		replace_all( body, "CompositorSharedMask", std::to_string( CompositorSharedMask ) );
+		replace_all( body, "CompositorAffineCoverage", std::to_string( CompositorAffineCoverage ) );
+		replace_all( body, "CompositorAffineSource", std::to_string( CompositorAffineSource ) );
+		replace_all( body, "CompositorPremultiplied", std::to_string( CompositorPremultiplied ) );
+		replace_all( body, "CompositorHasOverlay", std::to_string( CompositorHasOverlay ) );
+		replace_all( body, "CompositorAffineOverlayColor", std::to_string( CompositorAffineOverlayColor ) );
+		replace_all( body, "CompositorAffineOverlayCoverage", std::to_string( CompositorAffineOverlayCoverage ) );
+		replace_all( body, "CompositorSeparateOverlayMask", std::to_string( CompositorSeparateOverlayMask ) );
+		replace_all( body, "CompositorSharedColorMapping", std::to_string( CompositorSharedColorMapping ) );
+		replace_all( body, "CompositorOpaqueSource", std::to_string( CompositorOpaqueSource ) );
+		replace_all( body, "CompositorOverlayLetterboxX", std::to_string( CompositorOverlayLetterboxX ) );
+		replace_all( body, "CompositorOverlayLetterboxY", std::to_string( CompositorOverlayLetterboxY ) );
+		replace_all( body, "CompositorOpaqueMaskCenter", std::to_string( CompositorOpaqueMaskCenter ) );
+		replace_all( body, "CompositorSkipMaskSample", std::to_string( CompositorSkipMaskSample ) );
+		replace_all( body, "CompositorVertexMapping", std::to_string( CompositorVertexMapping ) );
+		replace_all( body, "CompositorFullyCoveredCenter", std::to_string( CompositorFullyCoveredCenter ) );
+		replace_all( body, "CompositorOpaqueOverlayImage", std::to_string( CompositorOpaqueOverlayImage ) );
+		replace_all( body, "CompositorFullyOpaqueOverlay", std::to_string( CompositorFullyOpaqueOverlay ) );
+		replace_all( body, "CompositorCoverageShift", std::to_string( CompositorCoverageShift ) );
+		replace_all( body, "CompositorCoverageMask", std::to_string( CompositorCoverageMask ) );
+		replace_coverage_mode_names( body );
 		replace_all( body, "COMPOSITOR_FLAGS", std::to_string( compositor_flags ) );
 		replace_all( body, "FRAME_MASKED", masked ? "true" : "false" );
 		replace_all( body, "REFERENCE_IMAGE", "external_texture" + std::to_string( sampler_slot ) );
@@ -949,12 +1008,13 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 
 	int prepare_compositor_mapping( const FeRenderGeometry &frame, FeSdl3GpuCoverageUniforms &coverage )
 	{
-		int flags = compositor_shared_mask( frame ) ? 3 : 1;
+		int flags = CompositorEnabled;
+		if ( compositor_shared_mask( frame ) ) flags |= CompositorSharedMask;
 		bool plain = true;
 		for ( int i = 0; i < 4; ++i )
 			if ( coverage.planes[0].source_border[i] != 0.f || coverage.planes[0].dest_border[i] != 0.f )
 				plain = false;
-		if ( plain && normalize_compositor_plane( coverage.planes[0] ) ) flags |= 4;
+		if ( plain && normalize_compositor_plane( coverage.planes[0] ) ) flags |= CompositorAffineCoverage;
 		if ( normalize_compositor_plane( coverage.color_plane ) )
 		{
 			FeSdl3GpuCoveragePlane plane = coverage.color_plane;
@@ -965,7 +1025,7 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 				coverage.color_plane.inverse[1][i] = coverage.color_v[0] * plane.inverse[0][i] +
 					coverage.color_v[1] * plane.inverse[1][i] + ( i == 2 ? coverage.color_v[2] : 0.f );
 			}
-			flags |= 8;
+			flags |= CompositorAffineSource;
 		}
 		return flags;
 	}
@@ -993,7 +1053,7 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 		for ( int i = 0; i < 2; ++i )
 		{
 			const auto &plane = *planes[i];
-			bool affine = ( flags & ( i ? 1024 : 8 ) ) != 0;
+			bool affine = ( flags & ( i ? CompositorAffineOverlayColor : CompositorAffineSource ) ) != 0;
 			for ( int col = 0; col < 3; ++col )
 			{
 				double scale = col == 0 ? width : col == 1 ? height : 1.0;
@@ -1041,9 +1101,9 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 			if ( !nominal.project( vertices[i], x, y ) ) return false;
 			l = std::min( l, x ); r = std::max( r, x ); t = std::min( t, y ); b = std::max( b, y );
 		}
-		if ( r - l < 1.0 - 1e-6 ) flags |= 32768;
-		if ( b - t < 1.0 - 1e-6 ) flags |= 65536;
-		flags |= 512;
+		if ( r - l < 1.0 - 1e-6 ) flags |= CompositorOverlayLetterboxX;
+		if ( b - t < 1.0 - 1e-6 ) flags |= CompositorOverlayLetterboxY;
+		flags |= CompositorHasOverlay;
 		if ( normalize_compositor_plane( color.color_plane ) )
 		{
 			FeSdl3GpuCoveragePlane plane = color.color_plane;
@@ -1052,7 +1112,7 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 				color.color_plane.inverse[0][i] = color.color_u[0] * plane.inverse[0][i] + color.color_u[1] * plane.inverse[1][i] + ( i == 2 ? color.color_u[2] : 0.f );
 				color.color_plane.inverse[1][i] = color.color_v[0] * plane.inverse[0][i] + color.color_v[1] * plane.inverse[1][i] + ( i == 2 ? color.color_v[2] : 0.f );
 			}
-			flags |= 1024;
+			flags |= CompositorAffineOverlayColor;
 		}
 		result.color_plane = color.color_plane;
 		std::copy( color.color_u, color.color_u + 4, result.color_u );
@@ -1061,7 +1121,7 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 		FeRenderImagePlane rect;
 		std::copy( overlay.mask_points, overlay.mask_points + 9, rect.points );
 		if ( !build_alpha_coverage_plane( rect, camera, width, height, plane_distance, result.rect_plane ) ) return false;
-		if ( normalize_compositor_plane( result.rect_plane ) ) flags |= 2048;
+		if ( normalize_compositor_plane( result.rect_plane ) ) flags |= CompositorAffineOverlayCoverage;
 		return true;
 	}
 
@@ -6371,7 +6431,7 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_compositor_shader_ent
 	const FeRenderGeometry &image, const FeRenderGeometry &source, int flags, bool *pending, bool blocking )
 {
 	// These affine flags are used only by the CPU mapping when the shader receives projected UVs.
-	if ( flags & 524288 ) flags &= ~( 4 | 8 | 1024 | 2048 );
+	if ( flags & CompositorVertexMapping ) flags &= ~( CompositorAffineCoverage | CompositorAffineSource | CompositorAffineOverlayColor | CompositorAffineOverlayCoverage );
 	if ( source.shader && source.shader->get_type() != FeShader::Fragment )
 		return nullptr;
 	const FeShader *shaders[] = { image.shader, source.shader };
@@ -6902,7 +6962,7 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 		vertex_shader = entry.vertex_shader;
 	}
 
-	if ( ( compositor_flags & 524288 ) != 0 )
+	if ( ( compositor_flags & CompositorVertexMapping ) != 0 )
 	{
 		std::string code = build_builtin_custom_vertex_shader();
 		code.insert( code.find( "void main()" ), R"(
@@ -6950,7 +7010,7 @@ vec2 map_coord(vec3 p,int i)
 	fragment_info.entrypoint = fragment_blob.entrypoint;
 	fragment_info.format = fragment_blob.format;
 	fragment_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-	fragment_info.num_uniform_buffers = !image.stencils.empty() || ( compositor_flags & 512 ) != 0 ? 4 : image.cutout_mode != 0 ? 3 : image.uses_mask_shader() ? 2 : fragment_uniforms.empty() ? 0 : 1;
+	fragment_info.num_uniform_buffers = !image.stencils.empty() || ( compositor_flags & CompositorHasOverlay ) != 0 ? 4 : image.cutout_mode != 0 ? 3 : image.uses_mask_shader() ? 2 : fragment_uniforms.empty() ? 0 : 1;
 	fragment_info.num_samplers = static_cast<Uint32>( fragment_samplers.size() );
 
 	if ( !async_pipeline ) entry.fragment_shader = SDL_CreateGPUShader( m_device, &fragment_info );
@@ -7019,7 +7079,7 @@ vec2 map_coord(vec3 p,int i)
 		configure_pipeline_depth_state( pipeline_info, z );
 		for ( int blend_mode = FeBlend::Alpha; blend_mode <= FeBlend::None; ++blend_mode )
 		{
-			if ( compositor_source && blend_mode != ( ( compositor_flags & 16 ) ? FeBlend::Premultiplied : FeBlend::Alpha ) ) continue;
+			if ( compositor_source && blend_mode != ( ( compositor_flags & CompositorPremultiplied ) ? FeBlend::Premultiplied : FeBlend::Alpha ) ) continue;
 			if ( !compositor_source && !image.shader && blend_mode != clamp_blend_mode( image.blend_mode ) ) continue;
 			color_target.blend_state = make_gpu_blend_state( blend_mode );
 			if ( async_pipeline )
@@ -7793,7 +7853,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	const int coverage_slot = static_cast<int>( samplers.size() );
 	if ( spec.cutout_mode != 0 )
 	{
-		for ( int i = 1; i <= ( ( compositor_flags & 4096 ) ? 6 : ( compositor_flags & 512 ) ? 5 : 4 ); ++i )
+		for ( int i = 1; i <= ( ( compositor_flags & CompositorSeparateOverlayMask ) ? 6 : ( compositor_flags & CompositorHasOverlay ) ? 5 : 4 ); ++i )
 		{
 			CustomSamplerBinding binding;
 			binding.name = coverage_name + "_texture" + std::to_string( i );
@@ -7826,7 +7886,7 @@ bool FeSdl3GpuContext::build_custom_fragment_shader_from_source(
 	shader << "layout(location = 6) in vec4 frag_texcoord5;\n";
 	shader << "layout(location = 7) in vec4 frag_texcoord6;\n";
 	shader << "layout(location = 8) in vec4 frag_texcoord7;\n";
-	if ( ( compositor_flags & 524288 ) != 0 )
+	if ( ( compositor_flags & CompositorVertexMapping ) != 0 )
 		shader << "layout(location = 9) in vec4 fe_compositor_uv0;\nlayout(location = 10) in vec4 fe_compositor_uv1;\n";
 	for ( std::size_t i = 0; i < parsed_varyings.size(); ++i )
 		shader << "layout(location = " << ( ( spec.masked ? 12 : 9 ) + i ) << ") in " << parsed_varyings[ i ].type << " " << parsed_varyings[ i ].name << ";\n";
@@ -8735,23 +8795,32 @@ void FeSdl3GpuContext::build_compositor_batch( const FePerspectiveCamera &camera
 					plane_distance, coverage ) ) continue;
 			int flags = prepare_compositor_mapping( *frame.geometry, coverage );
 			bool center_full = false;
+			bool center_possible = false;
 			if ( compositor_uses_premultiplied( *frame.geometry, *source.geometry ) )
-				flags |= 16 | ( ( static_cast<int>( coverage.masks[2] ) & 15 ) << 5 );
-			if ( ( flags & 16 ) != 0 ) flags |= 524288;
-			if ( overlay_index < 0 && ( flags & 18 ) == 18 && source.geometry->letterbox &&
+			{
+				int mode = static_cast<int>( coverage.masks[2] ) & CompositorCoverageMask;
+				// The vertex mapping puts the filled axis first for either letterbox direction.
+				if ( mode == FeRenderCoverageLetterboxY ) mode = FeRenderCoverageLetterboxX;
+				flags |= CompositorPremultiplied | ( mode << CompositorCoverageShift );
+			}
+			if ( ( flags & CompositorPremultiplied ) != 0 ) flags |= CompositorVertexMapping;
+			if ( overlay_index < 0 && ( flags & ( CompositorSharedMask | CompositorPremultiplied ) ) == ( CompositorSharedMask | CompositorPremultiplied ) && source.geometry->letterbox &&
 				source.geometry->texture_source_type == FeRenderTextureSourceImage )
 			{
 				auto texture = m_textures.find( { source.geometry->texture_id, source.texture_mipmap, false, false } );
 				const auto &mask = source.geometry->mask_texture;
 				auto ref = m_textures.find( { mask.texture_id, mask.mipmap, false } );
 				if ( texture != m_textures.end() && texture->second.image_source && !texture->second.image_source->has_alpha() &&
-					ref != m_textures.end() && is_opaque_mask_center( *source.geometry, ref->second.image_texture.get() ) &&
-					frame.first_vertex + frame.vertex_count <= vertex_stream.size() &&
-					compositor_center_fully_covered( vertex_stream.data()+frame.first_vertex, frame.vertex_count,
-						frame.geometry->cutout_mask_plane, coverage, nullptr, camera, viewport_width, viewport_height, plane_distance ) )
+					ref != m_textures.end() && is_opaque_mask_center( *source.geometry, ref->second.image_texture.get() ) )
 				{
-					flags |= 16384 | 131072;
-					center_full = true;
+					center_possible = true;
+					if ( frame.first_vertex + frame.vertex_count <= vertex_stream.size() &&
+						compositor_center_fully_covered( vertex_stream.data()+frame.first_vertex, frame.vertex_count,
+							frame.geometry->cutout_mask_plane, coverage, nullptr, camera, viewport_width, viewport_height, plane_distance ) )
+					{
+						flags |= CompositorOpaqueSource | CompositorOpaqueMaskCenter;
+						center_full = true;
+					}
 				}
 			}
 			if ( overlay_index >= 0 )
@@ -8761,13 +8830,13 @@ void FeSdl3GpuContext::build_compositor_batch( const FePerspectiveCamera &camera
 				{
 					auto found_mask = m_textures.find( { layer.mask_texture.texture_id, layer.mask_texture.mipmap, false } );
 					if ( found_mask == m_textures.end() || !found_mask->second.gpu_texture ) continue;
-					flags |= 4096;
+					flags |= CompositorSeparateOverlayMask;
 				}
 				FeSdl3GpuOverlayUniforms overlay_uniforms = {};
 				if ( !build_compositor_overlay( *prepared_images[overlay_index].geometry, camera, viewport_width, viewport_height,
 					plane_distance, overlay_uniforms, flags ) ) continue;
-				if ( compositor_same_color_mapping( coverage, overlay_uniforms, flags, viewport_width, viewport_height ) ) flags |= 8192;
-				if ( ( flags & 16 ) != 0 ) flags |= 524288;
+				if ( compositor_same_color_mapping( coverage, overlay_uniforms, flags, viewport_width, viewport_height ) ) flags |= CompositorSharedColorMapping;
+				if ( ( flags & CompositorPremultiplied ) != 0 ) flags |= CompositorVertexMapping;
 				{
 					auto texture = m_textures.find( { layer.texture_id, layer.texture_mipmap, false, layer.texture_premultiplied } );
 					if ( texture != m_textures.end() && texture->second.gpu_texture == prepared_images[overlay_index].gpu_texture &&
@@ -8778,16 +8847,16 @@ void FeSdl3GpuContext::build_compositor_batch( const FePerspectiveCamera &camera
 							opaque = static_cast<const FeMedia *>( layer.texture_id )->video_frame_is_opaque();
 						else if ( layer.texture_source_type == FeRenderTextureSourceImage && texture->second.image_source )
 							opaque = !texture->second.image_source->has_alpha();
-						if ( opaque ) flags |= 2097152;
+						if ( opaque ) flags |= CompositorOpaqueOverlayImage;
 					}
 				}
-				if ( ( flags & 2097152 ) != 0 && overlay_uniforms.color[3] >= 1.f ) flags |= 4194304;
+				if ( ( flags & CompositorOpaqueOverlayImage ) != 0 && overlay_uniforms.color[3] >= 1.f ) flags |= CompositorFullyOpaqueOverlay;
 				if ( !source.geometry->shader && source.geometry->texture_source_type == FeRenderTextureSourceImage )
 				{
 					auto texture = m_textures.find( { source.geometry->texture_id, source.texture_mipmap, false, false } );
-					if ( texture != m_textures.end() && texture->second.image_source && !texture->second.image_source->has_alpha() ) flags |= 16384;
+					if ( texture != m_textures.end() && texture->second.image_source && !texture->second.image_source->has_alpha() ) flags |= CompositorOpaqueSource;
 				}
-				if ( ( flags & 16386 ) == 16386 )
+				if ( ( flags & ( CompositorOpaqueSource | CompositorSharedMask ) ) == ( CompositorOpaqueSource | CompositorSharedMask ) )
 				{
 					const auto &mask = source.geometry->mask_texture;
 					auto ref = m_textures.find( { mask.texture_id, mask.mipmap, false } );
@@ -8796,7 +8865,7 @@ void FeSdl3GpuContext::build_compositor_batch( const FePerspectiveCamera &camera
 						is_opaque_mask_center( *source.geometry, ref->second.image_texture.get() ) &&
 						is_opaque_mask_center( layer, over->second.image_texture.get() ) )
 					{
-						flags |= 131072;
+						flags |= CompositorOpaqueMaskCenter;
 						if ( frame.first_vertex + frame.vertex_count <= vertex_stream.size() )
 							center_full = compositor_center_fully_covered( vertex_stream.data()+frame.first_vertex,
 								frame.vertex_count, frame.geometry->cutout_mask_plane, coverage, &overlay_uniforms, camera,
@@ -8811,32 +8880,38 @@ void FeSdl3GpuContext::build_compositor_batch( const FePerspectiveCamera &camera
 				// Opacity and centre coverage can change during animation. Prepare both
 				// forms before the transition so the renderer never has to discover them.
 				std::vector<int> variants{ flags };
+				if ( center_possible )
+				{
+					// The fitted image can cover or uncover the mask centre as it animates.
+					variants.push_back( flags & ~( CompositorOpaqueSource | CompositorOpaqueMaskCenter ) );
+					variants.push_back( flags | CompositorOpaqueSource | CompositorOpaqueMaskCenter );
+				}
 				if ( overlay_index >= 0 )
 				{
-					const int base = flags & ~4194304;
+					const int base = flags & ~CompositorFullyOpaqueOverlay;
 					variants.push_back( base );
-					if ( flags & 2097152 ) variants.push_back( base | 4194304 );
+					if ( flags & CompositorOpaqueOverlayImage ) variants.push_back( base | CompositorFullyOpaqueOverlay );
 					if ( prepared_images[overlay_index].geometry->texture_source_type == FeRenderTextureSourceMedia )
 					{
-						variants.push_back( base & ~2097152 );
-						variants.push_back( base | 2097152 );
-						variants.push_back( base | 2097152 | 4194304 );
+						variants.push_back( base & ~CompositorOpaqueOverlayImage );
+						variants.push_back( base | CompositorOpaqueOverlayImage );
+						variants.push_back( base | CompositorOpaqueOverlayImage | CompositorFullyOpaqueOverlay );
 					}
 				}
 				// Geometry can cease to share a mask as a transition moves its layers.
 				// Prepare that valid general compositor too, rather than discovering it during a draw.
 				const std::size_t count = variants.size();
 				for ( std::size_t i = 0; i < count; ++i )
-					if ( variants[i] & 2 ) variants.push_back( variants[i] & ~( 2 | 131072 ) );
+					if ( variants[i] & CompositorSharedMask ) variants.push_back( variants[i] & ~( CompositorSharedMask | CompositorOpaqueMaskCenter ) );
 				std::sort( variants.begin(), variants.end() );
 				variants.erase( std::unique( variants.begin(), variants.end() ), variants.end() );
 				for ( int variant : variants )
 				{
 					get_compositor_shader_entry( *frame.geometry, *source.geometry, variant, pending_compositor );
-					if ( variant & 131072 )
+					if ( variant & CompositorOpaqueMaskCenter )
 					{
-						get_compositor_shader_entry( *frame.geometry, *source.geometry, variant | 262144, pending_compositor );
-						get_compositor_shader_entry( *frame.geometry, *source.geometry, variant | 262144 | 1048576, pending_compositor );
+						get_compositor_shader_entry( *frame.geometry, *source.geometry, variant | CompositorSkipMaskSample, pending_compositor );
+						get_compositor_shader_entry( *frame.geometry, *source.geometry, variant | CompositorSkipMaskSample | CompositorFullyCoveredCenter, pending_compositor );
 					}
 				}
 				continue;
@@ -8844,10 +8919,10 @@ void FeSdl3GpuContext::build_compositor_batch( const FePerspectiveCamera &camera
 			compositor_shaders[i] = get_compositor_shader_entry( *frame.geometry, *source.geometry, flags, pending_compositor, blocking );
 			if ( !compositor_shaders[i] ||
 				!compositor_samplers_ready( frame, source, *compositor_shaders[i] ) ) continue;
-			if ( ( flags & 131072 ) != 0 )
+			if ( ( flags & CompositorOpaqueMaskCenter ) != 0 )
 			{
 				if ( compositor_centers.empty() ) compositor_centers.resize( prepared_images.size(), nullptr );
-				const int center_flags = flags | 262144 | ( center_full ? 1048576 : 0 );
+				const int center_flags = flags | CompositorSkipMaskSample | ( center_full ? CompositorFullyCoveredCenter : 0 );
 				compositor_centers[i] = get_compositor_shader_entry( *frame.geometry, *source.geometry, center_flags, pending_compositor, blocking );
 			}
 			compositor_pairs[source_index] = static_cast<int>( i );
@@ -9644,16 +9719,18 @@ bool FeSdl3GpuContext::render_prepared_geometry_batch(
 						rows[index][2][i] = plane.inverse[2][i];
 					}
 				};
-				fill( 0, coverage.color_plane, coverage.color_u, coverage.color_v, ( mapping_flags & 8 ) != 0 );
+				fill( 0, coverage.color_plane, coverage.color_u, coverage.color_v, ( mapping_flags & CompositorAffineSource ) != 0 );
 				fill( 1, coverage.planes[0], nullptr, nullptr, true );
+				if ( static_cast<int>( coverage.masks[2] ) == FeRenderCoverageLetterboxY )
+					for ( int i = 0; i < 3; ++i ) std::swap( rows[1][0][i], rows[1][1][i] );
 				if ( overlay_index >= 0 )
 				{
-					fill( 2, layer.color_plane, layer.color_u, layer.color_v, ( flags & 1024 ) != 0 );
+					fill( 2, layer.color_plane, layer.color_u, layer.color_v, ( flags & CompositorAffineOverlayColor ) != 0 );
 					fill( 3, layer.rect_plane, nullptr, nullptr, true );
 				}
 				else
 				{
-					fill( 2, coverage.color_plane, coverage.color_u, coverage.color_v, ( mapping_flags & 8 ) != 0 );
+					fill( 2, coverage.color_plane, coverage.color_u, coverage.color_v, ( mapping_flags & CompositorAffineSource ) != 0 );
 					fill( 3, coverage.planes[0], nullptr, nullptr, true );
 				}
 				SDL_PushGPUVertexUniformData( command_buffer, 1, rows, sizeof( rows ) );

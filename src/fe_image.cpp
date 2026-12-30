@@ -1983,8 +1983,8 @@ bool FeImage::build_stencil_plane( FeRenderImagePlane &result, FeRenderImagePlan
 		mask_plane.fill = m_letterbox ? m_letterbox_fill : 0;
 		bool padded = m_mask_padding.left > 0 || m_mask_padding.top > 0 || m_mask_padding.right > 0 || m_mask_padding.bottom > 0;
 		mask_plane.clip = !m_letterbox
-			? ( padded ? 4 : 0 )
-			: ( mask_plane.fill == 0 && ( padded || m_sprite.getPadding() != FloatEdges() ) ? 8 : 0 );
+			? ( padded ? FeRenderCoverageSharedAlphaEdge : 0 )
+			: ( mask_plane.fill == 0 && ( padded || m_sprite.getPadding() != FloatEdges() ) ? FeRenderCoverageImageRect : 0 );
 		mask_plane.empty = mask.mask_rect[2] <= 0.f || mask.mask_rect[3] <= 0.f;
 		if ( !mask_plane.empty )
 		{
@@ -2263,8 +2263,8 @@ void FeImage::scale()
 	);
 	m_mask_rect = FloatRect( Vec2f( 0.f, 0.f ),
 		Vec2f( std::abs( render_size.x ), std::abs( render_size.y ) ) );
-	m_letterbox_fill = ( std::abs( size.x ) < std::abs( render_size.x ) ? 1 : 0 ) |
-		( std::abs( size.y ) < std::abs( render_size.y ) ? 2 : 0 );
+	m_letterbox_fill = ( std::abs( size.x ) < std::abs( render_size.x ) ? FeRenderCoverageLetterboxX : 0 ) |
+		( std::abs( size.y ) < std::abs( render_size.y ) ? FeRenderCoverageLetterboxY : 0 );
 	if ( m_letterbox )
 	{
 		// Letterboxing uses the image bounds independently of artwork fitting.
