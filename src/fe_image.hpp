@@ -703,6 +703,18 @@ protected:
 
 private:
 	friend class FeBasePresentable;
+	struct GeometryPreview
+	{
+		FeImage &image;
+		FeBaseTextureContainer *texture;
+		FeSprite sprite, letterbox_sprite;
+		Vec2f size, snap_offset;
+		FloatRect fit_rect, mask_rect;
+		int letterbox_fill;
+		std::vector<FeRenderVertex> vertices, letterbox_vertices;
+		GeometryPreview( FeImage &, FeBaseTextureContainer * );
+		~GeometryPreview();
+	};
 	FeImage *selection_source() const;
 	int m_scale_style = ScaleParent;
 	std::vector<FeBasePresentable *> m_stencil_users;

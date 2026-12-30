@@ -1818,6 +1818,31 @@ void FeImage::texture_changed( FeBaseTextureContainer *new_tex )
 	scale();
 }
 
+FeImage::GeometryPreview::GeometryPreview( FeImage &target, FeBaseTextureContainer *next )
+	: image( target ), texture( target.m_tex ), sprite( target.m_sprite ),
+	letterbox_sprite( target.m_letterbox_sprite ), size( target.m_size ),
+	snap_offset( target.m_snap_offset ), fit_rect( target.m_fit_rect ),
+	mask_rect( target.m_mask_rect ), letterbox_fill( target.m_letterbox_fill ),
+	vertices( std::move( target.m_render_vertices ) ), letterbox_vertices( std::move( target.m_letterbox_vertices ) )
+{
+	image.m_tex = next;
+	image.texture_changed();
+}
+
+FeImage::GeometryPreview::~GeometryPreview()
+{
+	image.m_tex = texture;
+	image.m_sprite = sprite;
+	image.m_letterbox_sprite = letterbox_sprite;
+	image.m_size = size;
+	image.m_snap_offset = snap_offset;
+	image.m_fit_rect = fit_rect;
+	image.m_mask_rect = mask_rect;
+	image.m_letterbox_fill = letterbox_fill;
+	image.m_render_vertices = std::move( vertices );
+	image.m_letterbox_vertices = std::move( letterbox_vertices );
+}
+
 void FeImage::on_transform_update()
 {
 	scale();

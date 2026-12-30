@@ -31,6 +31,7 @@
 #include <string>
 #include <unordered_map>
 #include <memory>
+#include <future>
 #include <vector>
 #include <map>
 #include <tuple>
@@ -70,6 +71,9 @@ public:
 	bool set_frame_queue_size( int size );
 	int get_frame_queue_size() const { return m_frame_queue_size; }
 	bool prepare_shader( const FeShader *, bool mask=false, int blend_mode=FeBlend::Alpha );
+	void prepare_static_shaders( int antialiasing, int anisotropic );
+	bool prepare_compositors( const FePerspectiveCamera &, int width, int height,
+		const std::vector<FeRenderGeometry> &, bool prepare_variants, unsigned long long frame_number );
 	bool should_present() const;
 	bool has_submitted_frame() const;
 	enum TextureStatus { TexturePending, TextureReady, TextureFailed };
@@ -246,6 +250,21 @@ private:
 		CustomSamplerBinding() : slot( 0 ), current_texture( false ), image( nullptr ) {}
 	};
 
+	struct PipelineJob
+	{
+		struct Item
+		{
+			int depth, blend;
+			PipelineEntry entry;
+			SDL_GPUGraphicsPipeline *pipeline = nullptr;
+		};
+		std::vector<Item> items;
+		SDL_GPUShader *vertex_shader = nullptr, *fragment_shader = nullptr;
+		bool success = false;
+		std::promise<void> finished;
+		std::future<void> ready = finished.get_future();
+	};
+
 	struct CustomShaderEntry
 	{
 		std::string source_path;
@@ -259,6 +278,8 @@ private:
 		bool compile_failed;
 		bool compiling = false;
 		std::shared_ptr<void> fragment_compile, vertex_compile;
+		std::shared_ptr<PipelineJob> pipeline_job;
+		Uint8 black_center_mask = 0;
 		SDL_GPUShader *vertex_shader;
 		SDL_GPUShader *fragment_shader;
 		SDL_GPUGraphicsPipeline *blend_pipelines[DepthPipelineCount][FeBlend::None + 1];
@@ -386,7 +407,16 @@ private:
 	void release_builtin_shader( BuiltinShaderEntry &entry );
 	CustomShaderEntry *get_custom_shader_entry( const FeRenderGeometry &image, bool *pending = nullptr );
 	CustomShaderEntry *get_mask_shader_entry( const FeRenderGeometry &image );
-	CustomShaderEntry *get_compositor_shader_entry( const FeRenderGeometry &image, const FeRenderGeometry &source, int flags, bool *pending );
+	CustomShaderEntry *get_compositor_shader_entry( const FeRenderGeometry &image, const FeRenderGeometry &source, int flags, bool *pending, bool blocking=false );
+	struct CompositorPlan
+	{
+		std::vector<int> pairs, overlays;
+		std::vector<CustomShaderEntry *> shaders, centers;
+	};
+	void build_compositor_batch( const FePerspectiveCamera &, int width, int height,
+		const std::vector<PreparedImage> &, const std::vector<FeRenderVertex> &,
+		std::vector<int> &, std::vector<int> &, std::vector<CustomShaderEntry *> &,
+		std::vector<CustomShaderEntry *> &, bool *, bool prepare_variants );
 	bool compositor_samplers_ready( const PreparedImage &frame, const PreparedImage &source, const CustomShaderEntry &shader );
 	void prepare_pipelines( SDL_GPUTextureFormat );
 	CustomShaderEntry *get_builtin_blend_shader_entry( int blend_mode, const FeRenderGeometry &image );
@@ -449,7 +479,7 @@ private:
 		SDL_GPUSampleCount sample_count,
 		bool encode_pbr_output_srgb,
 		std::vector<SDL_GPUBuffer *> *temporary_pbr_buffers,
-		bool &drew_anything, bool *pending_compositor = nullptr );
+		bool &drew_anything, bool *pending_compositor = nullptr, CompositorPlan *compositor_plan = nullptr );
 	bool render_geometry_batch(
 		SDL_GPURenderPass *render_pass,
 		SDL_GPUCommandBuffer *command_buffer,

@@ -321,6 +321,7 @@ public:
 	void end_navigation();
 	void collect_preloads( std::vector<FeRenderTextureBinding> & ) const;
 	bool prepared_media_ready( int script );
+	bool prepared_compositors_ready( int script );
 	void commit_prepared_media( int script );
 	void discard_prepared_media();
 	void refresh_script_geometry();
@@ -358,8 +359,8 @@ public:
 	void on_stop_frontend();
 	void pre_run();
 	void post_run();
-	void build_render_geometry( std::vector<FeRenderGeometry> &geometry ) const;
-	void build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &surfaces ) const;
+	void build_render_geometry( std::vector<FeRenderGeometry> &geometry, const FeImage *include_hidden = nullptr ) const;
+	void build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &surfaces, const FeImage *include_hidden = nullptr ) const;
 
 	bool reset_screen_saver();
 	bool handle_event( FeInputMap::Command );

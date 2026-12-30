@@ -135,6 +135,8 @@ void main()
 		int x = (width-1)/2, y = (height-1)/2;
 		bool transparent = true;
 		bool white = true;
+		bool black = true;
+		bool opaque = true;
 		// Check every possible contributor to a bilinear sample.
 		for ( int yy = 0; yy < 2; yy++ )
 			for ( int xx = 0; xx < 2; xx++ )
@@ -144,10 +146,13 @@ void main()
 				const unsigned char *pixel = pixels + offset;
 				transparent &= pixel[3] == 0;
 				white &= pixel[0] == 255 && pixel[1] == 255 && pixel[2] == 255 && pixel[3] == 255;
+				black &= pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0;
+				opaque &= pixel[3] == 255;
 			}
 
-		if ( transparent ) return FeImageTexture::SampleTransparent;
+		if ( transparent ) return black ? FeImageTexture::SampleTransparentBlack : FeImageTexture::SampleTransparent;
 		if ( white ) return FeImageTexture::SampleOpaqueWhite;
+		if ( black && opaque ) return FeImageTexture::SampleOpaqueBlack;
 		return FeImageTexture::SampleMixed;
 	}
 

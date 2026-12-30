@@ -1114,14 +1114,14 @@ namespace
 
 	template <typename OnGeometry>
 	void append_render_geometry( const FePresentableParent &parent, std::vector<FeRenderGeometry> &geometry,
-		const OnGeometry &on_geometry )
+		const OnGeometry &on_geometry, const FeImage *include_hidden = nullptr )
 	{
 		for ( const auto *item : parent.elements )
 		{
-			if ( !item || !item->get_visible() ) continue;
+			if ( !item || ( !item->get_visible() && item != include_hidden ) ) continue;
 			if ( const auto *group = dynamic_cast<const FeGroup *>( item ) )
 			{
-				append_render_geometry( *group, geometry, on_geometry );
+				append_render_geometry( *group, geometry, on_geometry, include_hidden );
 				continue;
 			}
 
@@ -1178,7 +1178,7 @@ void FePresent::sort_zorder()
 		sort_elements( *itm );
 }
 
-void FePresent::build_render_geometry( std::vector<FeRenderGeometry> &geometry ) const
+void FePresent::build_render_geometry( std::vector<FeRenderGeometry> &geometry, const FeImage *include_hidden ) const
 {
 	geometry.clear();
 	const Vec2u target_size = m_window.get_size();
@@ -1247,7 +1247,7 @@ void FePresent::build_render_geometry( std::vector<FeRenderGeometry> &geometry )
 				continue;
 		}
 
-		append_render_geometry( monitor, monitor_geometry, []( const FeBasePresentable &, std::size_t ) {} );
+		append_render_geometry( monitor, monitor_geometry, []( const FeBasePresentable &, std::size_t ) {}, include_hidden );
 
 		const FeTransform &transform = ( monitor_index == 0 ) ? m_layout_transform : monitor.transform;
 		apply_geometry_transform( monitor_geometry, transform );
@@ -1266,7 +1266,7 @@ void FePresent::build_render_geometry( std::vector<FeRenderGeometry> &geometry )
 	}
 }
 
-void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &surfaces ) const
+void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &surfaces, const FeImage *include_hidden ) const
 {
 	surfaces.clear();
 
@@ -1560,7 +1560,7 @@ void FePresent::build_render_surface_frames( std::vector<FeRenderSurfaceFrame> &
 					append_surface_dependencies( entry, surface, dependencies );
 					frame.geometry_signature = hash_geometry( entry, frame.geometry_signature, vertex_version );
 				}
-			} );
+			}, include_hidden );
 		frame.content_signature = frame.geometry_signature;
 
 		// Versioned textures invalidate content without forcing a render on
@@ -2517,6 +2517,74 @@ bool FePresent::texture_loaded( const FeBaseTextureContainer &base )
 	return gpu.texture_status( binding, false ) == FeSdl3GpuContext::TextureReady;
 }
 
+namespace
+{
+	void collect_preview_images( FePresentableParent &parent, std::vector<FeImage *> &images )
+	{
+		for ( auto *item : parent.elements )
+		{
+			if ( auto *group = dynamic_cast<FeGroup *>( item ) ) collect_preview_images( *group, images );
+			else if ( auto *image = dynamic_cast<FeImage *>( item ) ) images.push_back( image );
+		}
+	}
+}
+
+bool FePresent::prepared_compositors_ready( int script )
+{
+	std::vector<FeImage *> images;
+	for ( auto &monitor : m_mon ) collect_preview_images( monitor, images );
+	for ( auto *base : m_texturePool )
+		if ( auto *surface = dynamic_cast<FeSurfaceTextureContainer *>( base ) )
+			collect_preview_images( *surface, images );
+
+	std::set<const FeImage *> sources;
+	for ( auto *image : images )
+		if ( image->get_stencil_invert() && image->get_stencil() &&
+			( image->get_script_id() == script || image->get_stencil()->get_script_id() == script ) )
+			sources.insert( image->get_stencil() );
+	if ( sources.empty() ) return true;
+
+	std::vector<std::unique_ptr<FeImage::GeometryPreview>> previews;
+	std::vector<FeImage *> hidden;
+	for ( auto *image : images )
+	{
+		auto *texture = dynamic_cast<FeTextureContainer *>( image->m_tex );
+		if ( !texture || texture->m_script_id != script ) continue;
+		FeRenderTextureBinding binding;
+		if ( texture->m_prepared && texture->prepared_binding( binding ) )
+		{
+			auto *next = texture->m_reuse ? texture->m_reuse : texture->m_prepared.get();
+			previews.emplace_back( new FeImage::GeometryPreview( *image, next ) );
+		}
+		if ( !image->get_visible() && image->m_letterbox && image->m_mask_entry &&
+			image->m_tex->get_texture_size().x && image->m_tex->get_texture_size().y )
+			for ( const auto *source : sources )
+				if ( source->m_letterbox && source->m_mask_entry == image->m_mask_entry )
+				{
+					hidden.push_back( image );
+					break;
+				}
+	}
+
+	// Analyse the committed scene first, then each hidden prepared overlay.
+	// Hidden images are not made visible to scripts or to the active renderer.
+	auto &gpu = m_window.get_gpu_context();
+	const Vec2u target = m_window.get_size();
+	bool ready = true;
+	hidden.insert( hidden.begin(), nullptr );
+	for ( const auto *include_hidden : hidden )
+	{
+		std::vector<FeRenderGeometry> geometry;
+		build_render_geometry( geometry, include_hidden );
+		if ( !gpu.prepare_compositors( m_layout_camera, target.x, target.y, geometry, true, m_render_frame_serial + 1 ) ) ready = false;
+		std::vector<FeRenderSurfaceFrame> surfaces;
+		build_render_surface_frames( surfaces, include_hidden );
+		for ( const auto &surface : surfaces )
+			if ( !gpu.prepare_compositors( surface.camera, surface.width, surface.height, surface.geometry, true, m_render_frame_serial + 1 ) ) ready = false;
+	}
+	return ready;
+}
+
 bool FePresent::prepared_media_ready( int script )
 {
 	std::vector<FeRenderTextureBinding> bindings;
@@ -2565,7 +2633,7 @@ bool FePresent::prepared_media_ready( int script )
 			texture->m_prepared->clear();
 		}
 	}
-	return ready;
+	return ready && prepared_compositors_ready( script );
 }
 
 void FePresent::commit_prepared_media( int script )
@@ -2946,6 +3014,7 @@ void FePresent::load_layout( bool initial_load )
 	clear_layout();
 	set_transforms();
 	m_feSettings->set_present_state( FeSettings::Layout_Showing );
+	m_window.get_gpu_context().prepare_static_shaders( m_feSettings->get_antialiasing(), m_feSettings->get_anisotropic() );
 
 	if ( m_feSettings->displays_count() < 1 )
 		return;

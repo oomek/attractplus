@@ -41,6 +41,7 @@ extern "C"
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/opt.h>
 
 }
@@ -629,6 +630,7 @@ private:
 		std::shared_ptr<std::uint8_t> pixels;
 		std::shared_ptr<FeVideoTransfer> transfer;
 		FeTime time;
+		bool opaque = false;
 	};
 
 	FeMedia *m_parent;
@@ -1116,6 +1118,8 @@ bool FeVideoImp::queue_frame()
 		m_free_frames.pop_front();
 	}
 	Frame &output = m_frames[index];
+	const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get( static_cast<AVPixelFormat>( frame->format ) );
+	output.opaque = descriptor && !( descriptor->flags & ( AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_HWACCEL ) );
 	const std::size_t size = static_cast<std::size_t>( disptex_width ) * disptex_height * 4;
 	const auto convert = [&]( std::uint8_t *destination )
 	{
@@ -2071,6 +2075,12 @@ std::shared_ptr<FeVideoTransfer> FeMedia::pin_video_transfer( unsigned int &widt
 	// Displayed storage is pinned until the next frontend tick.
 	if ( !m_video || m_video->m_displayed_frame < 0 || !m_video->get_rgba_frame_dimensions( width, height ) ) return {};
 	return m_video->m_frames[m_video->m_displayed_frame].transfer;
+}
+
+bool FeMedia::video_frame_is_opaque() const
+{
+	// Displayed frame storage is owned by the frontend until the next tick.
+	return m_video && m_video->m_displayed_frame >= 0 && m_video->m_frames[m_video->m_displayed_frame].opaque;
 }
 
 void FeMedia::clear_video_frame()

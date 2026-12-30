@@ -134,6 +134,7 @@ public:
 	bool copy_video_frame_rgba_to( void *pixels, std::size_t pixel_count, unsigned int &width, unsigned int &height );
 	std::shared_ptr<const unsigned char> pin_video_frame( unsigned int &width, unsigned int &height, bool blocking=false );
 	std::shared_ptr<FeVideoTransfer> pin_video_transfer( unsigned int &width, unsigned int &height );
+	bool video_frame_is_opaque() const;
 	void clear_video_frame();
 	unsigned long long get_video_frame_serial() const;
 

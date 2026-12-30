@@ -28,6 +28,7 @@ struct ShaderBlob
 	SDL_GPUShaderFormat format;
 	std::vector<Uint8> code;
 	const char *entrypoint;
+	Uint8 black_center_mask = 0;
 };
 
 

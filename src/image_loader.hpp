@@ -57,7 +57,7 @@ struct FeImageTexture
 	bool from_texture = false;
 	bool staged = false;
 	bool premultiplied = false;
-	enum SampleCoverage { SampleUnknown, SampleMixed, SampleTransparent, SampleOpaqueWhite };
+	enum SampleCoverage { SampleUnknown, SampleMixed, SampleTransparent, SampleOpaqueWhite, SampleTransparentBlack, SampleOpaqueBlack };
 	SampleCoverage center_coverage = SampleUnknown;
 	SampleCoverage get_sample_coverage( int x, int y, int width, int height ) const;
 };
@@ -75,6 +75,7 @@ public:
 	int get_width();
 	int get_height();
 	bool is_loaded() const;
+   bool has_alpha() const { return m_has_alpha.load(); }
 	bool failed() const { return is_loaded() && m_width == 0; }
 	bool has_pixels() const;
 	bool copy_pixels( std::vector<unsigned char> &pixels ) const;
