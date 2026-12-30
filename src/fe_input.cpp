@@ -1896,7 +1896,8 @@ bool FeInputMap::is_repeatable_command( FeInputMap::Command c )
 	return (( c == PrevGame ) || ( c == NextGame )
 		|| ( c == PrevPage ) || ( c == NextPage )
 		|| ( c == NextLetter ) || ( c == PrevLetter )
-		|| ( c == NextFavourite ) || ( c == PrevFavourite ));
+		|| ( c == NextFavourite ) || ( c == PrevFavourite )
+		|| ( c == PrevFilter ) || ( c == NextFilter ));
 }
 
 // return true if c is the "Up", "Down", "Left", "Right", or "Back" command

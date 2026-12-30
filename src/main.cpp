@@ -59,6 +59,11 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 #endif
 
+static bool is_filter_navigation( FeInputMap::Command command )
+{
+	return command == FeInputMap::PrevFilter || command == FeInputMap::NextFilter;
+}
+
 void process_args( int argc, char *argv[],
 			std::string &config_path,
 			bool &process_console,
@@ -711,7 +716,8 @@ int main(int argc, char *argv[])
 			{
 				if ( feVM.defer_command( c ) ) continue;
 				if ( feVM.reset_screen_saver() ) redraw = true;
-				if ( move_triggered != FeInputMap::LAST_COMMAND ) feVM.end_navigation();
+				if ( move_triggered != FeInputMap::LAST_COMMAND && !is_filter_navigation( move_triggered ) )
+					feVM.end_navigation();
 				move_state = FeInputMap::LAST_COMMAND;
 				move_triggered = FeInputMap::LAST_COMMAND;
 				move_last_triggered = 0;
@@ -1222,6 +1228,10 @@ int main(int argc, char *argv[])
 					cont=true;
 			}
 
+			bool filter_repeat = is_filter_navigation( move_triggered );
+			if ( cont && filter_repeat && ( !window.hasFocus() || !feSettings.get_current_state( move_state ) ) )
+				cont = false;
+
 			if ( cont && !feSettings.has_command_target( move_triggered ) )
 				cont = false;
 
@@ -1237,11 +1247,11 @@ int main(int argc, char *argv[])
 						|| feVM.script_handle_event( move_triggered ))
 					{
 						//
-						// If we are ending a "repeatable" input (prev/next game etc) or a UI input
+						// If we are ending a repeatable selection input (prev/next game etc) or a UI input
 						// that maps to a repeatable input (i.e. "Up"->"prev game") by the script event
 						// returning true then we trigger the "End Navigation" transition now
 						//
-						if ( move_triggered != FeInputMap::LAST_COMMAND )
+						if ( move_triggered != FeInputMap::LAST_COMMAND && !is_filter_navigation( move_triggered ) )
 						{
 							feVM.end_navigation();
 						}
@@ -1251,6 +1261,29 @@ int main(int argc, char *argv[])
 						move_last_triggered = 0;
 
 						redraw=true;
+					}
+					else if ( filter_repeat )
+					{
+						int offset = ( move_triggered == FeInputMap::NextFilter ) ? 1 : -1;
+						int index = feSettings.get_current_filter_index() + offset;
+						int count = feSettings.get_filter_count();
+						FeSettings::FilterWrapModeType wrap = feSettings.get_filter_wrap_mode();
+
+						// Stop at a non-wrapping boundary, or when there is only one filter.
+						if ( ( wrap == FeSettings::NoWrap && ( index < 0 || index >= count ) )
+							|| ( wrap == FeSettings::WrapWithinDisplay && count <= 1 ) )
+						{
+							move_state = FeInputMap::LAST_COMMAND;
+							move_triggered = FeInputMap::LAST_COMMAND;
+							move_last_triggered = 0;
+						}
+						else
+						{
+							move_last_triggered = t;
+							soundsys.sound_event( move_triggered );
+							if ( feVM.handle_event( move_triggered ) )
+								redraw = true;
+						}
 					}
 					else
 					{
@@ -1329,11 +1362,11 @@ int main(int argc, char *argv[])
 			else
 			{
 				//
-				// If we are ending a "repeatable" input (prev/next game etc) or a UI input
+				// If we are ending a repeatable selection input (prev/next game etc) or a UI input
 				// that maps to a repeatable input (i.e. "Up"->"prev game") then trigger the
 				// "End Navigation" stuff now
 				//
-				if ( move_triggered != FeInputMap::LAST_COMMAND )
+				if ( move_triggered != FeInputMap::LAST_COMMAND && !is_filter_navigation( move_triggered ) )
 				{
 					feVM.end_navigation();
 				}
