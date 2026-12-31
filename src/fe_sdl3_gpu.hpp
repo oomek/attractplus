@@ -269,6 +269,7 @@ private:
 		int blend_mode = 0;
 		int cutout_mode = 0;
 		std::size_t stencil_count = 0;
+		bool stencil_sample_rate = false;
 	};
 
 	struct PipelineJob
@@ -449,7 +450,7 @@ private:
 	bool create_builtin_blend_shader_entry( int blend_mode, const FeRenderGeometry &image, CustomShaderEntry &entry );
 	bool create_pbr_custom_shader_entry( const FeRenderGeometry &image, PbrCustomShaderEntry &entry );
 	static void add_stencil_shader( std::size_t stencil_count, std::string &source,
-		std::vector<CustomSamplerBinding> &samplers, int first_slot = 0 );
+		std::vector<CustomSamplerBinding> &samplers, int first_slot = 0, int blend_mode = FeBlend::None );
 	bool get_stencil_sampler( const FeRenderGeometry &image, int index, SDL_GPUTextureSamplerBinding &binding );
 	bool create_fast_builtin_shader_entry( int blend_mode, BuiltinShaderEntry &entry );
 	static FragmentShaderSpec make_fragment_shader_spec( const FeRenderGeometry &image, const FeRenderGeometry *compositor_source = nullptr );

@@ -208,6 +208,9 @@ struct FeRenderGeometry
 		bool invert;
 		FeRenderImagePlane image;
 		FeRenderImagePlane mask;
+		bool complementary = false;
+		float inside_color[4] = {};
+		float outside_color[4] = {};
 
 		bool operator==( const Stencil &other ) const
 		{

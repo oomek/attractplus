@@ -255,6 +255,7 @@ FeRenderGeometry::FeRenderGeometry()
 	  texture_repeated( false ),
 	  texture_smooth( true ),
 	texture_mipmap( false ),
+	texture_premultiplied( false ),
 	texture_aniso( true ),
 	texture_width( 0.0f ),
 	texture_height( 0.0f ),

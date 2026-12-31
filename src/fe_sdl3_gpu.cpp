@@ -1246,11 +1246,20 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 		return result;
 	}
 
+	struct FeSdl3GpuStencilUniforms
+	{
+		float control[4];
+		float masks[4];
+		FeSdl3GpuCoveragePlane planes[4];
+		float inside_color[4];
+		float outside_color[4];
+	};
+
 	void push_stencil_uniforms( SDL_GPUCommandBuffer *command_buffer, const FeRenderGeometry &image,
 		const FePerspectiveCamera &camera, int width, int height, float plane_distance )
 	{
 		if ( image.stencils.empty() ) return;
-		std::vector<FeSdl3GpuCoverageUniforms> stencils;
+		std::vector<FeSdl3GpuStencilUniforms> stencils;
 		stencils.reserve( image.stencils.size() );
 		for ( const auto &stencil : image.stencils )
 		{
@@ -1258,8 +1267,18 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 			shape.cutout_mode = FeRenderCutoutSource;
 			shape.image_plane = stencil.image;
 			shape.image_mask_plane = stencil.mask;
-			auto uniforms = build_alpha_coverage_uniforms( shape, camera, width, height, plane_distance );
+			const FeSdl3GpuCoverageUniforms coverage = build_alpha_coverage_uniforms( shape, camera, width, height, plane_distance );
+			FeSdl3GpuStencilUniforms uniforms = {};
+			std::copy( coverage.control, coverage.control + 4, uniforms.control );
+			std::copy( coverage.masks, coverage.masks + 4, uniforms.masks );
+			std::copy( coverage.planes, coverage.planes + 4, uniforms.planes );
 			uniforms.control[0] = stencil.invert ? 1.f : 0.f;
+			uniforms.control[2] = stencil.complementary ? 1.f : 0.f;
+			if ( stencil.complementary )
+			{
+				std::copy( stencil.inside_color, stencil.inside_color + 4, uniforms.inside_color );
+				std::copy( stencil.outside_color, stencil.outside_color + 4, uniforms.outside_color );
+			}
 			if ( stencil.image.empty || !stencil.image.texture.texture_id ) uniforms.control[3] = -1.f;
 			stencils.push_back( uniforms );
 		}
@@ -1616,6 +1635,224 @@ layout(set = 3, binding = 3, std140) uniform NAME_OverlayUniforms
 		if ( plane_distance <= camera.near_plane )
 			plane_distance = camera.near_plane + 1.0f;
 		return plane_distance;
+	}
+
+	bool extend_stencil_bounds( CompositorBounds &bounds, const FePerspectiveCamera &camera,
+		int width, int height, float distance, double x, double y, double z )
+	{
+		const double vx = x - width * 0.5, vy = height * 0.5 - y, vz = z - distance;
+		const float *m = camera.projection.m;
+		const double w = m[3] * vx + m[7] * vy + m[11] * vz + m[15];
+		if ( !std::isfinite( w ) || w <= 0.0 ) return false;
+		const float px = width * 0.5 * ( ( m[0] * vx + m[4] * vy + m[8] * vz + m[12] ) / w + 1.0 );
+		const float py = height * 0.5 * ( 1.0 - ( m[1] * vx + m[5] * vy + m[9] * vz + m[13] ) / w );
+		if ( !std::isfinite( px ) || !std::isfinite( py ) ) return false;
+		if ( !bounds.valid )
+		{
+			bounds.left = bounds.right = px;
+			bounds.top = bounds.bottom = py;
+			bounds.valid = true;
+		}
+		else
+		{
+			bounds.left = std::min( bounds.left, px );
+			bounds.right = std::max( bounds.right, px );
+			bounds.top = std::min( bounds.top, py );
+			bounds.bottom = std::max( bounds.bottom, py );
+		}
+		return true;
+	}
+
+	// Extend the plane by the half-texel filter footprint, in its own local coordinates.
+	bool stencil_local_extent( const FeRenderImagePlane &plane, int side, double &extent )
+	{
+		const double source = plane.source_border[side], dest = plane.dest_border[side];
+		const int opposite = ( side + 2 ) % 4;
+		const double size = ( side % 2 ) ? plane.texture.height : plane.texture.width;
+		if ( !std::isfinite( size ) || size <= 0.0 || source < 0.0 || dest < 0.0 ) return false;
+		extent = 0.0;
+		if ( dest > 0.0 )
+		{
+			if ( source <= 0.0 ) return false;
+			extent = plane.texture.smooth ? 0.5 * dest / ( size * source ) : 0.0;
+		}
+		else if ( source == 0.0 )
+		{
+			const double numerator = 1.0 - source - plane.source_border[opposite];
+			const double denominator = 1.0 - dest - plane.dest_border[opposite];
+			if ( numerator <= 0.0 || denominator <= 0.0 ) return false;
+			extent = plane.texture.smooth ? 0.5 * denominator / ( size * numerator ) : 0.0;
+		}
+		return std::isfinite( extent );
+	}
+
+	CompositorBounds stencil_plane_bounds( const FeRenderGeometry::Stencil &stencil,
+		const FePerspectiveCamera &camera, int width, int height, float distance )
+	{
+		CompositorBounds result;
+		// A combined mask/letterbox can extend beyond the image plane.
+		if ( stencil.image.empty || !stencil.image.texture.texture_id ||
+			stencil.mask.texture.texture_id || stencil.mask.fill ) return result;
+		const FeRenderImagePlane &plane = stencil.image;
+		double extent[4];
+		for ( int i = 0; i < 4; ++i )
+			if ( !stencil_local_extent( plane, i, extent[i] ) ) return result;
+		for ( int i = 0; i < 4; ++i )
+		{
+			const double u = ( i & 1 ) ? 1.0 + extent[2] : -extent[0];
+			const double v = ( i & 2 ) ? 1.0 + extent[3] : -extent[1];
+			double p[3];
+			for ( int axis = 0; axis < 3; ++axis )
+				p[axis] = plane.points[axis] +
+					u * ( double( plane.points[axis + 3] ) - plane.points[axis] ) +
+					v * ( double( plane.points[axis + 6] ) - plane.points[axis] );
+			if ( !extend_stencil_bounds( result, camera, width, height, distance, p[0], p[1], p[2] ) )
+				return CompositorBounds();
+		}
+		// Retain the boundary and neighbouring pixels needed by analytical coverage.
+		constexpr float filter_guard = 2.f;
+		result.left -= filter_guard;
+		result.right += filter_guard;
+		result.top -= filter_guard;
+		result.bottom += filter_guard;
+		return result;
+	}
+
+	CompositorBounds stencil_drawable_bounds( const FeRenderGeometry &image,
+		const FePerspectiveCamera &camera, int width, int height, float distance )
+	{
+		CompositorBounds result;
+		const FeRenderVertex *vertices = image.get_vertex_data();
+		const std::size_t count = image.get_vertex_count();
+		if ( !count || !vertices ) return result;
+		float lo[3] = { vertices[0].x, vertices[0].y, vertices[0].z };
+		float hi[3] = { lo[0], lo[1], lo[2] };
+		for ( std::size_t i = 1; i < count; ++i )
+		{
+			const float p[3] = { vertices[i].x, vertices[i].y, vertices[i].z };
+			for ( int a = 0; a < 3; ++a )
+			{
+				lo[a] = std::min( lo[a], p[a] );
+				hi[a] = std::max( hi[a], p[a] );
+			}
+		}
+		for ( int i = 0; i < 8; ++i )
+			if ( !extend_stencil_bounds( result, camera, width, height, distance,
+				i & 1 ? hi[0] : lo[0], i & 2 ? hi[1] : lo[1], i & 4 ? hi[2] : lo[2] ) )
+				return CompositorBounds();
+		return result;
+	}
+
+	bool can_combine_stencil( const FeRenderGeometry &image )
+	{
+		return image.stencils.size() == 1 && image.stencils[0].source &&
+			!image.stencils[0].complementary &&
+			image.geometry_kind == FeRenderGeometryLegacy2d &&
+			image.blend_mode == FeBlend::Alpha && !image.zbuffer &&
+			!image.shader && !image.custom_shader && !image.cutout_mode &&
+			!image.uses_mask_shader() && !image.has_external_vertices() &&
+			!image.texture_premultiplied && !image.vertices.empty();
+	}
+
+	bool matching_stencil_geometry( const FeRenderGeometry &a, const FeRenderGeometry &b )
+	{
+		if ( !can_combine_stencil( b ) || a.stencils[0].source != b.stencils[0].source ||
+			a.stencils[0].invert == b.stencils[0].invert ||
+			a.texture_id != b.texture_id || a.texture_source_type != b.texture_source_type ||
+			a.texture_content_version != b.texture_content_version || a.textured != b.textured ||
+			a.texture_repeated != b.texture_repeated || a.texture_smooth != b.texture_smooth ||
+			a.texture_mipmap != b.texture_mipmap || a.texture_aniso != b.texture_aniso ||
+			a.texture_width != b.texture_width || a.texture_height != b.texture_height ||
+			a.clip_enabled != b.clip_enabled || a.clip_x != b.clip_x || a.clip_y != b.clip_y ||
+			a.clip_width != b.clip_width || a.clip_height != b.clip_height ||
+			a.vertices.size() != b.vertices.size() ) return false;
+		const FeRenderVertex &ac = a.vertices.front(), &bc = b.vertices.front();
+		for ( std::size_t i = 0; i < a.vertices.size(); ++i )
+		{
+			const FeRenderVertex &av = a.vertices[i], &bv = b.vertices[i];
+			if ( av.x != bv.x || av.y != bv.y || av.z != bv.z || av.u != bv.u || av.v != bv.v ||
+				av.u1 != bv.u1 || av.v1 != bv.v1 ||
+				av.r != ac.r || av.g != ac.g || av.b != ac.b || av.a != ac.a ||
+				bv.r != bc.r || bv.g != bc.g || bv.b != bc.b || bv.a != bc.a ) return false;
+		}
+		return true;
+	}
+
+	void premultiply_stencil_color( const FeRenderVertex &v, float *color )
+	{
+		color[3] = v.a / 255.f;
+		color[0] = v.r / 255.f * color[3];
+		color[1] = v.g / 255.f * color[3];
+		color[2] = v.b / 255.f * color[3];
+	}
+
+	void combine_complementary_stencils( std::vector<FeRenderGeometry> &geometry,
+		const FePerspectiveCamera &camera, int width, int height, float distance )
+	{
+		for ( std::size_t i = 0; i < geometry.size(); ++i )
+		{
+			FeRenderGeometry &a = geometry[i];
+			if ( !can_combine_stencil( a ) ) continue;
+			const CompositorBounds bounds = stencil_drawable_bounds( a, camera, width, height, distance );
+			if ( !bounds.valid ) continue;
+			for ( std::size_t j = i + 1; j < geometry.size(); ++j )
+			{
+				FeRenderGeometry &b = geometry[j];
+				if ( matching_stencil_geometry( a, b ) )
+				{
+					FeRenderGeometry::Stencil &stencil = a.stencils[0];
+					stencil.complementary = true;
+					premultiply_stencil_color( a.vertices.front(), stencil.invert ? stencil.outside_color : stencil.inside_color );
+					premultiply_stencil_color( b.vertices.front(), stencil.invert ? stencil.inside_color : stencil.outside_color );
+					stencil.invert = false;
+					for ( FeRenderVertex &v : a.vertices )
+						v.r = v.g = v.b = v.a = 255;
+					geometry.erase( geometry.begin() + j );
+					break;
+				}
+				// Never move across an overlapping geometry or unbounded custom shader.
+				if ( b.shader || b.custom_shader || b.geometry_kind != FeRenderGeometryLegacy2d ||
+					bounds.overlaps( stencil_drawable_bounds( b, camera, width, height, distance ) ) )
+					break;
+			}
+		}
+	}
+	void optimize_stencils( std::vector<FeRenderGeometry> &geometry, const FePerspectiveCamera &camera,
+		int width, int height )
+	{
+		if ( width <= 0 || height <= 0 ) return;
+		struct CachedStencil
+		{
+			const void *source;
+			CompositorBounds bounds;
+		};
+		std::vector<CachedStencil> cache;
+		const float distance = compute_plane_distance( camera, height );
+		std::size_t write_index = 0;
+		bool has_stencils = false;
+		for ( std::size_t read_index = 0; read_index < geometry.size(); ++read_index )
+		{
+			FeRenderGeometry &image = geometry[read_index];
+			if ( can_combine_stencil( image ) )
+			{
+				const CompositorBounds bounds = stencil_drawable_bounds( image, camera, width, height, distance );
+				const FeRenderGeometry::Stencil &stencil = image.stencils.front();
+				std::size_t index = 0;
+				while ( index < cache.size() && cache[index].source != stencil.source ) ++index;
+				if ( index == cache.size() )
+					cache.push_back( { stencil.source, stencil_plane_bounds( stencil, camera, width, height, distance ) } );
+				if ( !bounds.overlaps( cache[index].bounds ) )
+				{
+					if ( !stencil.invert ) continue;
+					image.stencils.clear();
+				}
+				else has_stencils = true;
+			}
+			if ( write_index != read_index ) geometry[write_index] = std::move( image );
+			++write_index;
+		}
+		geometry.resize( write_index );
+		if ( has_stencils ) combine_complementary_stencils( geometry, camera, width, height, distance );
 	}
 
 	bool is_srgb_texture_format( SDL_GPUTextureFormat format )
@@ -2772,6 +3009,10 @@ void FeSdl3GpuContext::submit_frame( FeRenderFrame frame )
 	};
 	update_font_pages( frame.images );
 	for ( auto &surface : frame.surfaces ) update_font_pages( surface.geometry );
+
+	optimize_stencils( frame.images, frame.camera, frame.viewport_width, frame.viewport_height );
+	for ( FeRenderSurfaceFrame &surface : frame.surfaces )
+		optimize_stencils( surface.geometry, surface.camera, surface.width, surface.height );
 
 	m_frame = std::move( frame );
 	m_has_submitted_frame = true;
@@ -4406,6 +4647,18 @@ namespace
 
 bool FeSdl3GpuContext::execute_frame( const std::vector<FeRenderGeometry> *overlay_geometry )
 {
+	std::vector<FeRenderGeometry> optimized_overlay;
+	if ( overlay_geometry )
+	{
+		for ( const FeRenderGeometry &image : *overlay_geometry )
+			if ( !image.stencils.empty() )
+			{
+				optimized_overlay = *overlay_geometry;
+				optimize_stencils( optimized_overlay, m_frame.camera, m_frame.viewport_width, m_frame.viewport_height );
+				overlay_geometry = &optimized_overlay;
+				break;
+			}
+	}
 	m_frame_stats.executed = false;
 	m_frame_stats.acquired_swapchain = false;
 	m_frame_stats.depth_ready = false;
@@ -6402,7 +6655,8 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 				? std::string()
 				: std::string( "mem:" ) + std::to_string( std::hash<std::string>{}( vertex_source_code ) ) )
 			: vertex_source_path ) + ( image.cutout_mode != 0 ? "|coverage" + std::to_string( image.cutout_mode ) : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
-		+ "|stencil" + std::to_string( image.stencils.size() );
+		+ "|stencil" + std::to_string( image.stencils.size() )
+		+ ( image.stencils.empty() ? "" : "|blend" + std::to_string( image.zbuffer ? FeBlend::None : image.blend_mode ) );
 
 	auto source_cache_it = m_custom_shader_sources.find( source_identity_key );
 	if ( source_cache_it != m_custom_shader_sources.end() )
@@ -6427,7 +6681,8 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_custom_shader_entry( 
 			? absolute_fragment_source
 			: absolute_vertex_source + "|" + absolute_fragment_source );
 	const std::string variant_key = cache_key + ( image.cutout_mode != 0 ? "|coverage" + std::to_string( image.cutout_mode ) : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
-		+ "|stencil" + std::to_string( image.stencils.size() );
+		+ "|stencil" + std::to_string( image.stencils.size() )
+		+ ( image.stencils.empty() ? "" : "|blend" + std::to_string( image.zbuffer ? FeBlend::None : image.blend_mode ) );
 	const unsigned long long fragment_source_stamp =
 		fragment_source_path.empty()
 			? static_cast<unsigned long long>( std::hash<std::string>{}( fragment_source_code ) )
@@ -6598,7 +6853,8 @@ FeSdl3GpuContext::CustomShaderEntry *FeSdl3GpuContext::get_mask_shader_entry( co
 	const std::string key = "__mask_builtin_" + std::to_string( clamp_blend_mode( image.blend_mode ) )
 		+ ( image.cutout_mode != 0 ? "|coverage" + std::to_string( image.cutout_mode ) : "" ) + ( image.uses_mask_shader() ? "|mask" : "" )
 		+ ( uses_font_coverage( image ) ? "|font" : "" )
-		+ "|stencil" + std::to_string( image.stencils.size() ) + ( can_build_mask_mesh( image ) ? "|mesh" : "" );
+		+ "|stencil" + std::to_string( image.stencils.size() ) + ( can_build_mask_mesh( image ) ? "|mesh" : "" )
+		+ ( !image.stencils.empty() && image.zbuffer ? "|depth" : "" );
 	auto &entry = m_custom_shaders[key];
 	if ( !entry.fragment_shader && !entry.compile_failed )
 	{
@@ -6619,6 +6875,20 @@ void FeSdl3GpuContext::prepare_static_shaders( int antialiasing, int anisotropic
 	prepare_pipelines( SDL_GetGPUSwapchainTextureFormat( m_device, m_window ) );
 	for ( int mode = FeBlend::Alpha; mode <= FeBlend::None; ++mode )
 		get_fast_builtin_shader_entry( mode );
+
+	// Both masked and unmasked font geometry can occur during a selector movement.
+	FeRenderGeometry image;
+	image.textured = true;
+	image.blend_mode = FeBlend::Alpha;
+	image.stencils.resize( 1 );
+	get_mask_shader_entry( image );
+
+	const FeFont::TexturePageId font_page = { nullptr, 0, false };
+	image.texture_source_type = FeRenderTextureSourceFontPage;
+	image.texture_id = &font_page;
+	get_mask_shader_entry( image );
+	image.stencils.clear();
+	get_mask_shader_entry( image );
 }
 
 bool FeSdl3GpuContext::prepare_compositors( const FePerspectiveCamera &camera, int width, int height,
@@ -6874,7 +7144,7 @@ bool FeSdl3GpuContext::create_fast_builtin_shader_entry( int blend_mode, Builtin
 }
 
 void FeSdl3GpuContext::add_stencil_shader( std::size_t stencil_count, std::string &source,
-	std::vector<CustomSamplerBinding> &samplers, int first_slot )
+	std::vector<CustomSamplerBinding> &samplers, int first_slot, int blend_mode )
 {
 	if ( stencil_count == 0 ) return;
 	const std::string name = get_shader_identifier( source, "fe_stencil" );
@@ -6882,16 +7152,23 @@ void FeSdl3GpuContext::add_stencil_shader( std::size_t stencil_count, std::strin
 	if ( main != std::string::npos ) source.replace( main, 11, "void " + name + "_main()" );
 	else source = std::regex_replace( source, std::regex( "\\bvoid\\s+main\\s*\\(" ), "void " + name + "_main(" );
 
-	std::string helpers = build_alpha_coverage_helpers();
+	const bool analytical = blend_mode != FeBlend::None;
+	std::string helpers = build_alpha_coverage_helpers( analytical );
 	const auto begin = helpers.find( "layout(" );
 	helpers.erase( begin, helpers.find( "float fe_coverage_slice" ) - begin );
 	helpers.insert( begin,
-		"struct fe_coverage_Shape { vec4 control; vec4 masks; fe_coverage_Plane planes[4]; vec4 source_color; fe_coverage_Plane color_plane; vec4 color_u; vec4 color_v; };\n"
+		"struct fe_coverage_Shape { vec4 control; vec4 masks; fe_coverage_Plane planes[4]; vec4 inside_color; vec4 outside_color; };\n"
 		"layout(set = 3, binding = 3, std140) uniform fe_coverage_Uniforms { fe_coverage_Shape shapes["
 		+ std::to_string( stencil_count ) + "]; } fe_coverage;\nint fe_coverage_index;\n" );
 	replace_shader_text( helpers, { { "fe_coverage.", name + ".shapes[" + name + "_index]." }, { "fe_coverage", name } } );
 	std::ostringstream wrapper;
-	wrapper << "\nvoid main()\n{\n\tgl_SampleMask[0] = 1 << gl_SampleID;\n";
+	wrapper << "\nvoid main()\n{\n";
+	if ( analytical )
+	{
+		wrapper << "\tfloat stencil_weight = 1.0;\n";
+		if ( blend_mode == FeBlend::Alpha ) wrapper << "\tvec4 stencil_tint = vec4(1.0);\n";
+	}
+	else wrapper << "\tgl_SampleMask[0] = 1 << gl_SampleID;\n";
 	for ( std::size_t i = 0; i < stencil_count; ++i )
 	{
 		const int slot = first_slot + static_cast<int>( samplers.size() );
@@ -6904,13 +7181,52 @@ void FeSdl3GpuContext::add_stencil_shader( std::size_t stencil_count, std::strin
 			helpers += "layout(set = 2, binding = " + std::to_string( binding.slot ) + ") uniform sampler2D " + binding.name + ";\n";
 			samplers.push_back( binding );
 		}
-		wrapper << "\t" << name << "_index = " << i << ";\n"
-			<< "\tif ((" << name << ".shapes[" << i << "].control.w >= 0.0 && " << name << "_combined("
-			<< samplers[samplers.size() - 2].name << ", " << samplers.back().name
-			<< ", floor(gl_FragCoord.xy) + gl_SamplePosition, 0, " << name << ".shapes[" << i << "].control.y) >= 0.5)"
-			<< " == (" << name << ".shapes[" << i << "].control.x > 0.0)) discard;\n";
+		if ( analytical )
+		{
+			const std::string shape = name + ".shapes[" + std::to_string( i ) + "]";
+			const std::string coverage = "stencil_coverage" + std::to_string( i );
+			const std::string alpha = "stencil_alpha" + std::to_string( i );
+			wrapper << "\t" << name << "_index = " << i << ";\n"
+				<< "\tfloat " << alpha << " = " << shape << ".control.w >= 0.0 ? " << name << "_combined("
+				<< samplers[samplers.size() - 2].name << ", " << samplers.back().name << ", gl_FragCoord.xy, 0, " << shape << ".control.y) : 0.0;\n"
+				<< "\tfloat " << coverage << " = clamp((" << alpha << " - 0.5) / max(fwidth(" << alpha << "), 1e-5) + 0.5, 0.0, 1.0);\n";
+			if ( blend_mode == FeBlend::Alpha )
+				wrapper << "\tif (" << shape << ".control.z > 0.0) stencil_tint = mix(" << shape << ".outside_color, "
+					<< shape << ".inside_color, " << coverage << "); else\n";
+			wrapper << "\tstencil_weight *= " << shape << ".control.x > 0.0 ? 1.0 - " << coverage << " : " << coverage << ";\n";
+		}
+		else
+		{
+			wrapper << "\t" << name << "_index = " << i << ";\n"
+				<< "\tif ((" << name << ".shapes[" << i << "].control.w >= 0.0 && " << name << "_combined("
+				<< samplers[samplers.size() - 2].name << ", " << samplers.back().name
+				<< ", floor(gl_FragCoord.xy) + gl_SamplePosition, 0, " << name << ".shapes[" << i << "].control.y) >= 0.5)"
+				<< " == (" << name << ".shapes[" << i << "].control.x > 0.0)) discard;\n";
+		}
 	}
-	wrapper << "\t" << name << "_main();\n}\n";
+	if ( analytical ) wrapper << "\tif (stencil_weight <= 0.0) discard;\n";
+	wrapper << "\t" << name << "_main();\n";
+	if ( analytical )
+	{
+		switch ( blend_mode )
+		{
+			case FeBlend::Alpha:
+				wrapper << "\tout_color.rgb *= stencil_tint.rgb / max(stencil_tint.a, 1e-8);\n"
+					"\tout_color.a *= stencil_tint.a * stencil_weight;\n";
+				break;
+			case FeBlend::Add:
+			case FeBlend::Subtract:
+				wrapper << "\tout_color.a *= stencil_weight;\n";
+				break;
+			case FeBlend::Overlay:
+				wrapper << "\tout_color = mix(vec4(0.5), out_color, stencil_weight);\n";
+				break;
+			default:
+				wrapper << "\tout_color *= stencil_weight;\n";
+				break;
+		}
+	}
+	wrapper << "}\n";
 	source.insert( source.find( '\n' ) + 1, helpers );
 	source += wrapper.str();
 }
@@ -6950,7 +7266,8 @@ bool FeSdl3GpuContext::create_custom_shader_entry( const FeRenderGeometry &image
 	{
 		if ( !build_custom_fragment_shader( shader_spec, fragment_source_code, fragment_uniforms, fragment_samplers, compositor_flags ) )
 			return false;
-		add_stencil_shader( shader_spec.stencil_count, fragment_source_code, fragment_samplers );
+		add_stencil_shader( shader_spec.stencil_count, fragment_source_code, fragment_samplers, 0,
+			shader_spec.stencil_sample_rate ? FeBlend::None : shader_spec.blend_mode );
 	}
 
 	const std::string fragment_source_id =
@@ -7209,7 +7526,8 @@ vec2 map_coord(vec3 p,int i)
 					std::string fragment_source_code;
 					if ( !build_custom_fragment_shader( shader_spec, fragment_source_code, job->fragment_uniforms,
 						job->fragment_samplers, compositor_flags ) ) break;
-					add_stencil_shader( shader_spec.stencil_count, fragment_source_code, job->fragment_samplers );
+					add_stencil_shader( shader_spec.stencil_count, fragment_source_code, job->fragment_samplers, 0,
+						shader_spec.stencil_sample_rate ? FeBlend::None : shader_spec.blend_mode );
 					ShaderBlob fragment = {};
 					if ( !compile_shader_blob( fragment_source_id, fragment_source_code, false, fragment ) ) break;
 					SDL_GPUShaderCreateInfo fi = fragment_info;
@@ -7730,6 +8048,7 @@ FeSdl3GpuContext::FragmentShaderSpec FeSdl3GpuContext::make_fragment_shader_spec
 	spec.blend_mode = image.blend_mode;
 	spec.cutout_mode = image.cutout_mode;
 	spec.stencil_count = image.stencils.size();
+	spec.stencil_sample_rate = image.zbuffer;
 	if ( image.shader )
 	{
 		spec.image.custom = true;
