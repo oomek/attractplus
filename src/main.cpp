@@ -1235,6 +1235,15 @@ int main(int argc, char *argv[])
 			if ( cont && !feSettings.has_command_target( move_triggered ) )
 				cont = false;
 
+			// A held filter command never wraps or crosses into another display.
+			if ( cont && filter_repeat && !feVM.navigation_busy() )
+			{
+				int offset = ( move_triggered == FeInputMap::NextFilter ) ? 1 : -1;
+				int index = feSettings.get_current_filter_index() + offset;
+				if ( index < 0 || index >= feSettings.get_filter_count() )
+					cont = false;
+			}
+
 			if ( cont )
 			{
 				command_timer.restart();
@@ -1264,26 +1273,10 @@ int main(int argc, char *argv[])
 					}
 					else if ( filter_repeat )
 					{
-						int offset = ( move_triggered == FeInputMap::NextFilter ) ? 1 : -1;
-						int index = feSettings.get_current_filter_index() + offset;
-						int count = feSettings.get_filter_count();
-						FeSettings::FilterWrapModeType wrap = feSettings.get_filter_wrap_mode();
-
-						// Stop at a non-wrapping boundary, or when there is only one filter.
-						if ( ( wrap == FeSettings::NoWrap && ( index < 0 || index >= count ) )
-							|| ( wrap == FeSettings::WrapWithinDisplay && count <= 1 ) )
-						{
-							move_state = FeInputMap::LAST_COMMAND;
-							move_triggered = FeInputMap::LAST_COMMAND;
-							move_last_triggered = 0;
-						}
-						else
-						{
-							move_last_triggered = t;
-							soundsys.sound_event( move_triggered );
-							if ( feVM.handle_event( move_triggered ) )
-								redraw = true;
-						}
+						move_last_triggered = t;
+						soundsys.sound_event( move_triggered );
+						if ( feVM.handle_event( move_triggered ) )
+							redraw = true;
 					}
 					else
 					{
