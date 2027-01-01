@@ -9,13 +9,14 @@
  #define SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN               "SDL.gpu.device.create.metal.allowmacfamily1"
  
  
-@@ -2580,6 +2582,9 @@
+@@ -2580,6 +2582,10 @@
  #define SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING        "SDL.gpu.device.driver_name"
  #define SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING     "SDL.gpu.device.driver_version"
  #define SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING        "SDL.gpu.device.driver_info"
 +/* Attract-Mode Plus: active support and the reason for a recoverable fallback. */
 +#define SDL_PROP_GPU_DEVICE_VULKAN_PRESENT_WAIT_BOOLEAN "SDL.gpu.device.vulkan.present_wait"
 +#define SDL_PROP_GPU_DEVICE_VULKAN_PRESENT_WAIT_ERROR_STRING "SDL.gpu.device.vulkan.present_wait_error"
++#define SDL_PROP_GPU_DEVICE_VULKAN_API_VERSION_NUMBER "SDL.gpu.device.vulkan.api_version"
  
  
  /* State Creation */
@@ -314,10 +315,11 @@
  
      if (!VULKAN_INTERNAL_PrepareVulkan(renderer, &features, props)) {
          SET_STRING_ERROR("Failed to initialize Vulkan!");
-@@ -12813,6 +12907,9 @@
+@@ -12813,6 +12907,10 @@
          return NULL;
      }
  
++    SDL_SetNumberProperty(renderer->props, SDL_PROP_GPU_DEVICE_VULKAN_API_VERSION_NUMBER, renderer->physicalDeviceProperties.properties.apiVersion);
 +    SDL_SetBooleanProperty(renderer->props, SDL_PROP_GPU_DEVICE_VULKAN_PRESENT_WAIT_BOOLEAN, renderer->presentWaitEnabled);
 +    SDL_SetBooleanProperty(renderer->props, "amp.vulkan.sample_previous_render_mip", true);
 +
